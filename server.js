@@ -153,7 +153,6 @@ app.use((req, res, next) => {
     p === "/package.json" ||
     p === "/package-lock.json" ||
     p === "/metadata.json" ||
-    p === "/render.yaml" ||
     p === "/dockerfile"
   ) {
     return res.status(404).send("Not found");
@@ -1063,7 +1062,7 @@ app.get("/api/health", (_req, res) => {
     provider: "CinePulse",
     buildVersion: BUILD_VERSION,
     startedAt: SERVER_STARTED_AT,
-    runtimeMode: IS_PORT_NUMBER ? (process.env.RENDER ? "render" : "port") : "cpanel-socket",
+    runtimeMode: IS_PORT_NUMBER ? "port" : "cpanel-socket",
     apiKeyConfigured: isCinePulseConfigured(),
     activeMlbdMirror: getActiveMlbdReferer(),
     checkedAt: new Date().toISOString()
@@ -2150,8 +2149,8 @@ app.all("/api/movie-api/*", async (req, res) => {
 });
 
 // Fast SWR cache for merged /api/movie-api/home payload + pre-gzipped buffer + generic API SWR LRU
-const HOME_FRESH_MS = 60 * 1000;
-const HOME_STALE_MS = 5 * 60 * 1000;
+const HOME_FRESH_MS = 2 * 60 * 1000;
+const HOME_STALE_MS = 60 * 60 * 1000;
 let mergedHomeCache = null;
 let mergedHomeInFlight = null;
 
