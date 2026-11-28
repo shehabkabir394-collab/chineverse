@@ -32,12 +32,12 @@ import {
 } from "./lib/media-delivery.js";
 
 export const MLBD_MIRRORS = [
-  { id: "primary", name: "Primary", baseUrl: "https://rnztvk.movielinkbd.de", priority: 1 },
-  { id: "alt-tv", name: "MovieLinkBD .tv", baseUrl: "https://movielinkbd.tv", priority: 2 },
-  { id: "mirror1", name: "Mirror 1", baseUrl: "https://5njsa5.movielinkbd.de", priority: 3 },
-  { id: "mirror2", name: "Mirror 2", baseUrl: "https://74wyzj.movielinkbd.de", priority: 4 },
-  { id: "mirror3", name: "Mirror 3", baseUrl: "https://xuysbd.movielinkbd.de", priority: 5 },
-  { id: "portal", name: "Portal", baseUrl: "https://movielinkbd.com", priority: 6 },
+  { id: "mirror2", name: "Mirror 2 (.de)", baseUrl: "https://74wyzj.movielinkbd.de", priority: 1 },
+  { id: "primary", name: "Primary (.de)", baseUrl: "https://rnztvk.movielinkbd.de", priority: 2 },
+  { id: "mirror1", name: "Mirror 1 (.de)", baseUrl: "https://5njsa5.movielinkbd.de", priority: 3 },
+  { id: "mirror3", name: "Mirror 3 (.de)", baseUrl: "https://xuysbd.movielinkbd.de", priority: 4 },
+  { id: "portal", name: "Portal", baseUrl: "https://movielinkbd.com", priority: 5 },
+  { id: "alt-tv", name: "MovieLinkBD .tv", baseUrl: "https://movielinkbd.tv", priority: 6 },
   { id: "alt-one", name: "Alt .one", baseUrl: "https://movielinkbd.one", priority: 7 },
   { id: "alt-shop", name: "Alt .shop", baseUrl: "https://movielinkbd.shop", priority: 8 }
 ];
@@ -4047,6 +4047,131 @@ export async function findExactTitleMlbdBackup(rawTitle = "", wantMovie = true) 
   }
 }
 
+const imdbLookupCache = new Map();
+
+async function lookupImdbIdForBackup(rawTitle, year = "", isSeries = false) {
+  const cleaned = String(rawTitle || "")
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\((?:19|20)\d{2}[^)]*\)/g, " ")
+    .replace(/\b(?:S\d{1,2}(?:\s*E\d{1,3}(?:[-–]\d{1,3})?)?|Season\s*\d+|Episode\s*\d+|Bangla\s*Dubbed|Hindi\s*Dubbed|Dual\s*Audio|WEB-DL|HDRip|HEVC|1080p|720p|480p)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 2) return "";
+  const cacheKey = `${cleaned.toLowerCase()}::${isSeries ? "tv" : "movie"}::${String(year || "").slice(0, 4)}`;
+  if (imdbLookupCache.has(cacheKey)) return imdbLookupCache.get(cacheKey);
+  try {
+    const firstChar = /^[a-z0-9]/i.test(cleaned) ? cleaned[0].toLowerCase() : "x";
+    const url = `https://v3.sg.media-imdb.com/suggestion/${firstChar}/${encodeURIComponent(cleaned)}.json`;
+    const res = await fetch(url, {
+      headers: { Accept: "application/json", "User-Agent": MOVIEBOX_UA },
+      signal: AbortSignal.timeout(2500)
+    });
+    if (!res.ok) return "";
+    const json = await res.json();
+    const list = Array.isArray(json?.d) ? json.d.filter(x => /^tt\d+$/i.test(String(x?.id || ""))) : [];
+    if (!list.length) {
+      if (imdbLookupCache.size > 400) imdbLookupCache.clear();
+      imdbLookupCache.set(cacheKey, "");
+      return "";
+    }
+    const wantYear = parseInt(String(year || "").match(/\b(19|20)\d{2}\b/)?.[0] || "0", 10) || 0;
+    const norm = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+    const wantNorm = norm(cleaned);
+    let bestId = "";
+    let bestScore = -1;
+    for (const item of list) {
+      let sc = 0;
+      const itemNorm = norm(item.l || "");
+      if (!itemNorm) continue;
+      if (itemNorm === wantNorm) sc += 55;
+      else if (itemNorm.includes(wantNorm) || wantNorm.includes(itemNorm)) sc += 25;
+      else continue;
+      const qStr = String(item.q || item.qid || "").toLowerCase();
+      const itemIsTv = qStr.includes("tv") || qStr.includes("series") || qStr.includes("mini");
+      if (isSeries === itemIsTv) sc += 25;
+      if (wantYear > 1900 && item.y) {
+        const diff = Math.abs(Number(item.y) - wantYear);
+        if (diff <= 1) sc += 25;
+        else if (diff > 3) sc -= 20;
+      }
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestId = String(item.id);
+      }
+    }
+    const resolved = bestScore >= 45 ? bestId : "";
+    if (imdbLookupCache.size > 400) imdbLookupCache.clear();
+    imdbLookupCache.set(cacheKey, resolved);
+    return resolved;
+  } catch {
+    return "";
+  }
+}
+
+export async function buildImdbEmbedBackupSources({
+  title = "",
+  year = "",
+  isSeries = false,
+  se = 1,
+  ep = 1,
+  language = "Original"
+} = {}) {
+  const imdbId = await lookupImdbIdForBackup(title, year, Boolean(isSeries));
+  if (!imdbId) return [];
+  const sNum = Math.max(1, Number(se) || 1);
+  const eNum = Math.max(1, Number(ep) || 1);
+  if (isSeries) {
+    return [
+      {
+        id: `vidsrc-${imdbId}-s${sNum}-e${eNum}`,
+        quality: "1080p",
+        qualityLabel: "1080p Cloud Server 1",
+        provider: "Cloud Server 1",
+        format: "embed",
+        type: "embed",
+        mime: "text/html",
+        audioLanguage: language,
+        url: `https://vidsrc.me/embed/tv?imdb=${encodeURIComponent(imdbId)}&season=${sNum}&episode=${eNum}`
+      },
+      {
+        id: `twoembed-${imdbId}-s${sNum}-e${eNum}`,
+        quality: "1080p",
+        qualityLabel: "1080p Cloud Server 2",
+        provider: "Cloud Server 2",
+        format: "embed",
+        type: "embed",
+        mime: "text/html",
+        audioLanguage: language,
+        url: `https://www.2embed.cc/embedtv/${encodeURIComponent(imdbId)}&s=${sNum}&e=${eNum}`
+      }
+    ];
+  }
+  return [
+    {
+      id: `vidsrc-${imdbId}-movie`,
+      quality: "1080p",
+      qualityLabel: "1080p Cloud Server 1",
+      provider: "Cloud Server 1",
+      format: "embed",
+      type: "embed",
+      mime: "text/html",
+      audioLanguage: language,
+      url: `https://vidsrc.me/embed/movie?imdb=${encodeURIComponent(imdbId)}`
+    },
+    {
+      id: `twoembed-${imdbId}-movie`,
+      quality: "1080p",
+      qualityLabel: "1080p Cloud Server 2",
+      provider: "Cloud Server 2",
+      format: "embed",
+      type: "embed",
+      mime: "text/html",
+      audioLanguage: language,
+      url: `https://www.2embed.cc/embed/${encodeURIComponent(imdbId)}`
+    }
+  ];
+}
+
 export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dubLock = false } = {}) {
   let { detail } = await getMlbdDetails(path, title, { dubLock });
   if (detail?.source === "movielinkbd-bridge" && detail?.subjectId) {
@@ -4058,7 +4183,10 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
       title: String(title || detail.title || "")
     });
     if (dubLock) params.set("dubLock", "1");
-    return await handleMovieBoxRoute("stream", params);
+    const mbStream = await handleMovieBoxRoute("stream", params).catch(() => null);
+    if (Array.isArray(mbStream?.sources) && mbStream.sources.length) {
+      return mbStream;
+    }
   }
 
   const pickChosen = det => {
@@ -4092,7 +4220,10 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
             title: String(title || fresh.detail.title || "")
           });
           if (dubLock) params.set("dubLock", "1");
-          return await handleMovieBoxRoute("stream", params);
+          const mbStream = await handleMovieBoxRoute("stream", params).catch(() => null);
+          if (Array.isArray(mbStream?.sources) && mbStream.sources.length) {
+            return mbStream;
+          }
         }
         const freshChosen = pickChosen(fresh.detail);
         if (Array.isArray(freshChosen?.sources) && freshChosen.sources.length) {
@@ -4141,6 +4272,20 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
         subtitles = Array.isArray(norm?.subtitles) && norm.subtitles.length ? norm.subtitles : subtitles;
         audioTracks = Array.isArray(norm?.audioTracks) && norm.audioTracks.length ? norm.audioTracks : audioTracks;
       }
+    }
+  }
+
+  if (!sources.length && !detail?.isUpcoming && (title || detail?.title)) {
+    const embedBackups = await buildImdbEmbedBackupSources({
+      title: title || detail?.title || "",
+      year: detail?.year || "",
+      isSeries: Boolean(detail?.isSeries || targetSe > 0),
+      se: targetSe || 1,
+      ep: targetEp || 1,
+      language: detail?.language || "Original"
+    });
+    if (embedBackups.length) {
+      sources = embedBackups;
     }
   }
 

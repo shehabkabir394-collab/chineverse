@@ -747,6 +747,7 @@
     if (streamMsg) streamMsg.textContent = "Loading video stream…";
     const stageEl = root.querySelector(".cv-player-stage");
     if (stageEl) {
+      stageEl.querySelector(".cv-stage-embed")?.remove();
       stageEl.querySelector(".cv-stage-fallback")?.remove();
       stageEl.querySelector(".cv-stage-loading")?.remove();
       const loadBox = document.createElement("div");
@@ -974,9 +975,59 @@
 
       root.querySelector(".cv-stage-loading")?.remove();
       root.querySelector(".cv-stage-fallback")?.remove();
-      currentPlayableSources = sources;
+      root.querySelector(".cv-stage-embed")?.remove();
+
+      const isEmbedSrc = s => {
+        const fmt = String(s?.format || s?.type || s?.mime || "").toLowerCase();
+        const url = String(s?.url || "");
+        return fmt === "embed" || fmt === "text/html" || /(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(url);
+      };
+      const directSources = sources.filter(s => !isEmbedSrc(s));
+      const embedSources = sources.filter(isEmbedSrc);
+
+      currentPlayableSources = directSources;
       currentSubtitles = subtitles;
       refreshOfflineBar();
+
+      if (!directSources.length && embedSources.length) {
+        if (video) {
+          try { video.pause(); } catch {}
+          video.controls = false;
+          video.style.opacity = "0";
+          video.style.visibility = "hidden";
+        }
+        const stage = root.querySelector(".cv-player-stage");
+        if (stage) {
+          let activeSrvIdx = -1;
+          const wrap = document.createElement("div");
+          wrap.className = "cv-stage-embed";
+          wrap.style.cssText = "position:absolute;inset:0;z-index:19;background:#000;border-radius:10px;overflow:hidden;";
+          const mountFrame = idxSrv => {
+            if (idxSrv === activeSrvIdx) return;
+            activeSrvIdx = idxSrv;
+            const chosenSrv = embedSources[idxSrv] || embedSources[0];
+            const safeUrl = String(chosenSrv?.url || "").trim();
+            const btnsHtml = embedSources.length > 1
+              ? `<div style="position:absolute;top:10px;right:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
+                  ${embedSources.map((srv, si) => `<button type="button" data-embed-srv="${si}" style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:${si === idxSrv ? "#ef4444" : "transparent"};color:#fff">${esc(srv.provider || `Server ${si + 1}`)}</button>`).join("")}
+                </div>`
+              : "";
+            wrap.innerHTML = `${btnsHtml}<iframe title="${esc(watchDetail?.title || "Cloud Player")}" src="${esc(safeUrl)}" style="width:100%;height:100%;border:0" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin"></iframe>`;
+            if (streamMsg) {
+              streamMsg.textContent = `${chosenSrv?.provider || "Cloud Server"} · ${chosenSrv?.quality || "HD"} Backup Stream`;
+            }
+          };
+          wrap.addEventListener("click", e => {
+            const btn = e.target.closest("[data-embed-srv]");
+            if (btn) mountFrame(Number(btn.dataset.embedSrv) || 0);
+          });
+          mountFrame(0);
+          stage.appendChild(wrap);
+        }
+        return;
+      }
+
+      sources = directSources;
       if (streamMsg) {
         const uniqueQ = [...new Set(sources.map(s => s.quality))];
         const upcomingTitle = isWatchUpcoming(watchDetail);

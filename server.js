@@ -24,6 +24,7 @@ import {
   verifyMediaToken
 } from "./moviebox-api.js";
 import {
+  buildImdbEmbedBackupSources,
   findExactTitleMlbdBackup,
   getActiveMlbdReferer,
   getMlbdCatalog,
@@ -1684,7 +1685,10 @@ async function probeAndRankStreamPayload(payload) {
       : [];
   if (!rawSources.length) return payload;
 
-  const probedTargets = rawSources.map(src => ({ src, probe: resolveProbeTargetForSource(src) }));
+  const probedTargets = rawSources.map(src => ({
+    src,
+    probe: (src?.type === "embed" || src?.format === "embed") ? null : resolveProbeTargetForSource(src)
+  }));
   const uniqueCacheKeys = new Map();
   for (const item of probedTargets) {
     if (!item.probe) continue;
@@ -1705,6 +1709,18 @@ async function probeAndRankStreamPayload(payload) {
 
   const qualityRank = q => Number(String(q || "").match(/\d+/)?.[0] || 0);
   const scored = probedTargets.map(({ src, probe }, idx) => {
+    const isEmbed = src?.type === "embed" || src?.format === "embed";
+    if (isEmbed) {
+      return {
+        idx,
+        totalScore: -2000 - idx,
+        source: {
+          ...src,
+          serverOk: true,
+          serverLatencyMs: 350
+        }
+      };
+    }
     const ck = probe ? `${probe.hostKey}:${probe.isPlaylist ? "hls" : "mp4"}` : "";
     const stats = ck ? probeResults.get(ck) : null;
     const directStats = stats && typeof stats.directOk === "boolean"
@@ -2033,6 +2049,28 @@ app.all("/api/movie-api/*", async (req, res) => {
               });
               sourceCount = Array.isArray(payload?.sources) ? payload.sources.length : bSources.length;
             }
+          }
+        } catch {}
+      }
+      if (sourceCount === 0 && reqTitle && !payload?.isUpcoming) {
+        try {
+          const seNum = Number(query.get("se") || 0) || 0;
+          const epNum = Number(query.get("ep") || 1) || 1;
+          const embedBackups = await buildImdbEmbedBackupSources({
+            title: reqTitle,
+            year: String(query.get("year") || ""),
+            isSeries: seNum > 0,
+            se: seNum || 1,
+            ep: epNum
+          });
+          if (embedBackups.length) {
+            payload = {
+              ...(payload && typeof payload === "object" ? payload : { ok: true }),
+              ok: true,
+              sources: embedBackups,
+              backupFrom: "imdb-cloud"
+            };
+            sourceCount = embedBackups.length;
           }
         } catch {}
       }
