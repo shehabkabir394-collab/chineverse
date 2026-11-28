@@ -756,6 +756,10 @@
   }
 
   function renderSpotlight(slides) {
+    if (heroEl && typeof heroEl._cleanupHeroSwipe === "function") {
+      heroEl._cleanupHeroSwipe();
+      heroEl._cleanupHeroSwipe = null;
+    }
     spotlightSlides = slides || [];
     if (!heroEl || !slides.length) {
       if (heroEl) heroEl.hidden = true;
@@ -764,98 +768,145 @@
     }
     heroEl.hidden = false;
     let activeIdx = 0;
+    let isDraggingHero = false;
+    let suppressStripSyncUntil = 0;
+    let stripScrollRaf = 0;
+    let stripScrollSettleTimer = 0;
 
-    const draw = () => {
-      const item = slides[activeIdx];
-      const img = safeImg(posterOf(item));
-      const title = String(item.title || "Featured");
-      const rawYear = String(item.year || "").trim();
-      const year = rawYear && !new RegExp(`\\b${rawYear.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(title) ? ` (${rawYear})` : "";
-      const watchHref = itemHref(item);
-      const lang = String(item.language || "International").split("·")[0].trim();
-      const ratingHtml = item.rating ? `<span class="cv-star">★ ${esc(item.rating)}</span><span aria-hidden="true">·</span>` : "";
+    const cleanTagline = item => {
+      const raw = String(item?.description || item?.storyline || item?.tagline || "")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (raw && raw.length >= 12) {
+        return raw.length > 108 ? `${raw.slice(0, 105).replace(/\s+\S*$/, "")}…` : raw;
+      }
+      const g = String(item?.genre || "").split(",").map(s => s.trim()).filter(Boolean).slice(0, 2).join(" & ");
+      const l = String(item?.language || "Cinema").split("·")[0].trim();
+      return g ? `A captivating ${g.toLowerCase()} story in ${l}…` : `Stream in crisp HD on MovieStream BD…`;
+    };
 
-      const rawImg = rawPosterOf(item);
-      heroEl.innerHTML = `
-        <div class="cv-spotlight-stage">
-          ${img ? `<img class="cv-spotlight-bg" fetchpriority="high" decoding="async" referrerpolicy="no-referrer" src="${esc(img)}"${rawImg && rawImg !== img ? ` data-fallback-src="${esc(rawImg)}"` : ""} alt="${esc(title)}" data-poster-img="1">` : ""}
-          <div class="cv-spotlight-scrim" aria-hidden="true"></div>
+    const slidesHtml = slides
+      .map((item, i) => {
+        const img = safeImg(posterOf(item));
+        const rawImg = rawPosterOf(item);
+        const title = String(item.title || "Featured").trim();
+        const rawYear = String(item.year || "").match(/\b(19\d\d|20\d\d)\b/)?.[1] || String(item.year || "").trim();
+        const showYearSub = rawYear && !new RegExp(`\\b${rawYear.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(title);
+        const watchHref = itemHref(item);
+        const lang = String(item.language || "International").split("·")[0].trim();
+        const genre = String(item.genre || item.typeBadge || "").split(",").slice(0, 2).map(s => s.trim()).filter(Boolean).join(" / ");
+        const duration = String(item.duration || item.runtime || "").trim();
+        const quality = String(item.quality || "HD").replace(/\b1080p\s*/i, "").trim() || "HD";
+        const ratingVal = item.rating && Number(item.rating) > 0 ? `${esc(item.rating)}/10` : "";
+        const isSeries = Boolean(item.isSeries || /series|drama|show/i.test(`${item.type || ""} ${item.typeBadge || ""}`));
+        const featLabel = isSeries ? "FEATURED SERIES" : "FEATURED MOVIE";
+        const saved = isInWatchlist(item.path);
+        const metaChunks = [
+          ratingVal ? `<span class="cv-hero-rating"><span class="cv-star" aria-hidden="true">★</span> ${ratingVal}</span>` : "",
+          rawYear ? `<span>${esc(rawYear)}</span>` : "",
+          genre ? `<span>${esc(genre)}</span>` : lang ? `<span>${esc(lang)}</span>` : "",
+          duration ? `<span>${esc(duration)}</span>` : "",
+          `<span class="cv-hero-hd-tag">${esc(quality)}</span>`
+        ].filter(Boolean);
 
-          <div class="cv-spotlight-top">
-            <span class="cv-spotlight-label">FEATURED SPOTLIGHT</span>
-            <div class="cv-spotlight-dots">
-              ${slides
-                .map((_, i) => `<button type="button" class="cv-spotlight-dot ${i === activeIdx ? "active" : ""}" data-spot-dot="${i}" aria-label="Spotlight slide ${i + 1}"></button>`)
-                .join("")}
+        return `
+          <article class="cv-spotlight-slide" data-spot-slide="${i}">
+            ${img ? `<img class="cv-spotlight-bg" loading="${i < 2 ? "eager" : "lazy"}"${i === 0 ? ' fetchpriority="high"' : ""} decoding="async" referrerpolicy="no-referrer" src="${esc(img)}"${rawImg && rawImg !== img ? ` data-fallback-src="${esc(rawImg)}"` : ""} alt="${esc(title)}" data-poster-img="1">` : ""}
+            <div class="cv-spotlight-scrim" aria-hidden="true"></div>
+            <div class="cv-spotlight-content">
+              <div class="cv-spotlight-label">
+                <span class="cv-spotlight-label-star" aria-hidden="true">★</span>
+                <span>${featLabel}</span>
+              </div>
+              <h1 class="cv-spotlight-title">${esc(title)}</h1>
+              ${showYearSub ? `<div class="cv-spotlight-year-line">(${esc(rawYear)})</div>` : ""}
+              <p class="cv-spotlight-tagline">${esc(cleanTagline(item))}</p>
+              <div class="cv-spotlight-meta">${metaChunks.join('<span class="cv-meta-sep" aria-hidden="true">|</span>')}</div>
+              <div class="cv-spotlight-cta-row">
+                <a class="cv-btn-blue-grad" href="${esc(watchHref)}">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                  <span>Watch Now</span>
+                </a>
+                <button type="button" class="cv-btn-glass" data-spot-details="${i}">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/></svg>
+                  <span>More Details</span>
+                </button>
+                <button type="button" class="cv-spot-bookmark-btn ${saved ? "is-saved" : ""}" data-spot-save="${i}" aria-pressed="${saved ? "true" : "false"}" aria-label="${saved ? "Saved in My List" : "Save to My List"}" title="${saved ? "Saved in My List" : "Save to My List"}">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="${saved ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
+                </button>
+              </div>
             </div>
-          </div>
+          </article>
+        `;
+      })
+      .join("");
 
-          <div class="cv-spotlight-content">
-            <h1 class="cv-spotlight-title">${esc(title)}${esc(year)}</h1>
-            <div class="cv-spotlight-meta">
-              ${ratingHtml}
-              <span class="cv-lang-text">${esc(lang)}</span>
-              <span aria-hidden="true">·</span>
-              <span>${esc(item.quality || "1080p HD")}</span>
-              ${item.genre ? `<span aria-hidden="true">·</span><span>${esc(String(item.genre).split(",").slice(0, 2).join(" / "))}</span>` : ""}
-            </div>
-            <div class="cv-spotlight-cta-row">
-              <a class="cv-btn-blue-grad" href="${esc(watchHref)}">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-                <span>Watch Now</span>
-              </a>
-              <button type="button" class="cv-btn-glass" data-spot-details="${activeIdx}">More Details</button>
-            </div>
-          </div>
-
-          <div class="cv-spotlight-strip">
-            ${slides
-              .map((s, i) => {
-                const sImg = safeImg(posterOf(s));
-                const sRawImg = rawPosterOf(s);
-                const sHref = itemHref(s);
-                const sMeta = [s.year, String(s.genre || s.typeBadge || "").split(",")[0]].filter(Boolean).join(" · ");
-                return `
-                  <div class="cv-spot-mini ${i === activeIdx ? "active" : ""}" data-spot-card="${i}" role="button" tabindex="0" aria-label="Select ${esc(s.title || "title")}">
-                    ${sImg ? `<img class="cv-spot-mini-thumb" loading="${i < 2 ? "eager" : "lazy"}" decoding="async" referrerpolicy="no-referrer" src="${esc(sImg)}"${sRawImg && sRawImg !== sImg ? ` data-fallback-src="${esc(sRawImg)}"` : ""} alt="${esc(s.title || "Poster")}" data-poster-img="1">` : `<div class="cv-spot-mini-thumb"></div>`}
-                    <div class="cv-spot-mini-info">
-                      <b>${esc(s.title || "Featured")}</b>
-                      <span>${esc(sMeta || lang)}</span>
-                    </div>
-                    <a class="cv-spot-play-circle" href="${esc(sHref)}" aria-label="Play ${esc(s.title || "title")}">
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-                    </a>
-                  </div>
-                `;
-              })
-              .join("")}
-          </div>
+    heroEl.innerHTML = `
+      <div class="cv-spotlight-stage">
+        <div class="cv-spotlight-dots">
+          ${slides
+            .map((_, i) => `<button type="button" class="cv-spotlight-dot ${i === 0 ? "active" : ""}" data-spot-dot="${i}" aria-label="Spotlight slide ${i + 1}"></button>`)
+            .join("")}
         </div>
-      `;
-      const strip = heroEl.querySelector(".cv-spotlight-strip");
-      const activeMini = heroEl.querySelector(".cv-spot-mini.active");
-      if (strip && activeMini) {
-        strip.scrollLeft = Math.max(0, activeMini.offsetLeft - Math.max(0, (strip.clientWidth - activeMini.offsetWidth) / 2));
+        <div class="cv-spotlight-viewport">
+          <div class="cv-spotlight-track">${slidesHtml}</div>
+        </div>
+      </div>
+    `;
+
+    const viewport = heroEl.querySelector(".cv-spotlight-viewport");
+    const track = heroEl.querySelector(".cv-spotlight-track");
+    const dotEls = Array.from(heroEl.querySelectorAll("[data-spot-dot]"));
+    const slideImgs = Array.from(heroEl.querySelectorAll(".cv-spotlight-bg"));
+
+    const warmNeighborImgs = idx => {
+      for (const nIdx of [idx, (idx + 1) % slides.length, (idx - 1 + slides.length) % slides.length]) {
+        const bgImg = slideImgs[nIdx];
+        if (bgImg && bgImg.loading === "lazy") bgImg.loading = "eager";
       }
     };
 
-    const go = idx => {
+    const syncUiState = idx => {
       activeIdx = (idx + slides.length) % slides.length;
-      draw();
-      resetTimer();
+      if (track) {
+        track.style.transition = "";
+        track.style.transform = `translate3d(-${activeIdx * 100}%, 0, 0)`;
+      }
+      dotEls.forEach((d, i) => d.classList.toggle("active", i === activeIdx));
+      warmNeighborImgs(activeIdx);
     };
 
     const resetTimer = () => {
       clearInterval(spotlightTimer);
       if (slides.length > 1 && !matchMedia("(prefers-reduced-motion: reduce)").matches && !$("#cvSpotlightDetailsModal")) {
         spotlightTimer = setInterval(() => {
-          if (!document.hidden && !$("#cvSpotlightDetailsModal")) go(activeIdx + 1);
+          if (!document.hidden && !$("#cvSpotlightDetailsModal") && !isDraggingHero) {
+            syncUiState(activeIdx + 1);
+          }
         }, 7000);
       }
     };
     resumeSpotlightFn = resetTimer;
 
+    const go = idx => {
+      syncUiState(idx);
+      resetTimer();
+    };
+
     heroEl.onclick = e => {
+      const saveBtn = e.target.closest("[data-spot-save]");
+      if (saveBtn) {
+        e.preventDefault();
+        const idx = Number(saveBtn.dataset.spotSave);
+        const item = slides[idx];
+        const nowSaved = toggleWatchlist(item);
+        saveBtn.classList.toggle("is-saved", nowSaved);
+        saveBtn.setAttribute("aria-pressed", nowSaved ? "true" : "false");
+        const svg = saveBtn.querySelector("svg");
+        if (svg) svg.setAttribute("fill", nowSaved ? "currentColor" : "none");
+        return;
+      }
       const detailsBtn = e.target.closest("[data-spot-details]");
       if (detailsBtn) {
         e.preventDefault();
@@ -865,39 +916,92 @@
       const dot = e.target.closest("[data-spot-dot]");
       if (dot) {
         go(Number(dot.dataset.spotDot));
-        return;
       }
-      const playLink = e.target.closest("a");
-      if (playLink) return;
-      const mini = e.target.closest("[data-spot-card]");
-      if (mini) {
-        const idx = Number(mini.dataset.spotCard);
-        if (idx === activeIdx) {
-          const link = mini.querySelector("a.cv-spot-play-circle");
-          if (link) location.href = link.href;
+    };
+
+    heroEl.onkeydown = null;
+
+    // Smooth finger/pointer drag swipe on Hero Poster
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let dragDeltaX = 0;
+    let trackingPointer = false;
+    let horizontalLocked = false;
+    let dragStartTime = 0;
+
+    viewport?.addEventListener(
+      "pointerdown",
+      e => {
+        if (e.button !== 0 || slides.length < 2) return;
+        if (e.target.closest("a, button")) return;
+        trackingPointer = true;
+        horizontalLocked = false;
+        isDraggingHero = false;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        dragDeltaX = 0;
+        dragStartTime = Date.now();
+        clearInterval(spotlightTimer);
+      },
+      { passive: true }
+    );
+
+    const onPointerMove = e => {
+      if (!trackingPointer || !viewport || !track) return;
+      const dx = e.clientX - dragStartX;
+      const dy = e.clientY - dragStartY;
+      if (!horizontalLocked) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
+          trackingPointer = false;
+          return;
+        }
+        if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+          horizontalLocked = true;
+          isDraggingHero = true;
+          track.style.transition = "none";
         } else {
-          go(idx);
+          return;
         }
       }
+      dragDeltaX = dx;
+      const atEdge = (activeIdx === 0 && dx > 0) || (activeIdx === slides.length - 1 && dx < 0);
+      const dampedDx = atEdge ? dx * 0.28 : dx;
+      track.style.transform = `translate3d(calc(-${activeIdx * 100}% + ${dampedDx}px), 0, 0)`;
     };
 
-    heroEl.onkeydown = e => {
-      if ((e.key === "Enter" || e.key === " ") && e.target.matches("[data-spot-card]")) {
-        e.preventDefault();
-        go(Number(e.target.dataset.spotCard));
+    const finishHeroDrag = () => {
+      if (!trackingPointer) return;
+      trackingPointer = false;
+      const wasLocked = horizontalLocked;
+      horizontalLocked = false;
+      isDraggingHero = false;
+      if (!wasLocked) {
+        resetTimer();
+        return;
       }
+      const elapsed = Math.max(1, Date.now() - dragStartTime);
+      const velocity = Math.abs(dragDeltaX) / elapsed;
+      const threshold = velocity > 0.35 ? 24 : 55;
+      let targetIdx = activeIdx;
+      if (dragDeltaX < -threshold && activeIdx < slides.length - 1) targetIdx = activeIdx + 1;
+      else if (dragDeltaX > threshold && activeIdx > 0) targetIdx = activeIdx - 1;
+      else if (dragDeltaX < -threshold && activeIdx === slides.length - 1) targetIdx = 0;
+      else if (dragDeltaX > threshold && activeIdx === 0) targetIdx = slides.length - 1;
+      syncUiState(targetIdx);
+      resetTimer();
     };
 
-    let startX = 0;
-    heroEl.addEventListener("pointerdown", e => { startX = e.clientX; }, { passive: true });
-    heroEl.addEventListener("pointerup", e => {
-      const dx = e.clientX - startX;
-      if (Math.abs(dx) > 55 && !e.target.closest(".cv-spotlight-strip")) {
-        go(activeIdx + (dx < 0 ? 1 : -1));
-      }
-    }, { passive: true });
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("pointerup", finishHeroDrag, { passive: true });
+    window.addEventListener("pointercancel", finishHeroDrag, { passive: true });
 
-    draw();
+    heroEl._cleanupHeroSwipe = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", finishHeroDrag);
+      window.removeEventListener("pointercancel", finishHeroDrag);
+    };
+
+    syncUiState(0);
     resetTimer();
   }
 
@@ -955,7 +1059,7 @@
     const bannerUniq = (mlbdDirectAvailable
       ? bannerSorted
       : [...bannerSorted].sort((a, b) => (isPlayableCard(b) ? 1 : 0) - (isPlayableCard(a) ? 1 : 0))
-    ).slice(0, 7);
+    ).slice(0, 8);
     renderSpotlight(bannerUniq);
 
     const curated = homeData.curated || {};
