@@ -1,5 +1,7 @@
 import {
   isNigerianContent,
+  isBdOrIndiaContent,
+  isFilipinoOrPinoyContent,
   isUpcomingUnreleased,
   isNoiseVideoClip,
   isMusicOrClipSubject,
@@ -1015,10 +1017,10 @@ export async function getHomeFeed() {
     capPromise(
       mbFetch(
         `${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`,
-        { method: "POST", body: JSON.stringify(body), timeoutMs: 5500, maxRounds: 1 },
+        { method: "POST", body: JSON.stringify(body), timeoutMs: 7500, maxRounds: 1 },
         180000
       ).then(j => indexList(j?.data?.items, extra).filter(x => x.hasResource !== false && !isNigerianContent(x))),
-      8000,
+      10000,
       []
     );
 
@@ -1026,10 +1028,10 @@ export async function getHomeFeed() {
     capPromise(
       mbFetch(
         `${MOVIEBOX_API}/wefeed-h5api-bff/subject/search`,
-        { method: "POST", body: JSON.stringify({ keyword, page: 1, perPage, subjectType: 0 }), timeoutMs: 5000, maxRounds: 1 },
+        { method: "POST", body: JSON.stringify({ keyword, page: 1, perPage, subjectType: 0 }), timeoutMs: 6500, maxRounds: 1 },
         300000
       ).then(j => indexList(j?.data?.items).filter(x => x.hasResource !== false && !isNigerianContent(x))),
-      7500,
+      9500,
       []
     );
 
@@ -1061,15 +1063,15 @@ export async function getHomeFeed() {
     fantasyLatestRes,
     cDramaLatestRes
   ] = await Promise.allSettled([
-    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/home`, { timeoutMs: 6500, maxRounds: 1 }, 180000), 9000, null),
-    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/trending?page=1&perPage=24`, { timeoutMs: 6000, maxRounds: 1 }, 180000), 8500, null),
-    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/upcoming-subject-list?page=1&perPage=18`, { timeoutMs: 5000, maxRounds: 1 }, 300000), 7500, null),
+    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/home`, { timeoutMs: 8500, maxRounds: 1 }, 180000), 11500, null),
+    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/trending?page=1&perPage=24`, { timeoutMs: 8000, maxRounds: 1 }, 180000), 11000, null),
+    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/upcoming-subject-list?page=1&perPage=18`, { timeoutMs: 6000, maxRounds: 1 }, 300000), 8500, null),
     filterCall({ page: 1, perPage: 24, channelId: 1, classify: "Hindi dub", sort: "Latest" }, { _hindiCatalog: true }),
     filterCall({ page: 1, perPage: 18, channelId: 1, classify: "Hindi dub", sort: "Hottest" }, { _hindiCatalog: true }),
     capPromise(
-      mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/ranking-list/content?id=872031290915189720&page=1&perPage=12`, { timeoutMs: 5500, maxRounds: 1 }, 180000)
-        .then(j => indexList(j?.data?.subjectList).filter(x => x.hasResource !== false && !isNigerianContent(x))),
-      8000,
+      mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/ranking-list/content?id=872031290915189720&page=1&perPage=12`, { timeoutMs: 7000, maxRounds: 1 }, 180000)
+        .then(j => indexList(j?.data?.subjectList).filter(x => x.hasResource !== false && !isNigerianContent(x) && !isFilipinoOrPinoyContent(x))),
+      9500,
       []
     ),
     filterCall({ page: 1, perPage: 36, channelId: 1, sort: "Latest" }),
@@ -1111,12 +1113,15 @@ export async function getHomeFeed() {
   const opList = Array.isArray(homeData.operatingList) ? homeData.operatingList : [];
 
   const pick = (res, fallback = []) => (res.status === "fulfilled" && Array.isArray(res.value) && res.value.length ? res.value : fallback);
+  const isCleanHomeItem = (x, secTitle = "") =>
+    Boolean(x && !isNigerianContent(x, secTitle) && !isFilipinoOrPinoyContent(x, secTitle));
+
   const mergeLists = (...lists) => {
     const out = [];
     const seen = new Set();
     for (const l of lists) {
       for (const x of Array.isArray(l) ? l : []) {
-        if (!x || isNigerianContent(x)) continue;
+        if (!isCleanHomeItem(x)) continue;
         const k = x?.subjectId || x?.path;
         if (!k || seen.has(k)) continue;
         seen.add(k);
@@ -1130,7 +1135,7 @@ export async function getHomeFeed() {
     const seen = new Set();
     for (const l of lists) {
       for (const x of Array.isArray(l) ? l : []) {
-        if (!x || isNigerianContent(x)) continue;
+        if (!isCleanHomeItem(x)) continue;
         const k = x?.subjectId || x?.path;
         if (!k || seen.has(k)) continue;
         seen.add(k);
@@ -1140,8 +1145,8 @@ export async function getHomeFeed() {
     return out;
   };
 
-  const latestMoviesPool = pick(latestMoviesRes, lastGoodHomeFeed?.curated?.latestMovies || []).filter(x => !isNigerianContent(x));
-  const latestSeriesPool = pick(recentlyUpdatedRes, lastGoodHomeFeed?.curated?.recentlyUpdated || []).filter(x => !isNigerianContent(x));
+  const latestMoviesPool = pick(latestMoviesRes, lastGoodHomeFeed?.curated?.latestMovies || []).filter(x => isCleanHomeItem(x));
+  const latestSeriesPool = pick(recentlyUpdatedRes, lastGoodHomeFeed?.curated?.recentlyUpdated || []).filter(x => isCleanHomeItem(x));
   const southMerged = mergeLists(pick(indiaHottestMoviesRes), pick(southIndianRes), pick(indiaHottestSeriesRes), pick(southSeriesRes));
   const animeMerged = mergeLists(pick(animeRes), pick(animeMoviesRes));
   const bengaliMerged = mergeLists(pick(bengaliRes), pick(bengaliSeriesRes), pick(bdSearchTrendingRes));
@@ -1154,13 +1159,13 @@ export async function getHomeFeed() {
     pick(hindiHottestRes).slice(0, 8),
     pick(southIndianRes).slice(0, 8)
   );
-  const kDramaPool = sortByReleaseNewest(pick(kDramaRes, lastGoodHomeFeed?.curated?.kDramas || [])).filter(x => !isNigerianContent(x));
-  const cDramaPool = sortByReleaseNewest(pick(cDramaLatestRes)).filter(x => !isNigerianContent(x));
-  const comedyPool = sortByReleaseNewest(pick(comedyLatestRes)).filter(x => !isNigerianContent(x));
-  const actionPool = sortByReleaseNewest(pick(actionLatestRes)).filter(x => !isNigerianContent(x));
-  const horrorPool = sortByReleaseNewest(pick(horrorLatestRes)).filter(x => !isNigerianContent(x));
-  const romancePool = sortByReleaseNewest(pick(romanceLatestRes)).filter(x => !isNigerianContent(x));
-  const fantasyPool = sortByReleaseNewest(pick(fantasyLatestRes)).filter(x => !isNigerianContent(x));
+  const kDramaPool = sortByReleaseNewest(pick(kDramaRes, lastGoodHomeFeed?.curated?.kDramas || [])).filter(x => isCleanHomeItem(x));
+  const cDramaPool = sortByReleaseNewest(pick(cDramaLatestRes)).filter(x => isCleanHomeItem(x));
+  const comedyPool = sortByReleaseNewest(pick(comedyLatestRes)).filter(x => isCleanHomeItem(x));
+  const actionPool = sortByReleaseNewest(pick(actionLatestRes)).filter(x => isCleanHomeItem(x));
+  const horrorPool = sortByReleaseNewest(pick(horrorLatestRes)).filter(x => isCleanHomeItem(x));
+  const romancePool = sortByReleaseNewest(pick(romanceLatestRes)).filter(x => isCleanHomeItem(x));
+  const fantasyPool = sortByReleaseNewest(pick(fantasyLatestRes)).filter(x => isCleanHomeItem(x));
   const currentYear = new Date().getUTCFullYear();
   const minFreshTs = Date.UTC(currentYear - 1, 0, 1);
 
@@ -1177,14 +1182,14 @@ export async function getHomeFeed() {
           previewImage: proxyImageUrl(bannerRawImg, "poster.jpg"),
           ...(bannerRawImg ? { rawPoster: bannerRawImg } : {})
         });
-        if (item && item.subjectId && /^\d+$/.test(item.subjectId) && item.hasResource !== false && !isNigerianContent(item)) {
+        if (item && item.subjectId && /^\d+$/.test(item.subjectId) && item.hasResource !== false && isCleanHomeItem(item) && !isMusicOrClipSubject(item) && !isUpcomingUnreleased(item)) {
           banners.push(item);
         }
       }
     } else if (op.type === "SUBJECTS_MOVIE" && Array.isArray(op.subjects) && op.subjects.length) {
       const title = String(op.title || "Featured").trim();
-      if (isNigerianContent(null, title)) continue;
-      const rawItems = indexList(op.subjects).filter(x => x.hasResource !== false && !isNigerianContent(x, title));
+      if (isNigerianContent(null, title) || isFilipinoOrPinoyContent(null, title)) continue;
+      const rawItems = indexList(op.subjects).filter(x => x.hasResource !== false && isCleanHomeItem(x, title));
       let enriched = rawItems;
       if (/popular\s*series|tv\s*shows/i.test(title)) enriched = mergeLists(latestSeriesPool, rawItems);
       else if (/popular\s*movie/i.test(title)) enriched = mergeLists(latestMoviesPool, rawItems);
@@ -1231,8 +1236,8 @@ export async function getHomeFeed() {
     }
   }
 
-  const hindiMoviesList = pick(hindiMoviesRes);
-  const hindiSeriesList = pick(hindiSeriesRes);
+  const hindiMoviesList = pick(hindiMoviesRes).filter(x => isCleanHomeItem(x));
+  const hindiSeriesList = pick(hindiSeriesRes).filter(x => isCleanHomeItem(x));
   const hindiCombined = mergeLists(pick(hindiHottestRes), hindiMoviesList, hindiSeriesList);
   if (hindiCombined.length) {
     sections.unshift({
@@ -1245,15 +1250,15 @@ export async function getHomeFeed() {
 
   const trendingRaw =
     trendingRes.status === "fulfilled"
-      ? indexList(trendingRes.value?.data?.subjectList).filter(x => x.hasResource !== false && !isNigerianContent(x))
+      ? indexList(trendingRes.value?.data?.subjectList).filter(x => x.hasResource !== false && isCleanHomeItem(x) && !isMusicOrClipSubject(x))
       : [];
-  const trendingTop10 = trendingRaw.length ? trendingRaw : (lastGoodHomeFeed?.trending || []).filter(x => !isNigerianContent(x));
+  const trendingTop10 = trendingRaw.length ? trendingRaw : (lastGoodHomeFeed?.trending || []).filter(x => isCleanHomeItem(x) && !isMusicOrClipSubject(x));
   const trending = mergeOrdered(
-    indiaBangladeshTrending.slice(0, 12),
-    trendingTop10.slice(0, 12),
-    latestMoviesPool.slice(0, 10),
-    latestSeriesPool.slice(0, 8)
-  );
+    indiaBangladeshTrending.slice(0, 14),
+    trendingTop10.slice(0, 16),
+    pick(hindiHottestRes).slice(0, 8),
+    southMerged.slice(0, 8)
+  ).filter(x => isCleanHomeItem(x) && !isMusicOrClipSubject(x));
   const rawUpcoming =
     upcomingRes.status === "fulfilled" ? indexList(upcomingRes.value?.data?.items) : [];
   const upcomingPool = rawUpcoming.length ? rawUpcoming : (upcoming.length ? upcoming : (lastGoodHomeFeed?.upcoming || []));
@@ -1279,17 +1284,29 @@ export async function getHomeFeed() {
     ...bengaliMerged,
     ...latestSeriesPool,
     ...finalSections.flatMap(s => s.items || [])
-  ].filter(x => x && !isNigerianContent(x));
+  ].filter(x => isCleanHomeItem(x));
   const uniqPool = [...new Map(allPool.filter(x => x && (x.subjectId || x.path)).map(x => [x.subjectId || x.path, x])).values()];
   const recentTopRatedPool = uniqPool.filter(x => Number(x.rating) > 0 && parseReleaseTs(x) >= minFreshTs);
   const imdbTopRated = [...(recentTopRatedPool.length >= 10 ? recentTopRatedPool : uniqPool.filter(x => Number(x.rating) > 0))]
     .sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0) || parseReleaseTs(b) - parseReleaseTs(a))
     .slice(0, 24);
 
+  const recentlyAddedBdIndiaTrending = mergeOrdered(
+    indiaBangladeshTrending,
+    bengaliMerged,
+    pick(hindiHottestRes),
+    hindiMoviesList,
+    hindiSeriesList,
+    southMerged,
+    trending,
+    latestMoviesPool.filter(isBdOrIndiaContent),
+    latestSeriesPool.filter(isBdOrIndiaContent)
+  ).filter(x => isCleanHomeItem(x) && !isMusicOrClipSubject(x) && !isUpcomingUnreleased(x));
+
   const curated = {
     indiaBangladeshTrending: indiaBangladeshTrending.length ? indiaBangladeshTrending : (lastGoodHomeFeed?.curated?.indiaBangladeshTrending || []),
     trending,
-    top10: sortByReleaseNewest(pick(top10Res, trendingTop10.slice(0, 10)).filter(x => !isNigerianContent(x)).slice(0, 10)),
+    top10: sortByReleaseNewest(pick(top10Res, trendingTop10.slice(0, 10)).filter(x => isCleanHomeItem(x)).slice(0, 10)),
     hindiMovies: hindiMoviesList.length || pick(hindiHottestRes).length
       ? sortByReleaseNewest(mergeOrdered(pick(hindiHottestRes), hindiMoviesList))
       : (lastGoodHomeFeed?.curated?.hindiMovies || []),
@@ -1300,23 +1317,25 @@ export async function getHomeFeed() {
     anime: animeMerged.length ? animeMerged : (lastGoodHomeFeed?.curated?.anime || []),
     hollywood: sortByReleaseNewest(pick(hollywoodRes, lastGoodHomeFeed?.curated?.hollywood || [])),
     bengali: bengaliMerged.length ? bengaliMerged : (lastGoodHomeFeed?.curated?.bengali || []),
-    recentlyAdded: mergeLists(latestMoviesPool, latestSeriesPool, trending).slice(0, 30),
+    recentlyAdded: (recentlyAddedBdIndiaTrending.length ? recentlyAddedBdIndiaTrending : trending).slice(0, 30),
     recentlyUpdated: sortByReleaseNewest(latestSeriesPool),
     imdbTopRated,
     upcoming: upcomingList
   };
 
   const mergedBanners = mergeOrdered(
-    banners,
-    indiaBangladeshTrending.slice(0, 4),
-    trending.slice(0, 6)
-  ).filter(x => x && x.poster && x.hasResource !== false && !isNigerianContent(x)).slice(0, 10);
+    indiaBangladeshTrending.slice(0, 6),
+    bengaliMerged.slice(0, 4),
+    trending.slice(0, 8),
+    banners.filter(x => isBdOrIndiaContent(x) || trending.some(t => (t.subjectId || t.path) === (x.subjectId || x.path))),
+    banners
+  ).filter(x => x && x.poster && x.hasResource !== false && isCleanHomeItem(x) && !isMusicOrClipSubject(x) && !isUpcomingUnreleased(x)).slice(0, 10);
 
   const result = {
     ok: true,
     categories: CATEGORIES,
     platforms,
-    banners: mergedBanners.length ? mergedBanners : (lastGoodHomeFeed?.banners || []).filter(x => !isNigerianContent(x)),
+    banners: mergedBanners.length ? mergedBanners : (lastGoodHomeFeed?.banners || []).filter(x => isCleanHomeItem(x)),
     trending,
     upcoming: upcomingList,
     sections: finalSections,

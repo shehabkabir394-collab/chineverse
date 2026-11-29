@@ -1140,13 +1140,13 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
         if (deForbiddenCount >= 1 && !addedNew && isCinePulseConfigured()) {
           break;
         }
-      } else if (deForbiddenCount >= 2) {
+      } else if (deForbiddenCount >= 4) {
         break;
       }
     }
 
     if (!sawDeTemporary && isAuthOrForbiddenError(lastErr)) {
-      mirrorsBlockedUntil = Date.now() + 8000;
+      mirrorsBlockedUntil = Date.now() + 4000;
       mlbdDirectMirrorsBlocked = true;
       deleteStaleCached(cacheKey);
       throw lastErr;
@@ -1157,7 +1157,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       if (stale) return stale;
     }
 
-    mirrorsBlockedUntil = Date.now() + 5000;
+    mirrorsBlockedUntil = Date.now() + 3000;
     mlbdDirectMirrorsBlocked = true;
     throw lastErr || new Error("All MovieStreamBD mirrors are currently unreachable");
   })();

@@ -20,6 +20,13 @@ import {
 } from "../../../movielinkbd-api.js";
 import { handleMockMovieApi } from "../../../mock-catalog.js";
 import { isKnownProtectedMediaHost } from "../../../lib/media-delivery.js";
+import {
+  isBdOrIndiaContent,
+  isFilipinoOrPinoyContent,
+  isMusicOrClipSubject,
+  isNigerianContent,
+  isUpcomingUnreleased
+} from "../../../lib/catalog-rules.js";
 
 const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
 const CINEPULSE_ROUTES = {
@@ -56,6 +63,8 @@ function json(data, status = 200, cacheControl = "no-store") {
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": cacheControl,
+      "cdn-cache-control": "no-store",
+      "cloudflare-cdn-cache-control": "no-store",
       "x-content-type-options": "nosniff",
       "referrer-policy": "strict-origin-when-cross-origin"
     }
@@ -277,43 +286,71 @@ export async function onRequest({ request, env, params }) {
       const mlbdDirectOk = isMlbdDirectPlaybackAvailable();
       payload.mlbdDirectAvailable = mlbdDirectOk;
       const isDirectPlayable = x => Boolean(x && x.hasResource !== false && (mlbdDirectOk || x.source !== "movielinkbd" || x.mbSubjectId));
+      const isCleanFeatured = x => Boolean(
+        x &&
+        x.hasResource !== false &&
+        !isNigerianContent(x) &&
+        !isFilipinoOrPinoyContent(x) &&
+        !isMusicOrClipSubject(x) &&
+        !isUpcomingUnreleased(x)
+      );
+      const trendingIds = new Set(
+        [...(payload.mlbdTrending || []), ...(payload.trending || []), ...(payload.curated?.trending || []), ...(payload.curated?.top10 || [])]
+          .map(x => x?.path || x?.subjectId || x?.title)
+          .filter(Boolean)
+      );
+      const sortFeatured = (a, b) => {
+        const score = x =>
+          (isDirectPlayable(x) ? 8 : 0) +
+          (isBdOrIndiaContent(x) ? 4 : 0) +
+          (trendingIds.has(x?.path || x?.subjectId || x?.title) ? 2 : 0);
+        return score(b) - score(a);
+      };
       const recentSeen = new Set();
       const recentPoolRaw = [
-        ...mlbdFreshItems,
-        ...(payload.mlbdBangla || []).slice(0, 12),
-        ...(payload.curated?.recentlyAdded || []),
-        ...(payload.curated?.latestMovies || []),
-        ...(payload.curated?.recentlyUpdated || []),
-        ...(payload.mlbdTrending || []).slice(0, 12)
+        ...mlbdFreshItems.filter(isBdOrIndiaContent),
+        ...(payload.mlbdBangla || []),
+        ...(payload.curated?.indiaBangladeshTrending || []),
+        ...(payload.curated?.bengali || []),
+        ...(payload.mlbdTrending || []),
+        ...(payload.curated?.hindiMovies || []),
+        ...(payload.curated?.hindiSeries || []),
+        ...(payload.curated?.southIndian || []),
+        ...(payload.trending || []),
+        ...(payload.curated?.trending || []),
+        ...(payload.curated?.top10 || [])
       ].filter(x => {
-        if (!x || x.hasResource === false) return false;
+        if (!isCleanFeatured(x)) return false;
         const k = x.path || x.subjectId || x.title;
         if (!k || recentSeen.has(k)) return false;
         recentSeen.add(k);
         return true;
       });
-      payload.recentlyUploaded = (mlbdDirectOk
-        ? recentPoolRaw
-        : [...recentPoolRaw].sort((a, b) => (isDirectPlayable(b) ? 1 : 0) - (isDirectPlayable(a) ? 1 : 0))
-      ).slice(0, 30);
+      payload.recentlyUploaded = [...recentPoolRaw].sort(sortFeatured).slice(0, 30);
       const bannerSeen = new Set();
-      const bannerPoolRaw = [...payload.recentlyUploaded.slice(0, 8), ...(payload.banners || []), ...mlbdBanners]
+      const bannerPoolRaw = [
+        ...(payload.curated?.indiaBangladeshTrending || []).slice(0, 6),
+        ...(payload.mlbdBangla || []).slice(0, 6),
+        ...(payload.mlbdTrending || []).slice(0, 6),
+        ...(payload.trending || []).slice(0, 6),
+        ...payload.recentlyUploaded.slice(0, 8),
+        ...(payload.banners || []).filter(x => isBdOrIndiaContent(x) || trendingIds.has(x?.path || x?.subjectId || x?.title)),
+        ...mlbdBanners.filter(isBdOrIndiaContent)
+      ]
         .filter(x => {
-          if (!x || x.hasResource === false) return false;
+          if (!isCleanFeatured(x)) return false;
           const k = x.path || x.subjectId || x.title;
           if (!k || bannerSeen.has(k)) return false;
           bannerSeen.add(k);
           return true;
         });
-      payload.banners = (mlbdDirectOk
-        ? bannerPoolRaw
-        : [...bannerPoolRaw].sort((a, b) => (isDirectPlayable(b) ? 1 : 0) - (isDirectPlayable(a) ? 1 : 0))
-      ).slice(0, 10);
+      payload.banners = [...bannerPoolRaw].sort(sortFeatured).slice(0, 10);
       if (payload.curated && Array.isArray(payload.mlbdBangla) && payload.mlbdBangla.length) {
         const existingIb = Array.isArray(payload.curated.indiaBangladeshTrending) ? payload.curated.indiaBangladeshTrending : [];
         const ibSeen = new Set();
         payload.curated.indiaBangladeshTrending = [...payload.mlbdBangla.slice(0, 10), ...existingIb]
           .filter(x => {
+            if (!isCleanFeatured(x)) return false;
             const k = x?.path || x?.subjectId || x?.title;
             if (!k || ibSeen.has(k)) return false;
             ibSeen.add(k);
@@ -321,9 +358,9 @@ export async function onRequest({ request, env, params }) {
           })
           .slice(0, 28);
       }
-      const hasMb = Boolean((payload.sections?.length || 0) > 0 || (payload.trending?.length || 0) > 0);
-      const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) > 0);
-      return json(payload, 200, hasMb && hasLiveMlbd ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+      const hasMb = Boolean((payload.sections?.length || 0) >= 2 && (payload.trending?.length || 0) >= 4);
+      const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) >= 2);
+      return json(payload, 200, hasMb && hasLiveMlbd ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
     }
 
     if (legacy === "categories") {

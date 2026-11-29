@@ -33,6 +33,31 @@
     if (/^(?:akotagiri|save\s+my\s+life\s*2|the\s+wrong\s+boyfriend|love\s+is\s+blind|husband\s+on\s+lease|his\s+unloved\s+wife|unbreakable\s+bonds)$/i.test(title) && !/\b(?:india|korean|japan|china|bangla|hindi|united\s+states|uk|turkey)\b/i.test(`${country} ${item.language || ""}`)) return true;
     return false;
   };
+  const isBdOrIndia = item => {
+    if (!item || typeof item !== "object") return false;
+    if (item._hindiCatalog === true || item.isHindiDubbed === true) return true;
+    const country = String(item.country || item.countryName || "").trim();
+    if (/\b(?:bangladesh|india)\b/i.test(country)) return true;
+    const lang = String(item.language || item.audioLanguage || "").trim();
+    if (/\b(?:bangla|bengali|hindi|tamil|telugu|malayalam|kannada|punjabi|marathi|gujarati|bhojpuri)\b/i.test(lang)) return true;
+    const hay = `${item.title || ""} ${item.genre || ""} ${item.platform || ""} ${item.typeBadge || ""} ${item.path || ""}`;
+    return /\b(?:bangladesh|bangla|bengali|dhallywood|natok|chorki|hoichoi|bongo|toffee|deepto|bioscope|india|indian|bollywood|tollywood|kollywood|mollywood|sandalwood|hindi|dubbed|tamil|telugu|malayalam|kannada|punjabi|marathi|zee5|sonyliv|hotstar|jiohotstar|jiocinema|bachelor\s*point|borbaad|taandob|toofan|saiyaara|irumudi|indian\s+idol|sa\s+re\s+ga\s+ma\s+pa|dadagiri|gopal\s+bhar)\b/i.test(hay);
+  };
+  const isFilipinoOrPinoy = (item, sectionTitle = "") => {
+    const sec = String(sectionTitle || "").trim();
+    if (sec && /\b(?:filipino|tagalog|pinoy|philippines|vivamax)\b/i.test(sec)) return true;
+    if (!item || typeof item !== "object") return false;
+    const title = String(item.title || "").trim();
+    const lang = String(item.language || item.audioLanguage || "").trim();
+    if (item._hindiCatalog === true || item.isHindiDubbed === true || /\b(?:hindi|bangla|bengali|tamil|telugu|malayalam|kannada|urdu)\b/i.test(`${title} ${lang}`)) {
+      return false;
+    }
+    const country = String(item.country || item.countryName || "").trim();
+    if (/\b(?:philippines|pinoy)\b/i.test(country)) return true;
+    if (/\b(?:filipino|tagalog|pinoy|cebuano|bisaya|ilokano)\b/i.test(lang)) return true;
+    const hay = `${title} ${item.genre || ""} ${item.platform || ""} ${item.description || item.storyline || ""}`;
+    return /\b(?:vivamax|vmx|pinoy|tagalog|tatlong\s+tatay|pakitong|isa,?\s*dalawa,?\s*takbo|milyonaryong\s+mini|divino:\s*the\s*blessed\s*man|batang\s+quiapo)\b/i.test(hay);
+  };
   const isUpcomingUnreleased = item => {
     if (!item || typeof item !== "object") return false;
     const endToday = getEndOfTodayMs();
@@ -68,9 +93,12 @@
 
   const WATCHLIST_KEY = "cv_watchlist_v1";
   const SPORTS_REMINDER_KEY = "cv_sports_reminders_v1";
-  const HOME_CACHE_KEY = "cv_home_cache_v4";
-  const HOME_CACHE_TTL_MS = 20 * 60 * 1000;
-  try { localStorage.removeItem("cv_home_cache_v3"); } catch {}
+  const HOME_CACHE_KEY = "cv_home_cache_v5";
+  const HOME_CACHE_TTL_MS = 10 * 60 * 1000;
+  try {
+    localStorage.removeItem("cv_home_cache_v3");
+    localStorage.removeItem("cv_home_cache_v4");
+  } catch {}
 
   const EXPLORE_CATEGORIES = [
     { icon: "🇧🇩", title: "Bangla", href: "catalog.html?category=%2Flanguage%2Fbangla" },
@@ -1011,7 +1039,7 @@
     const seenTitles = new Set();
     const out = [];
     for (const item of Array.isArray(list) ? list : []) {
-      if (!item || isNigerian(item)) continue;
+      if (!item || isNigerian(item) || isFilipinoOrPinoy(item)) continue;
       if (item.subjectType === 6 && !/anime|animation/i.test(String(item.genre || item.typeBadge || item.title || ""))) continue;
       if (/\b(?:official\s+video|video\s+song|lyrical(?:\s+video)?|full\s+song|audio\s+song)\b/i.test(String(item.title || ""))) continue;
       const key = item.path || item.subjectId || item.title;
@@ -1045,25 +1073,47 @@
     const mlbdLatestList = Array.isArray(homeData.mlbdLatest) && homeData.mlbdLatest.length
       ? homeData.mlbdLatest
       : (mlbdFreshSec?.items || []);
+    const curated = homeData.curated || {};
+    const trendingKeys = new Set(
+      [
+        ...(Array.isArray(homeData.mlbdTrending) ? homeData.mlbdTrending : []),
+        ...(Array.isArray(homeData.trending) ? homeData.trending : []),
+        ...(curated.trending || []),
+        ...(curated.top10 || [])
+      ]
+        .map(x => x?.path || x?.subjectId || x?.title)
+        .filter(Boolean)
+    );
+    const isRealityTvShow = x => /\b(?:bigg\s*boss|dadagiri|indian\s+idol|sa\s+re\s+ga\s+ma|mtv\s+roadies|game\s+show|kbc|kaun\s+banega)\b/i.test(String(x?.title || ""));
+    const sortFeaturedBdIndiaTrending = list =>
+      [...(Array.isArray(list) ? list : [])].sort((a, b) => {
+        const score = x =>
+          (isPlayableCard(x) ? 8 : 0) +
+          (isRealityTvShow(x) ? 0 : 4) +
+          (isBdOrIndia(x) ? 3 : 0) +
+          (trendingKeys.has(x?.path || x?.subjectId || x?.title) ? 3 : 0) +
+          (x?.fromArchive ? 0 : 1);
+        const diff = score(b) - score(a);
+        if (diff !== 0) return diff;
+        return releaseTime(b) - releaseTime(a);
+      });
+
     const bannersRaw = [
-      ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : []),
-      ...mlbdLatestList,
+      ...(curated.indiaBangladeshTrending || []),
       ...(Array.isArray(homeData.mlbdBangla) ? homeData.mlbdBangla : []),
       ...(Array.isArray(homeData.mlbdTrending) ? homeData.mlbdTrending : []),
-      ...(homeData.curated?.recentlyAdded || []),
-      ...(homeData.banners || []),
-      ...(homeData.trending || [])
+      ...(Array.isArray(homeData.trending) ? homeData.trending : []),
+      ...(curated.hindiMovies || []).slice(0, 8),
+      ...(curated.southIndian || []).slice(0, 8),
+      ...mlbdLatestList.filter(isBdOrIndia),
+      ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : []).filter(x => isBdOrIndia(x) || trendingKeys.has(x?.path || x?.subjectId || x?.title)),
+      ...(Array.isArray(homeData.banners) ? homeData.banners : []).filter(x => isBdOrIndia(x) || trendingKeys.has(x?.path || x?.subjectId || x?.title))
     ];
-    const bannerSorted = sortNewestFirst(
+    const bannerSorted = sortFeaturedBdIndiaTrending(
       dedupeList(bannersRaw).filter(item => safeImg(posterOf(item)) && item.hasResource !== false && !isUpcomingUnreleased(item))
     );
-    const bannerUniq = (mlbdDirectAvailable
-      ? bannerSorted
-      : [...bannerSorted].sort((a, b) => (isPlayableCard(b) ? 1 : 0) - (isPlayableCard(a) ? 1 : 0))
-    ).slice(0, 8);
+    const bannerUniq = bannerSorted.slice(0, 8);
     renderSpotlight(bannerUniq);
-
-    const curated = homeData.curated || {};
     const sectionsPool = (Array.isArray(homeData.sections) ? homeData.sections : []).flatMap(s => s.items || []);
     const allPool = dedupeList([
       ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : []),
@@ -1120,19 +1170,25 @@
       });
     };
 
-    const recentlyUploadedItems = prioritizePostered(
+    const recentlyUploadedItems = sortFeaturedBdIndiaTrending(
       dedupeList([
-        ...mlbdLatestList,
-        ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : []),
+        ...(curated.indiaBangladeshTrending || []),
         ...(Array.isArray(homeData.mlbdBangla) ? homeData.mlbdBangla : []),
-        ...(curated.recentlyAdded || []),
-        ...(curated.latestMovies || []),
-        ...(curated.recentlyUpdated || [])
-      ]).filter(x => !isUpcomingUnreleased(x))
+        ...(curated.bengali || []),
+        ...mlbdLatestList.filter(isBdOrIndia),
+        ...(Array.isArray(homeData.mlbdTrending) ? homeData.mlbdTrending : []),
+        ...(curated.hindiMovies || []),
+        ...(curated.hindiSeries || []),
+        ...(curated.southIndian || []),
+        ...(Array.isArray(homeData.trending) ? homeData.trending : []),
+        ...(curated.trending || []),
+        ...(curated.top10 || []),
+        ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : [])
+      ]).filter(x => safeImg(posterOf(x)) && !isUpcomingUnreleased(x))
     );
 
     const mlbdSectionShelves = mlbdSections
-      .filter(sec => !isNigerian(null, sec?.title))
+      .filter(sec => !isNigerian(null, sec?.title) && !isFilipinoOrPinoy(null, sec?.title))
       .map(sec => {
         let cleanTitle = stripCatBrand(String(sec?.title || "").trim());
         if (/^latest movies$/i.test(cleanTitle.replace(/[^\p{L}\p{N}\s]+/gu, "").trim())) {
@@ -1164,9 +1220,9 @@
     const orderedShelves = [
       ...(recentlyUploadedItems.length
         ? [{
-            title: "🆕 Recently Uploaded",
+            title: "🔥 Trending & BD/India",
             items: recentlyUploadedItems,
-            moreHref: "catalog.html?category=%2Fnew"
+            moreHref: "catalog.html?category=%2Fmostwatch%2F7d"
           }]
         : []),
       {
@@ -1350,7 +1406,7 @@
       return;
     }
 
-    const initialCount = 3;
+    const initialCount = 6;
     const firstBatch = allShelves.slice(0, initialCount);
     const restBatch = allShelves.slice(initialCount);
     sectionsRoot.innerHTML = firstBatch.map((s, idx) => buildShelfHtml(s, idx)).join("");
@@ -1388,7 +1444,7 @@
           if (entries.some(en => en.isIntersecting)) {
             appendNextChunk();
           }
-        }, { rootMargin: "900px 0px" });
+        }, { rootMargin: "1600px 0px" });
         shelfObserver.observe(sentinel);
       } else {
         const scheduleNext = () => {
@@ -1646,14 +1702,14 @@
   function isFullHomeContent(payload) {
     if (!hasHomeContent(payload) || payload?.isMockFallback) return false;
     const hasMb = Boolean(
-      (Array.isArray(payload.sections) && payload.sections.length > 0) ||
-      (Array.isArray(payload.trending) && payload.trending.length > 0) ||
-      (payload.curated && Object.values(payload.curated).some(v => Array.isArray(v) && v.length > 0))
+      ((Array.isArray(payload.sections) && payload.sections.length >= 2) || (Array.isArray(payload.curated?.hindiMovies) && payload.curated.hindiMovies.length >= 4)) &&
+      ((Array.isArray(payload.trending) && payload.trending.length >= 4) || (Array.isArray(payload.curated?.southIndian) && payload.curated.southIndian.length >= 4))
     );
     const hasMlbd = Boolean(
       Array.isArray(payload.mlbdSections) &&
-      payload.mlbdSections.length > 0 &&
-      payload.mlbdContentSource !== "archive"
+      payload.mlbdSections.length >= 2 &&
+      payload.mlbdContentSource !== "archive" &&
+      ((Array.isArray(payload.mlbdLatest) && payload.mlbdLatest.length >= 4) || (Array.isArray(payload.mlbdTrending) && payload.mlbdTrending.length >= 4))
     );
     return hasMb && hasMlbd;
   }
@@ -1762,7 +1818,13 @@
       } else {
         loadAllCategories(true);
       }
-      const homeUpgraded = Boolean(renderedFromCache && countHomeShelves(d) > countHomeShelves(cachedHome));
+      const homeUpgraded = Boolean(
+        renderedFromCache && (
+          !isFullHomeContent(cachedHome) ||
+          countHomeShelves(d) > countHomeShelves(cachedHome) ||
+          (d.recentlyUploaded?.length || 0) > (cachedHome.recentlyUploaded?.length || 0)
+        )
+      );
       if (isHomeView && (!renderedFromCache || window.scrollY < 180 || homeUpgraded)) {
         const prevY = window.scrollY;
         renderHomeView();
