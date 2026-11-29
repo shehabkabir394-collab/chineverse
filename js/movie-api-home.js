@@ -2101,16 +2101,29 @@
         d = await pre.catch(() => null);
       }
       if (!d || d.ok !== true || !hasHomeContent(d)) {
-        const r = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
-        d = await r.json();
-        if (!r.ok || d.ok !== true) throw new Error(d.error || "API unavailable");
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const r = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
+            const cand = await r.json().catch(() => null);
+            if (r.ok && cand?.ok === true && hasHomeContent(cand)) {
+              d = cand;
+              break;
+            }
+            if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 1400));
+            else throw new Error(cand?.error || `HTTP ${r.status || 502}`);
+          } catch (fetchErr) {
+            if (attempt === 1) throw fetchErr;
+            await new Promise(resolve => setTimeout(resolve, 1400));
+          }
+        }
       }
 
       const applyHomePayload = (nextPayload, { allowIfScrolled = false } = {}) => {
-        const prevRenderedSig = renderedFromCache || homeData ? homeFeedSignature(homeData) : "";
+        const hadPrev = Boolean(renderedFromCache || homeData);
+        const prevRenderedSig = hadPrev ? homeFeedSignature(homeData) : "";
         const nextSig = homeFeedSignature(nextPayload);
         const upgraded = Boolean(
-          (renderedFromCache || homeData) && (
+          hadPrev && (
             !isFullHomeContent(homeData) ||
             countHomeShelves(nextPayload) > countHomeShelves(homeData) ||
             (nextPayload.recentlyUploaded?.length || 0) > (homeData?.recentlyUploaded?.length || 0) ||
@@ -2150,7 +2163,16 @@
     } catch (err) {
       loadAllCategories(false);
       if (!renderedFromCache) {
-        statusEl.textContent = "Could not load catalog: " + (err?.message || "Network error");
+        statusEl.hidden = false;
+        statusEl.innerHTML = `Could not load catalog (${esc(err?.message || "Network error")}). <button type="button" id="cvRetryHomeInitBtn" class="cv-btn-glass" style="margin-left:10px;padding:6px 14px;font-size:13px">Retry</button>`;
+        const retryInitBtn = $("#cvRetryHomeInitBtn");
+        if (retryInitBtn) {
+          retryInitBtn.onclick = () => {
+            retryInitBtn.disabled = true;
+            retryInitBtn.textContent = "Loading…";
+            init();
+          };
+        }
       }
     }
   }

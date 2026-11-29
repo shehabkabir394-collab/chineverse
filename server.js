@@ -2983,10 +2983,11 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
   const hasCardPoster = x => Boolean(x?.poster || x?.previewImage);
   const withHomeCap = (p, ms, fallback = null) =>
     Promise.race([Promise.resolve(p).catch(() => fallback), new Promise(r => setTimeout(() => r(fallback), ms))]);
+  const isColdStart = !hasCachedHomeContent(mergedHomeCache);
   const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
-    withHomeCap(handleMovieBoxRoute("home", query), 17000, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
-    withHomeCap(getMlbdHomeFeed(), 16500, null),
-    withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 12000, null)
+    withHomeCap(handleMovieBoxRoute("home", query), isColdStart ? 10500 : 17000, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
+    withHomeCap(getMlbdHomeFeed(), isColdStart ? 10500 : 16500, null),
+    withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), isColdStart ? 8500 : 12000, null)
   ]);
   let resolvedMlbd = mlbdRes.status === "fulfilled" && mlbdRes.value?.ok ? mlbdRes.value : null;
   if (!resolvedMlbd || (!resolvedMlbd.sections?.length && !resolvedMlbd.latest?.length)) {
