@@ -2029,14 +2029,25 @@
     ].join("|");
   }
 
+  function isUsableHomeSnapshot(payload) {
+    if (!hasHomeContent(payload) || payload?.isMockFallback) return false;
+    const hasMb = Boolean(
+      ((Array.isArray(payload.sections) && payload.sections.length >= 2) || (Array.isArray(payload.curated?.hindiMovies) && payload.curated.hindiMovies.length >= 4)) &&
+      ((Array.isArray(payload.trending) && payload.trending.length >= 4) || (Array.isArray(payload.curated?.southIndian) && payload.curated.southIndian.length >= 4))
+    );
+    const hasMlbd = Boolean(Array.isArray(payload.mlbdSections) && payload.mlbdSections.length >= 2);
+    return hasMb && hasMlbd;
+  }
+
   function readCachedHomeSnapshot() {
     try {
       const raw = localStorage.getItem(HOME_CACHE_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.data || !parsed.savedAt) return null;
-      if (Date.now() - Number(parsed.savedAt) > HOME_CACHE_TTL_MS) return null;
-      if (!isFullHomeContent(parsed.data)) {
+      const maxTtl = isFullHomeContent(parsed.data) ? HOME_CACHE_TTL_MS : 90 * 1000;
+      if (Date.now() - Number(parsed.savedAt) > maxTtl) return null;
+      if (!isUsableHomeSnapshot(parsed.data)) {
         localStorage.removeItem(HOME_CACHE_KEY);
         return null;
       }
@@ -2047,7 +2058,7 @@
   }
 
   function writeCachedHomeSnapshot(payload) {
-    if (!isFullHomeContent(payload)) return;
+    if (!isUsableHomeSnapshot(payload)) return;
     try {
       const trimList = (arr, n = 18) => (Array.isArray(arr) ? arr.slice(0, n) : []);
       const slimCurated = {};
@@ -2156,14 +2167,11 @@
       applyHomePayload(d);
 
       if (!isFullHomeContent(d)) {
-        for (const delayMs of [1500, 3500]) {
-          await new Promise(resolve => setTimeout(resolve, delayMs));
-          const r2 = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
-          const d2 = await r2.json().catch(() => null);
-          if (r2.ok && d2?.ok === true && (isFullHomeContent(d2) || countHomeShelves(d2) > countHomeShelves(homeData))) {
-            applyHomePayload(d2, { allowIfScrolled: true });
-            if (isFullHomeContent(d2)) break;
-          }
+        await new Promise(resolve => setTimeout(resolve, 2500));
+        const r2 = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
+        const d2 = await r2.json().catch(() => null);
+        if (r2.ok && d2?.ok === true && (isFullHomeContent(d2) || countHomeShelves(d2) > countHomeShelves(homeData))) {
+          applyHomePayload(d2, { allowIfScrolled: true });
         }
       }
     } catch (err) {

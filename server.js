@@ -3344,6 +3344,10 @@ function hasCachedHomeContent(entry) {
   );
 }
 
+function isUsableHomePayload(p) {
+  return hasMbHomeContent(p) || hasMlbdHomeContent(p);
+}
+
 async function getMergedHomePayloadCached(query = new URLSearchParams()) {
   const qs = query.toString();
   if (qs) {
@@ -3352,7 +3356,8 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
   const now = Date.now();
   const hasContent = hasCachedHomeContent(mergedHomeCache);
   const isComplete = isCompleteHomePayload(mergedHomeCache?.payload);
-  const effectiveFreshMs = isComplete ? HOME_FRESH_MS : 3000;
+  const isUsable = isUsableHomePayload(mergedHomeCache?.payload);
+  const effectiveFreshMs = isComplete ? HOME_FRESH_MS : (isUsable ? 15000 : 3000);
   if (hasContent && now - mergedHomeCache.builtAt < effectiveFreshMs) {
     return mergedHomeCache;
   }
@@ -3375,7 +3380,7 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
     }
     return mergedHomeInFlight;
   };
-  if (hasContent && isComplete && now - mergedHomeCache.builtAt < HOME_STALE_MS) {
+  if (hasContent && (isComplete || isUsable) && now - mergedHomeCache.builtAt < HOME_STALE_MS) {
     ensureHomeRefresh();
     return mergedHomeCache;
   }
