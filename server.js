@@ -1094,6 +1094,79 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+
+app.get("/api/cinepulse-health", async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const checkedAt = new Date().toISOString();
+
+  if (!isCinePulseConfigured()) {
+    return res.status(503).json({
+      ok: false,
+      configured: false,
+      status: { ok: false, errorCode: "API_KEY_MISSING" },
+      movielinkbd: { ok: false, hasData: false, itemCount: 0 },
+      checkedAt
+    });
+  }
+
+  try {
+    const [statusCheck, homeCheck] = await Promise.all([
+      fetchCinePulseApi("status", {}, { timeoutMs: 9000 }),
+      fetchCinePulseApi("home", { source: "movielinkbd", lang: "en" }, { timeoutMs: 12000 })
+    ]);
+
+    const homeRoot = homeCheck?.data?.separated?.movielinkbd || homeCheck?.data?.movielinkbd || homeCheck?.data || {};
+    const sections = [
+      ...(Array.isArray(homeRoot.mlbdSections) ? homeRoot.mlbdSections : []),
+      ...(Array.isArray(homeRoot.sections) ? homeRoot.sections : [])
+    ];
+    const sectionItemCount = sections.reduce(
+      (sum, section) => sum + (Array.isArray(section?.items) ? section.items.length : 0),
+      0
+    );
+    const itemCount = Math.max(
+      sectionItemCount,
+      Array.isArray(homeRoot.items) ? homeRoot.items.length : 0,
+      Array.isArray(homeRoot.latestUploads) ? homeRoot.latestUploads.length : 0,
+      Array.isArray(homeRoot.mlbdLatest) ? homeRoot.mlbdLatest.length : 0,
+      Array.isArray(homeRoot.trending) ? homeRoot.trending.length : 0
+    );
+    const hasData = Boolean(homeCheck?.ok && itemCount > 0);
+
+    return res.status(200).json({
+      ok: Boolean(statusCheck?.ok && homeCheck?.ok && hasData),
+      configured: true,
+      upstream: CINEPULSE_UPSTREAM,
+      status: {
+        ok: Boolean(statusCheck?.ok),
+        httpStatus: Number(statusCheck?.status || 0),
+        errorCode: statusCheck?.errorCode || null,
+        isAuthError: Boolean(statusCheck?.isAuthError),
+        isCloudflareBlock: Boolean(statusCheck?.isCloudflareBlock)
+      },
+      movielinkbd: {
+        ok: Boolean(homeCheck?.ok),
+        hasData,
+        httpStatus: Number(homeCheck?.status || 0),
+        errorCode: homeCheck?.errorCode || null,
+        isAuthError: Boolean(homeCheck?.isAuthError),
+        isCloudflareBlock: Boolean(homeCheck?.isCloudflareBlock),
+        sectionCount: sections.length,
+        itemCount,
+        activeMirror: String(homeRoot.activeMirror || "CinePulse Gateway")
+      },
+      checkedAt
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      configured: true,
+      error: err?.name === "TimeoutError" ? "CinePulse health check timed out" : "CinePulse health check failed",
+      checkedAt
+    });
+  }
+});
+
 app.all("/api/cinepulse/v1/*", async (req, res) => {
   if (req.method !== "GET" && req.method !== "HEAD") {
     return res.status(405).json({ ok: false, error: "Method not allowed" });
