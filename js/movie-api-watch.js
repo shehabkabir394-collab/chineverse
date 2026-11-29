@@ -623,6 +623,10 @@
           <b id="cvModalBnSubVal">OFF</b>
         </button>
         <div id="cvModalSubTracks" class="cv-sub-pill-strip" hidden></div>
+        <button type="button" id="cvModalExtractSubBtn" class="cv-ps-action-row" style="margin-top:6px">
+          <span>Extract Embedded Subtitles (MKV)</span>
+          <b id="cvModalExtractSubVal" style="color:#fca5a5">Extract</b>
+        </button>
 
         <div id="cvModalAudioSection" hidden>
           <div class="cv-ps-action-row"><span>Audio Track (Multi-Audio)</span></div>
@@ -695,6 +699,10 @@
         syncPlayerUiState();
         return;
       }
+      if (e.target.closest("#cvModalExtractSubBtn")) {
+        extractEmbeddedMkvSubtitles();
+        return;
+      }
       const subBtn = e.target.closest("[data-set-sub]");
       if (subBtn && playerApi) {
         playerApi.setActiveSubtitle(Number(subBtn.dataset.setSub));
@@ -724,6 +732,140 @@
     });
 
     return modal;
+  }
+
+  let mkvSubExtracting = false;
+  async function extractEmbeddedMkvSubtitles() {
+    if (mkvSubExtracting) return;
+    const activeSrc = playerApi?.getActiveSource?.() || currentPlayableSources[0];
+    const targetUrl = String(activeSrc?.originalUrl || activeSrc?.directUrl || activeSrc?.url || "").trim();
+    if (!targetUrl) {
+      showToast("ভিডিও স্ট্রিম লোড হওয়ার পর আবার চেষ্টা করুন");
+      return;
+    }
+    const statusLabel = $("#cvModalExtractSubVal");
+    mkvSubExtracting = true;
+    if (statusLabel) statusLabel.textContent = "Extracting…";
+    try {
+      const video = $("#movieWatchVideo");
+      const curSec = Math.max(0, Math.floor(video?.currentTime || 0));
+      let resp = await fetch(`/api/subtitles/extract?url=${encodeURIComponent(targetUrl)}&mode=probe`);
+      let data = await resp.json().catch(() => ({}));
+      if ((!resp.ok || !data?.ok || !data?.vtt) && curSec >= 0) {
+        resp = await fetch(`/api/subtitles/extract?url=${encodeURIComponent(targetUrl)}&mode=window&start=${curSec}`);
+        data = await resp.json().catch(() => ({}));
+      }
+      if (!resp.ok || !data?.ok || !data?.vtt) {
+        throw new Error(data?.error || "No embedded MKV subtitle track found");
+      }
+      const blobUrl = URL.createObjectURL(new Blob([data.vtt], { type: "text/vtt" }));
+      const nextSub = { label: "Embedded (MKV)", language: "en", url: blobUrl };
+      currentSubtitles = [...currentSubtitles.filter(s => s?.label !== "Embedded (MKV)"), nextSub];
+      if (playerApi?.setSubtitles) {
+        await playerApi.setSubtitles(currentSubtitles);
+        const st = playerApi.getState();
+        const foundIdx = (st?.subtitles || []).findIndex(s => s.label === "Embedded (MKV)");
+        if (foundIdx >= 0) playerApi.setActiveSubtitle(foundIdx);
+      }
+      if (statusLabel) statusLabel.textContent = "Loaded ✓";
+      syncPlayerUiState();
+      showToast("MKV সাবটাইটেল যুক্ত হয়েছে!");
+    } catch (err) {
+      if (statusLabel) statusLabel.textContent = "Unavailable";
+      showToast(err?.message || "এমবেডেড সাবটাইটেল পাওয়া যায়নি");
+    } finally {
+      mkvSubExtracting = false;
+    }
+  }
+
+  function closeReportModal() {
+    const m = $("#cvBrokenReportModal");
+    if (!m) return;
+    m.remove();
+    document.body.classList.remove("cv-modal-open");
+  }
+
+  function openBrokenLinkReportModal() {
+    closeReportModal();
+    const ep = episodes[selectedEpIdx];
+    const epLabel = watchDetail?.isMovie
+      ? "Full Movie"
+      : `S${String(Number(ep?.seasonNumber ?? ep?.se ?? 1) || 1).padStart(2, "0")}E${String(Number(ep?.episodeNumber ?? ep?.number ?? selectedEpIdx + 1) || 1).padStart(2, "0")}`;
+    const title = watchDetail?.title || requestedTitle || "Untitled";
+
+    const modal = document.createElement("div");
+    modal.id = "cvBrokenReportModal";
+    modal.className = "cv-details-modal";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-label", "Report Broken Video Link");
+    modal.innerHTML = `
+      <div class="cv-details-backdrop" data-close-report></div>
+      <div class="cv-req-sheet">
+        <button type="button" class="cv-details-close" data-close-report aria-label="Close report modal">×</button>
+        <h2 class="cv-req-title">⚠️ Report Broken Link (লিংক রিপোর্ট)</h2>
+        <p class="cv-req-sub">${esc(title)} · ${esc(epLabel)}</p>
+        <form id="cvReportForm" class="cv-req-form">
+          <div class="cv-req-field">
+            <label for="cvReportReason">সমস্যার ধরন (Issue Type)</label>
+            <select id="cvReportReason" class="cv-req-select">
+              <option value="Video not playing / Server error">ভিডিও প্লে হচ্ছে না (Video not playing)</option>
+              <option value="Audio or Dub mismatch">অডিও বা ডাবিং সমস্যা (Audio issue)</option>
+              <option value="Subtitle missing or out of sync">সাবটাইটেল সমস্যা (Subtitle issue)</option>
+              <option value="Wrong episode or dead download link">ভুল এপিসোড / ডাউনলোড কাজ করছে না</option>
+            </select>
+          </div>
+          <div class="cv-req-field">
+            <label for="cvReportNotes">বিস্তারিত বিবরণ (ঐচ্ছিক)</label>
+            <textarea id="cvReportNotes" class="cv-req-textarea" maxlength="400" placeholder="কোন সার্ভারে সমস্যা হচ্ছে বা কী এরর দেখাচ্ছে লিখুন…"></textarea>
+          </div>
+          <button type="submit" id="cvReportSubmitBtn" class="cv-btn-blue-grad" style="width:100%">রিপোর্ট পাঠান</button>
+        </form>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    document.body.classList.add("cv-modal-open");
+
+    modal.addEventListener("click", e => {
+      if (e.target.closest("[data-close-report]")) closeReportModal();
+    });
+
+    $("#cvReportForm")?.addEventListener("submit", async e => {
+      e.preventDefault();
+      const reason = $("#cvReportReason")?.value || "Broken link";
+      const extra = $("#cvReportNotes")?.value?.trim() || "";
+      const notes = extra ? `${reason} — ${extra}` : reason;
+      const btn = $("#cvReportSubmitBtn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "পাঠানো হচ্ছে…";
+      }
+      try {
+        const r = await fetch("/api/requests", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "BROKEN_LINK",
+            title,
+            path,
+            episode: epLabel,
+            language: watchDetail?.language || "",
+            notes
+          })
+        });
+        const d = await r.json();
+        if (!r.ok || !d?.ok) throw new Error(d?.error || "Report failed");
+        showToast("রিপোর্ট জমা হয়েছে! দ্রুত লিংক ঠিক করা হবে।");
+        closeReportModal();
+      } catch (err) {
+        showToast(err?.message || "রিপোর্ট পাঠানো যায়নি");
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "রিপোর্ট পাঠান";
+        }
+      }
+    });
   }
 
   function openSettingsModal() {
@@ -1679,6 +1821,10 @@
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                   <span>Download</span>
                 </a>
+                <button type="button" id="cvWatchReportBtn" class="cv-util-pill" style="border-color:rgba(251,146,60,.4);color:#fdba74">
+                  <span aria-hidden="true">⚠️</span>
+                  <span>Report Link</span>
+                </button>
               </div>
               <div id="cvStreamStatusText" style="margin-top:8px;font-size:12px;color:#98a2b3" aria-live="polite">Preparing stream…</div>
               <div id="cvOfflineBar" hidden style="margin-top:8px;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px">
@@ -1770,6 +1916,7 @@
       });
       $("#cvUtilSub")?.addEventListener("click", openSettingsModal);
       $("#cvUtilQual")?.addEventListener("click", openSettingsModal);
+      $("#cvWatchReportBtn")?.addEventListener("click", openBrokenLinkReportModal);
       $("#cvUtilOfflineSave")?.addEventListener("click", triggerWatchOfflineAction);
       $("#cvOfflinePauseBtn")?.addEventListener("click", triggerWatchOfflineAction);
       $("#cvOfflineRemoveBtn")?.addEventListener("click", async () => {

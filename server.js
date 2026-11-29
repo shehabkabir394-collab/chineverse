@@ -64,6 +64,7 @@ import {
   normalizeCinePulsePayload,
   normalizeCinePulseRoute
 } from "./lib/cinepulse-api.js";
+import { createLiveFeaturesService } from "./lib/live-features.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -87,6 +88,18 @@ function recordStreamEvent(evt) {
   if (recentStreamEvents.length > 30) recentStreamEvents.length = 30;
 }
 
+const liveFeatures = createLiveFeaturesService({
+  storeFilePath: path.join(__dirname, ".moviestream-requests.json"),
+  validateExternalHttpUrl,
+  resolveSafeMlbdToken,
+  verifyMediaToken,
+  getActiveMlbdReferer,
+  movieboxPlayerReferer: MOVIEBOX_PLAYER_REFERER,
+  movieboxUa: MOVIEBOX_UA,
+  cinepulseUpstream: CINEPULSE_UPSTREAM,
+  getCinepulseApiKey: () => process.env.CINEPULSE_API_KEY
+});
+
 app.set("trust proxy", true);
 
 // Force HTTPS on production domain when accessed over plain HTTP (helps social/FB links)
@@ -102,7 +115,13 @@ app.use((req, res, next) => {
 // Fast gzip compression for API JSON & text assets (>= 1 KB)
 app.use((req, res, next) => {
   const acceptEnc = String(req.headers["accept-encoding"] || "");
-  if (!/\bgzip\b/i.test(acceptEnc) || req.path.includes("-stream") || req.path.includes("cinepulse-media")) {
+  if (
+    !/\bgzip\b/i.test(acceptEnc) ||
+    req.path.includes("-stream") ||
+    req.path.includes("cinepulse-media") ||
+    req.path.startsWith("/api/v1/events") ||
+    req.path.startsWith("/api/ios-hls")
+  ) {
     return next();
   }
   const origJson = res.json.bind(res);
@@ -148,6 +167,7 @@ app.use((req, res, next) => {
     p.startsWith("/data/") ||
     p === "/data" ||
     p === "/.cinepulse-catalog-archive.json" ||
+    p === "/.moviestream-requests.json" ||
     p.startsWith("/node_modules/") ||
     p.startsWith("/.git") ||
     p.startsWith("/.env") ||
@@ -1112,6 +1132,112 @@ app.get("/api/server-health", async (req, res) => {
   } catch (err) {
     return res.status(502).json({ ok: false, error: err?.message || "Server health check failed" });
   }
+});
+
+// === 1. User Movie Requests & Broken Link Reports ===
+const liveJsonParser = express.json({ limit: "32kb" });
+
+app.get("/api/requests", (req, res) => {
+  setApiNoEdgeCache(res, 0);
+  return res.json({
+    ok: true,
+    requests: liveFeatures.listRequests(req.query?.limit || 50)
+  });
+});
+
+app.post("/api/requests", liveJsonParser, (req, res) => {
+  setApiNoEdgeCache(res, 0);
+  const out = liveFeatures.createRequest(req.body || {});
+  return res.status(out.status || (out.ok ? 201 : 400)).json(out);
+});
+
+// === 2. Live Notifications Bell & Feed ===
+app.get("/api/notifications", (req, res) => {
+  setApiNoEdgeCache(res, 0);
+  const notifications = liveFeatures.buildNotifications(mergedHomeCache?.payload);
+  return res.json({
+    ok: true,
+    notifications,
+    syncStatus: liveFeatures.getSyncStatus()
+  });
+});
+
+app.post("/api/notifications/broadcast", liveJsonParser, (req, res) => {
+  setApiNoEdgeCache(res, 0);
+  const out = liveFeatures.addBroadcastNotification(req.body || {});
+  return res.status(out.status || (out.ok ? 201 : 400)).json(out);
+});
+
+// === 3. Real-Time Auto-Sync & Live SSE Updates ===
+app.get("/api/v1/events", (req, res) => {
+  liveFeatures.registerSseClient(req, res);
+});
+
+app.get("/api/v1/sync-status", (_req, res) => {
+  setApiNoEdgeCache(res, 0);
+  return res.json({ ok: true, ...liveFeatures.getSyncStatus() });
+});
+
+app.all("/api/v1/sync", async (req, res) => {
+  if (req.method !== "GET" && req.method !== "POST") {
+    return res.status(405).json({ ok: false, error: "Method not allowed" });
+  }
+  setApiNoEdgeCache(res, 0);
+  if (liveFeatures.syncState.syncing) {
+    return res.json({ ok: true, skipped: true, reason: "Sync already in progress", ...liveFeatures.getSyncStatus() });
+  }
+  liveFeatures.syncState.syncing = true;
+  try {
+    const fresh = mergedHomeInFlight
+      ? await mergedHomeInFlight
+      : await (mergedHomeInFlight = buildMergedHomePayload(new URLSearchParams())
+          .then(r => {
+            if (homeCompletenessScore(r?.payload) >= homeCompletenessScore(mergedHomeCache?.payload) || !hasCachedHomeContent(mergedHomeCache)) {
+              mergedHomeCache = r;
+            }
+            return r;
+          })
+          .finally(() => {
+            mergedHomeInFlight = null;
+          }));
+    const delta = liveFeatures.recordHomeSnapshotForSync(fresh?.payload, {
+      broadcastIfNew: liveFeatures.syncState.syncCount > 0
+    });
+    return res.json({
+      ok: true,
+      addedCount: delta.newItems.length,
+      newItems: delta.newItems.slice(0, 10),
+      ...liveFeatures.getSyncStatus()
+    });
+  } catch (err) {
+    return res.status(502).json({ ok: false, error: err?.message || "Sync failed", ...liveFeatures.getSyncStatus() });
+  } finally {
+    liveFeatures.syncState.syncing = false;
+  }
+});
+
+// === 4. iOS Safari MKV-to-HLS Live Transcoder ===
+app.options("/api/ios-hls/:token/:file", (req, res) => liveFeatures.handleIosHlsRequest(req, res));
+app.get("/api/ios-hls/:token/:file", (req, res) => liveFeatures.handleIosHlsRequest(req, res));
+app.head("/api/ios-hls/:token/:file", (req, res) => liveFeatures.handleIosHlsRequest(req, res));
+
+// === 5. Embedded MKV Subtitle Extractor ===
+app.get("/api/subtitles/extract", async (req, res) => {
+  setApiNoEdgeCache(res, 0);
+  const rawUrl = String(req.query?.url || req.query?.t || "").trim();
+  if (!rawUrl) {
+    return res.status(400).json({ ok: false, error: "Missing url parameter" });
+  }
+  const out = await liveFeatures.extractMkvSubtitles({
+    url: rawUrl,
+    mode: String(req.query?.mode || "probe"),
+    start: req.query?.start || 0
+  });
+  if (String(req.query?.format || "").toLowerCase() === "vtt" && out.ok) {
+    res.setHeader("Content-Type", "text/vtt; charset=utf-8");
+    return res.status(200).send(out.vtt);
+  }
+  return res.status(out.status || (out.ok ? 200 : 400)).json(out);
 });
 
 function isAdultCatalogItem(item) {
@@ -3235,6 +3361,9 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
         .then(res => {
           if (homeCompletenessScore(res?.payload) >= homeCompletenessScore(mergedHomeCache?.payload) || !hasCachedHomeContent(mergedHomeCache)) {
             mergedHomeCache = res;
+            liveFeatures.recordHomeSnapshotForSync(res?.payload, {
+              broadcastIfNew: liveFeatures.syncState.syncCount > 0
+            });
           }
           return res;
         })
@@ -3250,6 +3379,9 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
       .then(res => {
         if (homeCompletenessScore(res?.payload) >= homeCompletenessScore(mergedHomeCache?.payload) || !hasCachedHomeContent(mergedHomeCache)) {
           mergedHomeCache = res;
+          liveFeatures.recordHomeSnapshotForSync(res?.payload, {
+            broadcastIfNew: liveFeatures.syncState.syncCount > 0
+          });
         }
         return mergedHomeCache || res;
       })
@@ -3369,6 +3501,35 @@ const warmCatalogRoute = cat => {
   ).catch(() => {});
 };
 
+let autoSyncInterval = null;
+const startPeriodicAutoSync = () => {
+  if (autoSyncInterval) return;
+  autoSyncInterval = setInterval(async () => {
+    if (liveFeatures.syncState.syncing || mergedHomeInFlight) return;
+    liveFeatures.syncState.syncing = true;
+    try {
+      const fresh = await (mergedHomeInFlight = buildMergedHomePayload(new URLSearchParams())
+        .then(r => {
+          if (homeCompletenessScore(r?.payload) >= homeCompletenessScore(mergedHomeCache?.payload) || !hasCachedHomeContent(mergedHomeCache)) {
+            mergedHomeCache = r;
+          }
+          return r;
+        })
+        .finally(() => {
+          mergedHomeInFlight = null;
+        }));
+      if (hasCachedHomeContent(fresh)) {
+        liveFeatures.recordHomeSnapshotForSync(fresh.payload, {
+          broadcastIfNew: liveFeatures.syncState.syncCount > 0
+        });
+      }
+    } catch {} finally {
+      liveFeatures.syncState.syncing = false;
+    }
+  }, 60_000);
+  autoSyncInterval.unref?.();
+};
+
 const warmStartupCaches = () => {
   setTimeout(() => {
     const homeWarmPromise = getMergedHomePayloadCached().catch(() => {});
@@ -3379,6 +3540,7 @@ const warmStartupCaches = () => {
     ).catch(() => {});
 
     homeWarmPromise.then(() => {
+      startPeriodicAutoSync();
       setTimeout(() => {
         getSwrJsonCached(
           "api:categories",
@@ -3417,6 +3579,13 @@ const warmStartupCaches = () => {
     });
   }, 150);
 };
+
+for (const sig of ["SIGTERM", "SIGINT"]) {
+  process.on(sig, () => {
+    try { liveFeatures.cleanupAllHlsSessions(); } catch {}
+    process.exit(0);
+  });
+}
 
 if (IS_PORT_NUMBER) {
   configureServer(

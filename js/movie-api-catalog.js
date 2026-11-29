@@ -225,6 +225,60 @@
   "/genre/erotic":"Erotic",
   "/genre/hot":"Hot (18+)"
  };
+ const bnCatLabels={
+  "/":"সব রিলিজ",
+  "/type/movies":"মুভি",
+  "/type/series":"ওয়েব সিরিজ",
+  "/language/bangla":"বাংলা মুভি",
+  "/language/bangla-dubbed":"বাংলা ডাবড",
+  "/language/dual-audio":"ডুয়াল অডিও",
+  "/language/hindi-dubbed":"হিন্দি ডাবড",
+  "/language/hindi-dubbed-series":"হিন্দি ডাবড সিরিজ",
+  "/bollywood":"বলিউড",
+  "/language/english":"হলিউড",
+  "/southindian":"সাউথ ইন্ডিয়ান",
+  "/language/tamil":"তামিল",
+  "/language/telugu":"তেলেগু",
+  "/language/malayalam":"মালায়ালাম",
+  "/language/kannada":"কন্নড়",
+  "/language/punjabi":"পাঞ্জাবি",
+  "/language/korean":"কে-ড্রামা",
+  "/language/chinese":"সি-ড্রামা",
+  "/language/japanese-drama":"জে-ড্রামা",
+  "/language/turkish":"টার্কিশ ড্রামা",
+  "/indian-series":"ভারতীয় সিরিজ",
+  "/bengali-series":"বাংলা সিরিজ",
+  "/anime":"এনিমে",
+  "/genre/animation":"অ্যানিমেশন",
+  "/genre/horror":"হরর",
+  "/genre/action":"অ্যাকশন",
+  "/genre/thriller":"থ্রিলার",
+  "/genre/romance":"রোমান্স",
+  "/genre/comedy":"কমেডি",
+  "/genre/sci-fi":"সাই-ফাই",
+  "/category/wwe":"রেসলিং",
+  "/collection/mcu-marvel-cinematic-universe":"মার্ভেল ইউনিভার্স",
+  "/collection/dc-universe-dceu-dcu":"ডিসি ইউনিভার্স",
+  "/top-rated":"টপ রেটেড",
+  "/top10":"টপ ১০",
+  "/mostwatch/7d":"ট্রেন্ডিং"
+ };
+ const getBnCatLabel=(catPath,fallbackLabel)=>{
+  const key=String(catPath||"").trim().toLowerCase();
+  if(bnCatLabels[key])return bnCatLabels[key];
+  const lbl=String(fallbackLabel||"").toLowerCase();
+  if(/action/.test(lbl))return "অ্যাকশন";
+  if(/thriller|mystery/.test(lbl))return "থ্রিলার";
+  if(/horror/.test(lbl))return "হরর";
+  if(/comedy/.test(lbl))return "কমেডি";
+  if(/romance/.test(lbl))return "রোমান্স";
+  if(/drama/.test(lbl))return "ড্রামা";
+  if(/crime/.test(lbl))return "ক্রাইম";
+  if(/sci-fi|fantasy/.test(lbl))return "সাই-ফাই";
+  if(/bangla/.test(lbl))return "বাংলা";
+  if(/hindi/.test(lbl))return "হিন্দি";
+  return "";
+ };
  function groupOf(item){
   const sections=(item._sections||[]).map(norm),type=norm(item.typeBadge||item.type),country=norm(item.country);
   if(sections.some(s=>s.includes("k drama")||s.includes("k-drama")))return "kdrama";
@@ -385,9 +439,10 @@
     list.map(c=>{
      const value=text(c.path)||text(c.slug)||text(c.label);
      const label=stripCatBrand(text(c.label)||text(c.name)||text(c.title)||value)||value;
+     const bnSub=getBnCatLabel(value,label);
      const icon=text(c.icon)||"🎬";
      const active=norm(value)===norm(selected);
-     return '<a class="cv-all-cat-item '+(active?"active":"")+'" href="catalog.html?category='+encodeURIComponent(value)+'"><span class="cv-all-cat-ico" aria-hidden="true">'+icon+'</span><b>'+esc(label)+'</b></a>';
+     return '<a class="cv-all-cat-item '+(active?"active":"")+'" href="catalog.html?category='+encodeURIComponent(value)+'"><span class="cv-all-cat-ico" aria-hidden="true">'+icon+'</span><span class="cv-all-cat-copy"><b>'+esc(label)+'</b>'+(bnSub?'<small>'+esc(bnSub)+'</small>':"")+'</span></a>';
     }).join("")+
    '</div></div>';
   }).join("");

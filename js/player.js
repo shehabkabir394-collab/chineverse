@@ -59,6 +59,35 @@
     return `WEBVTT\n\n${cues.join("\n\n")}\n`;
   }
 
+  function isAppleOrSafariBrowser() {
+    const ua = navigator.userAgent || "";
+    return (
+      /iPhone|iPad|iPod/i.test(ua) ||
+      (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1) ||
+      (/Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|Android/i.test(ua))
+    );
+  }
+
+  function isMkvStreamSource(src) {
+    const u = String(src?.url || "");
+    const meta = `${src?.mime || ""} ${src?.type || ""} ${src?.format || ""}`;
+    return /\.mkv(?:$|[?#&])/i.test(u) || /matroska|x-matroska|\bmkv\b/i.test(meta);
+  }
+
+  function isIosHlsTranscodeEligible(rawUrl) {
+    const u = String(rawUrl || "").trim();
+    if (!u || /\/api\/ios-hls\//i.test(u)) return false;
+    return /^(?:https?:)?\/\//i.test(u) || /^\/api\/(?:mlbd-stream\.mp4|cinepulse-media)/i.test(u);
+  }
+
+  function buildIosHlsTranscodeUrl(rawUrl) {
+    const bytes = new TextEncoder().encode(JSON.stringify({ u: String(rawUrl || "").trim() }));
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const token = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return `/api/ios-hls/${token}/index.m3u8`;
+  }
+
   function saveHistoryEntry(meta, currentTime, duration) {
     if (!meta?.path || !Number.isFinite(currentTime) || currentTime < 2) return;
     try {
@@ -813,6 +842,29 @@
         setSource(next, true, true, resumeAt);
         return;
       }
+      if (
+        !failed.iosHlsTried &&
+        (isMkvStreamSource(failed) || code === 4) &&
+        isIosHlsTranscodeEligible(failed.originalUrl || failed.url)
+      ) {
+        const rawTarget = failed.originalUrl || failed.url;
+        console.warn("Trying iOS/FFmpeg MKV-to-HLS transcoder fallback", { quality: failed.quality, code, resumeAt });
+        setSource(
+          {
+            ...failed,
+            originalUrl: rawTarget,
+            url: buildIosHlsTranscodeUrl(rawTarget),
+            mime: "application/vnd.apple.mpegurl",
+            format: "HLS",
+            iosHlsTried: true,
+            provider: `${failed.provider || "Stream"} (HLS)`
+          },
+          true,
+          true,
+          resumeAt
+        );
+        return;
+      }
       const isHtmlAuth = probeInfo && /text\/html/i.test(String(probeInfo.contentType || ""));
       const msg = isHtmlAuth
         ? "ব্রাউজার সেশন বা কুকি অনুমোদনের কারণে ভিডিও স্ট্রিম লোড হয়নি। পেজটি রিলোড করুন বা নতুন ট্যাবে ওপেন করুন।"
@@ -1077,6 +1129,20 @@
         activeHls = null;
       }
       video.pause();
+      if (
+        isAppleOrSafariBrowser() &&
+        isMkvStreamSource(src) &&
+        isIosHlsTranscodeEligible(src.url)
+      ) {
+        src = {
+          ...src,
+          originalUrl: src.url,
+          url: buildIosHlsTranscodeUrl(src.url),
+          mime: "application/vnd.apple.mpegurl",
+          format: "HLS",
+          iosHlsTried: true
+        };
+      }
       activeSource = src;
       userSelectedAudio = false;
       if (!userMutedByToggle) {
@@ -1091,7 +1157,7 @@
 
       const isHls =
         /\.m3u8(?:$|[?#])/i.test(src.url) ||
-        /\/api\/(?:sports-hls|mlbd-hls)\//i.test(src.url) ||
+        /\/api\/(?:sports-hls|mlbd-hls|ios-hls)\//i.test(src.url) ||
         /mpegurl|m3u8|hls/i.test(String(src.mime || src.type || ""));
 
       const ready = () => {
@@ -1867,7 +1933,7 @@
         if (nextSrc) {
           const isCurrentHls =
             activeSource &&
-            (/\.m3u8(?:$|[?#])/i.test(activeSource.url) || /\/api\/(?:sports-hls|mlbd-hls)\//i.test(activeSource.url));
+            (/\.m3u8(?:$|[?#])/i.test(activeSource.url) || /\/api\/(?:sports-hls|mlbd-hls|ios-hls)\//i.test(activeSource.url));
           if (!isCurrentHls || nextSrc.url !== activeSource?.url) {
             setSource(nextSrc, true, !video.paused);
           }
@@ -1958,6 +2024,7 @@
       toggleBanglaSubtitle,
       setSpeed,
       setScreenMode,
+      getActiveSource: () => activeSource,
       getState
     };
   }

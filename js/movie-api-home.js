@@ -101,23 +101,76 @@
   } catch {}
 
   const EXPLORE_CATEGORIES = [
-    { icon: "🇧🇩", title: "Bangla", href: "catalog.html?category=%2Flanguage%2Fbangla" },
-    { icon: "🎙️", title: "Bangla Dubbed", href: "catalog.html?category=%2Flanguage%2Fbangla-dubbed" },
-    { icon: "🎧", title: "Dual Audio", href: "catalog.html?category=%2Flanguage%2Fdual-audio" },
-    { icon: "🎤", title: "Hindi Dubbed", href: "catalog.html?category=%2Flanguage%2Fhindi-dubbed" },
-    { icon: "🎬", title: "Bollywood", href: "catalog.html?category=%2Fbollywood" },
-    { icon: "🎥", title: "Hollywood", href: "catalog.html?category=%2Flanguage%2Fenglish" },
-    { icon: "🌏", title: "South Indian", href: "catalog.html?category=%2FsouthIndian" },
-    { icon: "🇰🇷", title: "K-Drama", href: "catalog.html?category=%2Flanguage%2Fkorean" },
-    { icon: "🇨🇳", title: "C-Drama", href: "catalog.html?category=%2Flanguage%2Fchinese" },
-    { icon: "🇯🇵", title: "J-Drama", href: "catalog.html?category=%2Flanguage%2Fjapanese-drama" },
-    { icon: "🍥", title: "Anime", href: "catalog.html?category=%2Fanime" },
-    { icon: "🎨", title: "Animation", href: "catalog.html?category=%2Fgenre%2Fanimation" },
-    { icon: "🤼", title: "WWE", href: "catalog.html?category=%2Fcategory%2Fwwe" },
-    { icon: "🛡️", title: "MCU", href: "catalog.html?category=%2Fcollection%2Fmcu-marvel-cinematic-universe" },
-    { icon: "🦇", title: "DC Universe", href: "catalog.html?category=%2Fcollection%2Fdc-universe-dceu-dcu" },
-    { icon: "👻", title: "Horror", href: "catalog.html?category=%2Fgenre%2Fhorror" }
+    { icon: "🇧🇩", title: "Bangla", bnLabel: "বাংলা মুভি", href: "catalog.html?category=%2Flanguage%2Fbangla" },
+    { icon: "🎙️", title: "Bangla Dubbed", bnLabel: "বাংলা ডাবড", href: "catalog.html?category=%2Flanguage%2Fbangla-dubbed" },
+    { icon: "🎧", title: "Dual Audio", bnLabel: "ডুয়াল অডিও", href: "catalog.html?category=%2Flanguage%2Fdual-audio" },
+    { icon: "🎤", title: "Hindi Dubbed", bnLabel: "হিন্দি ডাবড", href: "catalog.html?category=%2Flanguage%2Fhindi-dubbed" },
+    { icon: "🎬", title: "Bollywood", bnLabel: "বলিউড", href: "catalog.html?category=%2Fbollywood" },
+    { icon: "🎥", title: "Hollywood", bnLabel: "হলিউড", href: "catalog.html?category=%2Flanguage%2Fenglish" },
+    { icon: "🌏", title: "South Indian", bnLabel: "সাউথ ইন্ডিয়ান", href: "catalog.html?category=%2FsouthIndian" },
+    { icon: "🇰🇷", title: "K-Drama", bnLabel: "কে-ড্রামা", href: "catalog.html?category=%2Flanguage%2Fkorean" },
+    { icon: "🇨🇳", title: "C-Drama", bnLabel: "সি-ড্রামা", href: "catalog.html?category=%2Flanguage%2Fchinese" },
+    { icon: "🇯🇵", title: "J-Drama", bnLabel: "জে-ড্রামা", href: "catalog.html?category=%2Flanguage%2Fjapanese-drama" },
+    { icon: "🍥", title: "Anime", bnLabel: "এনিমে", href: "catalog.html?category=%2Fanime" },
+    { icon: "🎨", title: "Animation", bnLabel: "অ্যানিমেশন", href: "catalog.html?category=%2Fgenre%2Fanimation" },
+    { icon: "🤼", title: "WWE", bnLabel: "ডব্লিউডব্লিউই", href: "catalog.html?category=%2Fcategory%2Fwwe" },
+    { icon: "🛡️", title: "MCU", bnLabel: "মার্ভেল", href: "catalog.html?category=%2Fcollection%2Fmcu-marvel-cinematic-universe" },
+    { icon: "🦇", title: "DC Universe", bnLabel: "ডিসি", href: "catalog.html?category=%2Fcollection%2Fdc-universe-dceu-dcu" },
+    { icon: "👻", title: "Horror", bnLabel: "হরর", href: "catalog.html?category=%2Fgenre%2Fhorror" }
   ];
+
+  const BN_CATEGORY_LABELS = {
+    "/type/movies": "মুভি",
+    "/type/series": "ওয়েব সিরিজ",
+    "/language/bangla": "বাংলা",
+    "/language/bangla-dubbed": "বাংলা ডাবড",
+    "/language/dual-audio": "ডুয়াল অডিও",
+    "/language/hindi-dubbed": "হিন্দি ডাবড",
+    "/language/hindi-dubbed-series": "হিন্দি ডাবড সিরিজ",
+    "/bollywood": "বলিউড",
+    "/language/english": "হলিউড",
+    "/southindian": "সাউথ ইন্ডিয়ান",
+    "/language/tamil": "তামিল",
+    "/language/telugu": "তেলেগু",
+    "/language/malayalam": "মালায়ালাম",
+    "/language/kannada": "কন্নড়",
+    "/language/punjabi": "পাঞ্জাবি",
+    "/language/korean": "কে-ড্রামা",
+    "/language/chinese": "সি-ড্রামা",
+    "/language/japanese-drama": "জে-ড্রামা",
+    "/language/turkish": "টার্কিশ ড্রামা",
+    "/indian-series": "ভারতীয় সিরিজ",
+    "/bengali-series": "বাংলা সিরিজ",
+    "/anime": "এনিমে",
+    "/genre/animation": "অ্যানিমেশন",
+    "/genre/horror": "হরর",
+    "/genre/action": "অ্যাকশন",
+    "/genre/thriller": "থ্রিলার",
+    "/genre/romance": "রোমান্স",
+    "/genre/comedy": "কমেডি",
+    "/genre/sci-fi": "সাই-ফাই",
+    "/category/wwe": "রেসলিং",
+    "/collection/mcu-marvel-cinematic-universe": "মার্ভেল",
+    "/collection/dc-universe-dceu-dcu": "ডিসি",
+    "/top-rated": "টপ রেটেড",
+    "/top10": "টপ ১০",
+    "/mostwatch/7d": "ট্রেন্ডিং"
+  };
+
+  function getBnCatLabel(catPath, fallbackLabel) {
+    const key = String(catPath || "").trim().toLowerCase();
+    if (BN_CATEGORY_LABELS[key]) return BN_CATEGORY_LABELS[key];
+    const lbl = String(fallbackLabel || "").toLowerCase();
+    if (/action/i.test(lbl)) return "অ্যাকশন";
+    if (/thriller|mystery/i.test(lbl)) return "থ্রিলার";
+    if (/horror/i.test(lbl)) return "হরর";
+    if (/comedy/i.test(lbl)) return "কমেডি";
+    if (/romance/i.test(lbl)) return "রোমান্স";
+    if (/drama/i.test(lbl)) return "ড্রামা";
+    if (/crime/i.test(lbl)) return "ক্রাইম";
+    if (/sci-?fi|fantasy/i.test(lbl)) return "ফ্যান্টাসি";
+    return "";
+  }
 
   const PLATFORMS = [
     { name: "Netflix", short: "N", logo: "https://www.google.com/s2/favicons?domain=netflix.com&sz=128" },
@@ -423,6 +476,7 @@
                 <span class="cv-cat-emoji" aria-hidden="true">${c.icon}</span>
                 <div class="cv-cat-copy">
                   <b>${esc(c.title)}</b>
+                  ${c.bnLabel ? `<span>${esc(c.bnLabel)}</span>` : ""}
                 </div>
                 <span class="cv-cat-arrow" aria-hidden="true">›</span>
               </a>`
@@ -526,9 +580,10 @@
           <div class="cv-more-group-label">${esc(groupName)} (${items.length})</div>
           <div class="cv-more-dropdown-grid">
             ${items
-              .map(
-                c => `<a class="cv-more-item" role="menuitem" href="catalog.html?category=${encodeURIComponent(c.path)}">${esc(c.icon)} ${esc(c.label)}</a>`
-              )
+              .map(c => {
+                const bn = getBnCatLabel(c.path, c.label);
+                return `<a class="cv-more-item" role="menuitem" href="catalog.html?category=${encodeURIComponent(c.path)}"><span>${esc(c.icon)} ${esc(c.label)}</span>${bn ? `<span class="cv-more-bn">${esc(bn)}</span>` : ""}</a>`;
+              })
               .join("")}
           </div>
         `;
@@ -780,6 +835,121 @@
         </div>
         <h3 class="cv-card-title">${esc(title)}</h3>
         ${metaParts ? `<span class="cv-card-sub tabular-nums">${metaParts}</span>` : ""}
+      </a>
+    `;
+  }
+
+  const CURATED_COLLECTION_SPECS = [
+    {
+      title: "Marvel Universe (MCU)",
+      bnTitle: "মার্ভেল সুপারহিরো কালেকশন",
+      category: "/collection/mcu-marvel-cinematic-universe",
+      match: x => /\b(?:avengers|spider-?man|iron\s*man|captain\s*america|thor|doctor\s*strange|guardians|black\s*panther|deadpool|marvel|ant-?man|loki|venom)\b/i.test(`${x.title || ""} ${x.genre || ""}`)
+    },
+    {
+      title: "DC Universe",
+      bnTitle: "ডিসি হিরো ও ডার্ক নাইট",
+      category: "/collection/dc-universe-dceu-dcu",
+      match: x => /\b(?:batman|superman|joker|aquaman|flash|wonder\s*woman|justice\s*league|shazam|black\s*adam|dc\b)\b/i.test(`${x.title || ""} ${x.genre || ""}`)
+    },
+    {
+      title: "Best Bangla Dubbed",
+      bnTitle: "সেরা বাংলা ডাবড মুভি",
+      category: "/language/bangla-dubbed",
+      match: x => /bangla\s*dubbed|bengali\s*dubbed/i.test(`${x.language || ""} ${x.title || ""}`)
+    },
+    {
+      title: "Hindi Dubbed Action",
+      bnTitle: "হিন্দি ডাবড অ্যাকশন হিটস",
+      category: "/language/hindi-dubbed",
+      match: x => (x._hindiCatalog || /hindi/i.test(`${x.language || ""} ${x.audioLanguage || ""}`)) && /action|thriller|adventure/i.test(`${x.genre || ""}`)
+    },
+    {
+      title: "Bangla Web Series",
+      bnTitle: "বাংলা ওয়েব সিরিজ ও নাটক",
+      category: "/bengali-series",
+      match: x => /bangla|bengali|bangladesh/i.test(`${x.language || ""} ${x.country || ""} ${x.title || ""}`) && (x.isSeries || x.type === "series")
+    },
+    {
+      title: "K-Drama Favorites",
+      bnTitle: "জনপ্রিয় কোরিয়ান ড্রামা",
+      category: "/language/korean",
+      match: x => /korea|k-?drama/i.test(`${x.language || ""} ${x.country || ""} ${x.genre || ""}`)
+    },
+    {
+      title: "South Indian Blockbusters",
+      bnTitle: "সাউথ ইন্ডিয়ান সুপারহিট",
+      category: "/southIndian",
+      match: x => /south\s*indian|tamil|telugu|malayalam|kannada/i.test(`${x.language || ""} ${x.genre || ""} ${x.title || ""}`)
+    },
+    {
+      title: "Horror Night",
+      bnTitle: "ভৌতিক ও হরর স্পেশাল",
+      category: "/genre/horror",
+      match: x => /horror|ghost|conjuring|evil|zombie/i.test(`${x.genre || ""} ${x.title || ""}`)
+    },
+    {
+      title: "Family & Animation",
+      bnTitle: "অ্যানিমেশন ও ফ্যামিলি",
+      category: "/genre/animation",
+      match: x => /animation|family|anime/i.test(`${x.genre || ""} ${x.typeBadge || ""}`)
+    },
+    {
+      title: "Thriller & Mystery",
+      bnTitle: "থ্রিলার ও রহস্য গল্প",
+      category: "/genre/thriller",
+      match: x => /thriller|mystery|crime|suspense/i.test(`${x.genre || ""}`)
+    }
+  ];
+
+  function buildCollectionCards(allPool, curated) {
+    const combinedPool = dedupeList([
+      ...allPool,
+      ...(curated?.hindiMovies || []),
+      ...(curated?.southIndian || []),
+      ...(curated?.kDramas || []),
+      ...(curated?.bengali || []),
+      ...(curated?.hollywood || []),
+      ...(curated?.anime || [])
+    ]).filter(x => safeImg(posterOf(x)));
+    return CURATED_COLLECTION_SPECS.map((spec, idx) => {
+      const matched = combinedPool.filter(spec.match).slice(0, 4);
+      const padded = [...matched];
+      if (padded.length < 4) {
+        const start = (idx * 5) % Math.max(1, combinedPool.length);
+        for (let k = 0; k < combinedPool.length && padded.length < 4; k++) {
+          const cand = combinedPool[(start + k) % combinedPool.length];
+          if (cand && !padded.some(p => (p.path || p.title) === (cand.path || cand.title))) {
+            padded.push(cand);
+          }
+        }
+      }
+      return {
+        ...spec,
+        posters: padded.slice(0, 4).map(x => ({
+          img: safeImg(posterOf(x)),
+          rawImg: rawPosterOf(x),
+          title: x.title || spec.title
+        }))
+      };
+    }).filter(c => c.posters.length > 0);
+  }
+
+  function collectionCardMarkup(col) {
+    const href = `catalog.html?category=${encodeURIComponent(col.category)}`;
+    const cells = [0, 1, 2, 3]
+      .map(i => {
+        const p = col.posters[i];
+        return `<div class="cv-collection-cell">${p?.img ? `<img ${posterImgAttrs(p.img, p.rawImg, p.title || col.title, false)}>` : ""}</div>`;
+      })
+      .join("");
+    return `
+      <a class="cv-collection-card" href="${esc(href)}">
+        <div class="cv-collection-collage">${cells}</div>
+        <div class="cv-collection-meta">
+          <b>${esc(col.title)}</b>
+          <span>${esc(col.bnTitle)}</span>
+        </div>
       </a>
     `;
   }
@@ -1376,6 +1546,16 @@
       })
       .filter(Boolean);
 
+    const collectionCards = buildCollectionCards(allPool, curated);
+    const collectionsShelf = collectionCards.length
+      ? {
+          title: "✨ Curated Collections (কালেকশন)",
+          isCollectionShelf: true,
+          items: collectionCards,
+          moreHref: "catalog.html?view=categories"
+        }
+      : null;
+
     const upcomingItems = dedupeList(curated.upcoming?.length ? curated.upcoming : homeData.upcoming)
       .filter(x => isUpcomingUnreleased(x) && safeImg(posterOf(x)));
     const upcomingShelf = {
@@ -1385,11 +1565,15 @@
       moreHref: ""
     };
 
-    const rawShelves = [...orderedShelves, ...extraLiveSections, upcomingShelf].filter(s => s.items.length > 0);
+    const rawBaseShelves = [...orderedShelves];
+    if (collectionsShelf) {
+      rawBaseShelves.splice(Math.min(4, rawBaseShelves.length), 0, collectionsShelf);
+    }
+    const rawShelves = [...rawBaseShelves, ...extraLiveSections, upcomingShelf].filter(s => s.items.length > 0);
     const shownCounts = new Map();
     const allShelves = rawShelves
       .map((s, shelfIdx) => {
-        if (s.isUpcomingShelf) return s;
+        if (s.isUpcomingShelf || s.isCollectionShelf) return s;
         const limit = s.top10 ? 10 : 18;
         const seenInShelf = new Set();
         const fresh = [];
@@ -1433,11 +1617,13 @@
     const buildShelfHtml = (s, shelfIdx) => {
       const visible = s.items.slice(0, s.top10 ? 10 : 18);
       const rowClass = s.top10 ? "cv-shelf-row cv-shelf-top10" : "cv-shelf-row";
-      const cardsHtml = s.top10
-        ? visible.map((item, idx) => cardTop10Markup(item, idx + 1)).join("")
-        : s.isUpcomingShelf
-          ? visible.map(upcomingPosterCardMarkup).join("")
-          : visible.map((item, cardIdx) => cardMarkup(item, shelfIdx === 0 && cardIdx < 5, shelfIdx === 0 && cardIdx < 3)).join("");
+      const cardsHtml = s.isCollectionShelf
+        ? visible.map(collectionCardMarkup).join("")
+        : s.top10
+          ? visible.map((item, idx) => cardTop10Markup(item, idx + 1)).join("")
+          : s.isUpcomingShelf
+            ? visible.map(upcomingPosterCardMarkup).join("")
+            : visible.map((item, cardIdx) => cardMarkup(item, shelfIdx === 0 && cardIdx < 5, shelfIdx === 0 && cardIdx < 3)).join("");
 
       return `
         <section class="cv-section${s.isUpcomingShelf ? " cv-section-upcoming" : ""}"${s.isUpcomingShelf ? ' data-section="upcoming"' : ""}>
@@ -1678,10 +1864,33 @@
       return;
     }
 
+    const reqTrigger = e.target.closest("#cvRequestMovieBtn, [data-open-request-modal]");
+    if (reqTrigger) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMoreDropdown();
+      closeNotifPopover();
+      openMovieRequestModal();
+      return;
+    }
+
+    const bellBtn = e.target.closest("#cvNotifBtn");
+    if (bellBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMoreDropdown();
+      toggleNotifPopover(bellBtn);
+      return;
+    }
+    if (notifPopoverEl && !notifPopoverEl.hidden && !e.target.closest("#cvNotifPopover")) {
+      closeNotifPopover();
+    }
+
     const moreBtn = e.target.closest("[data-more-trigger]");
     if (moreBtn) {
       e.preventDefault();
       e.stopPropagation();
+      closeNotifPopover();
       openMoreDropdown(moreBtn);
       return;
     }
@@ -1706,10 +1915,15 @@
     if (e.key === "Escape") {
       closeSpotlightDetails();
       closeMoreDropdown();
+      closeNotifPopover();
+      closeMovieRequestModal();
     }
   });
 
-  window.addEventListener("resize", closeMoreDropdown, { passive: true });
+  window.addEventListener("resize", () => {
+    closeMoreDropdown();
+    closeNotifPopover();
+  }, { passive: true });
 
   async function loadSportsPreview(delayFetchMs = 0) {
     let hasCached = false;
@@ -1937,5 +2151,276 @@
     }, true);
   }
 
+  // === Live Notifications Bell & Popover ===
+  const NOTIF_SEEN_KEY = "cv_notif_seen_at_v1";
+  let notifCache = [];
+  let notifPopoverEl = null;
+
+  function renderNotifBadge() {
+    const badge = $("#cvNotifBadge");
+    if (!badge) return;
+    let seenTs = 0;
+    try { seenTs = Number(localStorage.getItem(NOTIF_SEEN_KEY) || 0); } catch {}
+    const unseen = notifCache.filter(n => {
+      const ts = Date.parse(n?.createdAt || "") || 0;
+      return ts > seenTs;
+    }).length;
+    const count = unseen || (seenTs === 0 && notifCache.length ? Math.min(9, notifCache.length) : 0);
+    badge.hidden = count <= 0;
+    badge.textContent = count > 9 ? "9+" : String(count);
+  }
+
+  function closeNotifPopover() {
+    if (!notifPopoverEl || notifPopoverEl.hidden) return;
+    notifPopoverEl.hidden = true;
+    $("#cvNotifBtn")?.setAttribute("aria-expanded", "false");
+  }
+
+  function renderNotifItemsHtml() {
+    if (!notifCache.length) {
+      return `<div style="padding:18px 14px;text-align:center;color:#94a3b8;font-size:13px">নতুন কোনো নোটিফিকেশন নেই।</div>`;
+    }
+    return notifCache
+      .slice(0, 16)
+      .map(n => {
+        const href = n.path
+          ? `watch.html?path=${encodeURIComponent(n.path)}&title=${encodeURIComponent(n.title || "")}`
+          : "catalog.html?category=%2Fnew";
+        const img = safeImg(n.poster);
+        return `<a class="cv-notif-item" href="${esc(href)}">
+          <div class="cv-notif-thumb">${img ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(img)}" alt="${esc(n.title || "")}">` : "🎬"}</div>
+          <div class="cv-notif-copy">
+            <strong>${esc(n.message || n.title || "নতুন আপডেট")}</strong>
+            <small>${esc([n.quality, n.rating ? `★ ${n.rating}` : "", n.type === "ANNOUNCEMENT" ? "বিশেষ বার্তা" : ""].filter(Boolean).join(" · ") || "MovieStream BD")}</small>
+          </div>
+        </a>`;
+      })
+      .join("");
+  }
+
+  function ensureNotifPopover() {
+    if (notifPopoverEl) return notifPopoverEl;
+    notifPopoverEl = document.createElement("div");
+    notifPopoverEl.id = "cvNotifPopover";
+    notifPopoverEl.className = "cv-notif-popover";
+    notifPopoverEl.hidden = true;
+    notifPopoverEl.setAttribute("role", "dialog");
+    notifPopoverEl.setAttribute("aria-label", "Live Notifications");
+    notifPopoverEl.innerHTML = `
+      <div class="cv-notif-head">
+        <b>🔔 লাইভ আপডেট ও নোটিফিকেশন</b>
+        <span>Auto-Sync Active</span>
+      </div>
+      <div class="cv-notif-list" id="cvNotifList"></div>
+    `;
+    document.body.appendChild(notifPopoverEl);
+    return notifPopoverEl;
+  }
+
+  function toggleNotifPopover(trigger) {
+    const pop = ensureNotifPopover();
+    const listEl = $("#cvNotifList");
+    if (!pop.hidden) {
+      closeNotifPopover();
+      return;
+    }
+    if (listEl) listEl.innerHTML = renderNotifItemsHtml();
+    pop.hidden = false;
+    trigger?.setAttribute("aria-expanded", "true");
+    const rect = trigger.getBoundingClientRect();
+    const width = Math.min(390, window.innerWidth - 24);
+    const left = Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12));
+    const top = Math.min(rect.bottom + 8, window.innerHeight - 160);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    try { localStorage.setItem(NOTIF_SEEN_KEY, String(Date.now())); } catch {}
+    renderNotifBadge();
+    loadNotifications(true);
+  }
+
+  async function loadNotifications(refreshUi = false) {
+    try {
+      const r = await fetch("/api/notifications", { headers: { Accept: "application/json" } });
+      const d = await r.json();
+      if (r.ok && d?.ok && Array.isArray(d.notifications)) {
+        notifCache = d.notifications;
+        renderNotifBadge();
+        if (refreshUi && notifPopoverEl && !notifPopoverEl.hidden) {
+          const listEl = $("#cvNotifList");
+          if (listEl) listEl.innerHTML = renderNotifItemsHtml();
+        }
+      }
+    } catch {}
+  }
+
+  // === User Movie Request Modal ===
+  function closeMovieRequestModal() {
+    const modal = $("#cvMovieRequestModal");
+    if (!modal) return;
+    modal.remove();
+    document.body.classList.remove("cv-modal-open");
+  }
+
+  async function refreshRecentRequestsList(listEl) {
+    if (!listEl) return;
+    try {
+      const r = await fetch("/api/requests?limit=12");
+      const d = await r.json();
+      const items = Array.isArray(d?.requests) ? d.requests.filter(x => x.type !== "BROKEN_LINK") : [];
+      listEl.innerHTML = items.length
+        ? items
+            .slice(0, 8)
+            .map(
+              reqItem => `<div class="cv-req-list-item">
+                <div style="min-width:0">
+                  <strong style="display:block;color:#f8fafc">${esc(reqItem.title)}</strong>
+                  <small style="color:#94a3b8">${esc([reqItem.type, reqItem.language].filter(Boolean).join(" · "))}</small>
+                </div>
+                <span class="cv-req-badge">${esc(reqItem.status || "PENDING")}</span>
+              </div>`
+            )
+            .join("")
+        : `<div style="color:#94a3b8;font-size:12.5px">এখনও কোনো মুভি রিকোয়েস্ট জমা হয়নি। প্রথম রিকোয়েস্টটি আপনি পাঠান!</div>`;
+    } catch {
+      listEl.innerHTML = `<div style="color:#94a3b8;font-size:12.5px">রিকোয়েস্ট তালিকা লোড করা যায়নি।</div>`;
+    }
+  }
+
+  function openMovieRequestModal() {
+    closeMovieRequestModal();
+    const modal = document.createElement("div");
+    modal.id = "cvMovieRequestModal";
+    modal.className = "cv-details-modal";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-labelledby", "cvReqModalHeading");
+    modal.innerHTML = `
+      <div class="cv-details-backdrop" data-close-req-modal></div>
+      <div class="cv-req-sheet">
+        <button type="button" class="cv-details-close" data-close-req-modal aria-label="Close request modal">×</button>
+        <h2 id="cvReqModalHeading" class="cv-req-title">🎬 Request Movie / Series (মুভি রিকোয়েস্ট)</h2>
+        <p class="cv-req-sub">পছন্দের মুভি, ওয়েব সিরিজ বা এনিমে খুঁজে না পেলে নাম লিখে জানান—আমরা দ্রুত যুক্ত করবো।</p>
+        <form id="cvReqForm" class="cv-req-form">
+          <div class="cv-req-field">
+            <label for="cvReqTitleInput">মুভি বা সিরিজের নাম (Title) *</label>
+            <input id="cvReqTitleInput" class="cv-req-input" type="text" required minlength="2" maxlength="140" placeholder="যেমন: Pushpa 2, Taandob, Solo Leveling">
+          </div>
+          <div class="cv-req-row">
+            <div class="cv-req-field">
+              <label for="cvReqTypeSelect">ধরন (Type)</label>
+              <select id="cvReqTypeSelect" class="cv-req-select">
+                <option value="MOVIE">Movie (মুভি)</option>
+                <option value="SERIES">Web Series / Drama</option>
+                <option value="ANIME">Anime (এনিমে)</option>
+              </select>
+            </div>
+            <div class="cv-req-field">
+              <label for="cvReqLangInput">ভাষা / ডাবিং (Language)</label>
+              <input id="cvReqLangInput" class="cv-req-input" type="text" maxlength="40" placeholder="যেমন: Bangla Dubbed / Hindi / Dual">
+            </div>
+          </div>
+          <div class="cv-req-field">
+            <label for="cvReqNotesInput">অতিরিক্ত তথ্য (ঐচ্ছিক)</label>
+            <textarea id="cvReqNotesInput" class="cv-req-textarea" maxlength="400" placeholder="সাল, সিজন বা কোনো বিশেষ নোট থাকলে লিখুন…"></textarea>
+          </div>
+          <button type="submit" id="cvReqSubmitBtn" class="cv-btn-blue-grad" style="width:100%">রিকোয়েস্ট পাঠান</button>
+        </form>
+        <div class="cv-req-list">
+          <div style="font-size:12px;font-weight:700;color:#fca5a5">সাম্প্রতিক রিকোয়েস্টসমূহ</div>
+          <div id="cvReqRecentList" style="display:grid;gap:7px">
+            <div style="color:#94a3b8;font-size:12.5px">লোড হচ্ছে…</div>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    document.body.classList.add("cv-modal-open");
+
+    modal.addEventListener("click", e => {
+      if (e.target.closest("[data-close-req-modal]")) closeMovieRequestModal();
+    });
+
+    const listEl = $("#cvReqRecentList");
+    refreshRecentRequestsList(listEl);
+
+    $("#cvReqForm")?.addEventListener("submit", async e => {
+      e.preventDefault();
+      const title = $("#cvReqTitleInput")?.value?.trim() || "";
+      const type = $("#cvReqTypeSelect")?.value || "MOVIE";
+      const language = $("#cvReqLangInput")?.value?.trim() || "Any";
+      const notes = $("#cvReqNotesInput")?.value?.trim() || "";
+      const btn = $("#cvReqSubmitBtn");
+      if (title.length < 2) {
+        showToast("সঠিক নাম লিখুন");
+        return;
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "পাঠানো হচ্ছে…";
+      }
+      try {
+        const r = await fetch("/api/requests", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title, type, language, notes })
+        });
+        const d = await r.json();
+        if (!r.ok || !d?.ok) throw new Error(d?.error || "Submit failed");
+        showToast("আপনার রিকোয়েস্ট সফলভাবে জমা হয়েছে!");
+        e.target.reset();
+        await refreshRecentRequestsList(listEl);
+      } catch (err) {
+        showToast(err?.message || "রিকোয়েস্ট পাঠানো যায়নি");
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "রিকোয়েস্ট পাঠান";
+        }
+      }
+    });
+    $("#cvReqTitleInput")?.focus();
+  }
+
+  // === Real-Time SSE Auto-Sync Listener ===
+  function connectLiveEvents() {
+    if (typeof EventSource === "undefined") return;
+    try {
+      const es = new EventSource("/api/v1/events");
+      es.addEventListener("catalog_update", ev => {
+        try {
+          const d = JSON.parse(ev.data || "{}");
+          const incoming = Array.isArray(d.newItems) ? d.newItems : [];
+          if (!incoming.length) return;
+          if (homeData && typeof homeData === "object") {
+            homeData.recentlyUploaded = dedupeList([...incoming, ...(homeData.recentlyUploaded || [])]).slice(0, 20);
+            if (isHomeView && window.scrollY < 260) {
+              renderHomeView();
+            }
+          }
+          loadNotifications(true);
+          showToast(`লাইভ আপডেট: ${d.totalAdded || incoming.length}টি নতুন কনটেন্ট যুক্ত হয়েছে!`);
+        } catch {}
+      });
+      es.addEventListener("notification", ev => {
+        try {
+          const entry = JSON.parse(ev.data || "{}");
+          if (entry && entry.id) {
+            notifCache = [entry, ...notifCache.filter(x => x.id !== entry.id)].slice(0, 24);
+            renderNotifBadge();
+            if (notifPopoverEl && !notifPopoverEl.hidden) {
+              const listEl = $("#cvNotifList");
+              if (listEl) listEl.innerHTML = renderNotifItemsHtml();
+            }
+            showToast(entry.title || entry.message || "নতুন নোটিফিকেশন!");
+          }
+        } catch {}
+      });
+    } catch {}
+  }
+
   init();
+  setTimeout(() => {
+    loadNotifications(false);
+    connectLiveEvents();
+  }, 600);
 })();
