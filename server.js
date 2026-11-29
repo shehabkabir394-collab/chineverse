@@ -3400,6 +3400,50 @@ const STATIC_TEXT_MIME = {
   ".json": "application/json; charset=utf-8"
 };
 const staticGzipCache = new Map();
+let indexHtmlTemplateCache = null;
+
+async function getIndexHtmlTemplate() {
+  const indexPath = path.join(__dirname, "index.html");
+  const stat = await fs.promises.stat(indexPath);
+  if (!indexHtmlTemplateCache || indexHtmlTemplateCache.mtimeMs !== stat.mtimeMs || indexHtmlTemplateCache.size !== stat.size) {
+    const html = await fs.promises.readFile(indexPath, "utf8");
+    indexHtmlTemplateCache = { mtimeMs: stat.mtimeMs, size: stat.size, html };
+  }
+  return indexHtmlTemplateCache.html;
+}
+
+app.get(["/", "/index.html"], async (req, res, next) => {
+  try {
+    if (!hasCachedHomeContent(mergedHomeCache)) {
+      getMergedHomePayloadCached().catch(() => {});
+      return next();
+    }
+    if (Date.now() - mergedHomeCache.builtAt >= HOME_FRESH_MS) {
+      getMergedHomePayloadCached().catch(() => {});
+    }
+    const html = await getIndexHtmlTemplate();
+    const safeJson = mergedHomeCache.jsonStr.replace(/</g, "\\u003c");
+    const hydrated = html.replace(
+      '<script id="cvHomeBootstrap"></script>',
+      `<script>window.__CV_INITIAL_HOME__=${safeJson};</script>`
+    );
+    const outBuf = Buffer.from(hydrated, "utf8");
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Vary", "Accept-Encoding");
+    const acceptEnc = String(req.headers["accept-encoding"] || "");
+    if (/\bgzip\b/i.test(acceptEnc)) {
+      const gzBuf = await gzipAsync(outBuf, { level: 5 });
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Content-Length", String(gzBuf.length));
+      return res.end(req.method === "HEAD" ? undefined : gzBuf);
+    }
+    res.setHeader("Content-Length", String(outBuf.length));
+    return res.end(req.method === "HEAD" ? undefined : outBuf);
+  } catch {
+    return next();
+  }
+});
 
 app.use(async (req, res, next) => {
   if (req.method !== "GET" && req.method !== "HEAD") return next();

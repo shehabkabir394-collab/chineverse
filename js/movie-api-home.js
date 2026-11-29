@@ -2095,10 +2095,16 @@
     loadSportsPreview(renderedFromCache ? 0 : 250);
     try {
       let d = null;
-      const pre = window.__cvHomePreload;
-      if (pre) {
+      if (window.__CV_INITIAL_HOME__) {
+        d = window.__CV_INITIAL_HOME__;
+        window.__CV_INITIAL_HOME__ = null;
         window.__cvHomePreload = null;
-        d = await pre.catch(() => null);
+      } else {
+        const pre = window.__cvHomePreload;
+        if (pre) {
+          window.__cvHomePreload = null;
+          d = await pre.catch(() => null);
+        }
       }
       if (!d || d.ok !== true || !hasHomeContent(d)) {
         for (let attempt = 0; attempt < 2; attempt++) {
