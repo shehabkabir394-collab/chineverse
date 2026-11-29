@@ -50,6 +50,7 @@ import {
   isFilipinoOrPinoyContent,
   isUpcomingUnreleased,
   isMusicOrClipSubject,
+  normalizeCatalogTitleKey,
   expandSearchQueryVariants,
   scoreSearchMatch,
   collectTitleSuggestions,
@@ -2071,7 +2072,8 @@ app.all("/api/movie-api/*", async (req, res) => {
             year: String(query.get("year") || ""),
             isSeries: seNum > 0,
             se: seNum || 1,
-            ep: epNum
+            ep: epNum,
+            language: String(query.get("language") || payload?.language || "")
           });
           if (embedBackups.length) {
             payload = {
@@ -2381,13 +2383,10 @@ function normalizeCatalogDedupeKey(item) {
   if (!item || typeof item !== "object") return "";
   const rawTitle = decodeCardHtmlEntities(String(item.title || "")).trim();
   if (!rawTitle) return String(item.path || item.subjectId || item.id || "").trim().toLowerCase();
-  const normTitle = rawTitle
-    .toLowerCase()
-    .replace(/\b(?:hdrip|web-dl|webrip|hdtc|camrip|bluray|dvdrip|1080p|720p|480p|x264|x265|hevc|the best quality|full movie|dual audio|hindi org|uncut)\b/gi, " ")
-    .replace(/[^a-z0-9\u0980-\u09ff]+/g, "");
+  const canonical = normalizeCatalogTitleKey(rawTitle, { preserveSeason: true });
   const kind = item.isSeries ? "s" : (item.isAnime ? "a" : "m");
-  if (normTitle.length >= 3) return `${kind}:${normTitle}`;
-  return String(item.path || item.subjectId || item.id || normTitle).trim().toLowerCase();
+  if (canonical.length >= 3) return `${kind}:${canonical}`;
+  return String(item.path || item.subjectId || item.id || canonical).trim().toLowerCase();
 }
 
 function pickBetterCatalogItem(prev, next) {
@@ -2942,7 +2941,9 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     const cleanMlbdSecs = (mlbd.sections || [])
       .filter(s => !isNigerianContent(null, s?.title) && !isFilipinoOrPinoyContent(null, s?.title))
       .map(s => {
-        const validItems = (s.items || []).filter(x => isCleanHomeItem(x, s?.title) && hasPlayableStream(x));
+        const validItems = dedupeCatalogItems(
+          (s.items || []).filter(x => isCleanHomeItem(x, s?.title) && hasPlayableStream(x))
+        );
         const postered = validItems.filter(hasCardPoster);
         const isMostWatchSec = /^\/mostwatch/i.test(String(s?.categoryPath || ""));
         const sorter = isMostWatchSec ? rankTrendingItems : rankHomeItems;

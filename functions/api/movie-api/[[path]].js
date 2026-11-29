@@ -25,7 +25,8 @@ import {
   isFilipinoOrPinoyContent,
   isMusicOrClipSubject,
   isNigerianContent,
-  isUpcomingUnreleased
+  isUpcomingUnreleased,
+  normalizeCatalogTitleKey
 } from "../../../lib/catalog-rules.js";
 
 const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
@@ -394,7 +395,9 @@ export async function onRequest({ request, env, params }) {
       for (let i = 0; i < maxLen; i++) {
         for (const candidate of [mlbdItems[i], mbItems[i]]) {
           if (!candidate) continue;
-          const key = candidate.path || candidate.title;
+          const kind = candidate.isSeries ? "s" : "m";
+          const titleKey = normalizeCatalogTitleKey(candidate.title || "", { preserveSeason: true });
+          const key = (titleKey.length >= 3 ? `${kind}:${titleKey}` : "") || candidate.path || candidate.title;
           if (!key || seen.has(key)) continue;
           seen.add(key);
           merged.push(candidate);
@@ -445,7 +448,9 @@ export async function onRequest({ request, env, params }) {
       const merged = [];
       const seen = new Set();
       for (const item of ordered) {
-        const key = item?.path || String(item?.title || "").trim().toLowerCase();
+        const kind = item?.isSeries ? "s" : "m";
+        const titleKey = normalizeCatalogTitleKey(item?.title || "", { preserveSeason: true });
+        const key = (titleKey.length >= 3 ? `${kind}:${titleKey}` : "") || item?.path || String(item?.title || "").trim().toLowerCase();
         if (!key || seen.has(key)) continue;
         seen.add(key);
         merged.push(item);

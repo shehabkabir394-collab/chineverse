@@ -858,13 +858,22 @@
         const m = /^(\d{3,4})\s*p?$/i.exec(s);
         return m ? `${m[1]}p` : s || "Auto";
       };
+      const isWatchMlbd = watchDetail?.source === "movielinkbd" || watchDetail?.source === "movielinkbd-cinepulse";
+      const isEmbedSourceLike = (url, item) => {
+        const fmt = String(item?.format || item?.type || item?.mime || item?.mimeType || "").toLowerCase();
+        return fmt === "embed" || fmt === "text/html" || /(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(String(url || ""));
+      };
       let sources = [...new Map(sourceObjects.map(s => {
         const url = s.url || s.playUrl || s.play_url || s.src || s.file || s.videoUrl || s.video_url || s.streamUrl || s.stream_url || s.downloadUrl || s.download_url || s.m3u8 || s.mp4 || s.proxyUrl || s.proxy_url;
         const mime = s.type || s.mime || s.mimeType || (/\.m3u8(?:$|[?#])/i.test(url) ? "application/vnd.apple.mpegurl" : "video/mp4");
+        const isEmb = isEmbedSourceLike(url, s);
+        const fallbackProvider = isEmb
+          ? (/2embed/i.test(String(url || "")) ? "Cloud Server 2" : "Cloud Server 1")
+          : (isWatchMlbd ? "MovieStreamBD Mirror" : "MovieBox Direct");
         return [url, {
           url,
           quality: normQ(s.quality || s.resolution || s.label || s.name || "Auto"),
-          provider: s.provider || s.source || "MovieBox Direct",
+          provider: s.provider || s.source || fallbackProvider,
           format: String(s.format || ""),
           mime,
           audioLanguage: s.audioLanguage || s.audio_language || "",
@@ -884,8 +893,19 @@
         sources = explicitList
           .map(item => {
             const url = typeof item === "string" ? item : sourceKeys.map(k => item?.[k]).find(v => typeof v === "string" && v.trim());
+            const isEmb = isEmbedSourceLike(url, item);
+            const fallbackProvider = isEmb
+              ? (/2embed/i.test(String(url || "")) ? "Cloud Server 2" : "Cloud Server 1")
+              : (isWatchMlbd ? "MovieStreamBD Mirror" : "MovieBox Direct");
             return url && !/\.mpd(?:$|[?#])/i.test(url)
-              ? { url: url.trim(), quality: String(item?.quality || item?.resolution || "Auto"), provider: "MovieBox Direct", format: String(item?.format || "MP4"), mime: /\.m3u8(?:$|[?#])/i.test(url) ? "application/vnd.apple.mpegurl" : "video/mp4", audioLanguage: "" }
+              ? {
+                  url: url.trim(),
+                  quality: String(item?.quality || item?.resolution || "Auto"),
+                  provider: item?.provider || item?.source || fallbackProvider,
+                  format: String(item?.format || (isEmb ? "embed" : "MP4")),
+                  mime: isEmb ? "text/html" : (/\.m3u8(?:$|[?#])/i.test(url) ? "application/vnd.apple.mpegurl" : "video/mp4"),
+                  audioLanguage: ""
+                }
               : null;
           })
           .filter(Boolean);
@@ -998,6 +1018,20 @@
         }
         const stage = root.querySelector(".cv-player-stage");
         if (stage) {
+          const usedLabels = new Map();
+          const labeledEmbeds = embedSources.map((srv, si) => {
+            const urlStr = String(srv?.url || "");
+            let baseLabel = String(srv?.provider || "").trim();
+            if (!baseLabel || /^moviebox direct$/i.test(baseLabel)) {
+              baseLabel = /2embed/i.test(urlStr) ? "Cloud Server 2" : `Cloud Server ${si + 1}`;
+            }
+            const count = (usedLabels.get(baseLabel.toLowerCase()) || 0) + 1;
+            usedLabels.set(baseLabel.toLowerCase(), count);
+            const displayLabel = count > 1 ? `${baseLabel} #${count}` : baseLabel;
+            return { ...srv, displayLabel };
+          });
+          const trailerId = String(streamRoot?.trailerYoutubeId || payload?.trailerYoutubeId || watchDetail?.trailerYoutubeId || "").trim();
+          const safeYtId = /^[A-Za-z0-9_-]{8,20}$/.test(trailerId) ? trailerId : "";
           let activeSrvIdx = -1;
           const wrap = document.createElement("div");
           wrap.className = "cv-stage-embed";
@@ -1005,21 +1039,37 @@
           const mountFrame = idxSrv => {
             if (idxSrv === activeSrvIdx) return;
             activeSrvIdx = idxSrv;
-            const chosenSrv = embedSources[idxSrv] || embedSources[0];
+            const chosenSrv = labeledEmbeds[idxSrv] || labeledEmbeds[0];
             const safeUrl = String(chosenSrv?.url || "").trim();
-            const btnsHtml = embedSources.length > 1
+            const btnsHtml = labeledEmbeds.length > 1
               ? `<div style="position:absolute;top:10px;right:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
-                  ${embedSources.map((srv, si) => `<button type="button" data-embed-srv="${si}" style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:${si === idxSrv ? "#ef4444" : "transparent"};color:#fff">${esc(srv.provider || `Server ${si + 1}`)}</button>`).join("")}
+                  ${labeledEmbeds.map((srv, si) => `<button type="button" data-embed-srv="${si}" style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:${si === idxSrv ? "#ef4444" : "transparent"};color:#fff">${esc(srv.displayLabel)}</button>`).join("")}
                 </div>`
               : "";
-            wrap.innerHTML = `${btnsHtml}<iframe title="${esc(watchDetail?.title || "Cloud Player")}" src="${esc(safeUrl)}" style="width:100%;height:100%;border:0" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin"></iframe>`;
+            const toolsHtml = `<div style="position:absolute;top:10px;left:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
+                <button type="button" data-embed-retry style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#e2e8f0">↻ Retry</button>
+                ${safeYtId ? `<button type="button" data-embed-trailer style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#fda4af">▶ Trailer</button>` : ""}
+              </div>`;
+            wrap.innerHTML = `${toolsHtml}${btnsHtml}<iframe title="${esc(watchDetail?.title || "Cloud Player")}" src="${esc(safeUrl)}" style="width:100%;height:100%;border:0" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin"></iframe>`;
             if (streamMsg) {
-              streamMsg.textContent = `${chosenSrv?.provider || "Cloud Server"} · ${chosenSrv?.quality || "HD"} Backup Stream`;
+              streamMsg.textContent = `${chosenSrv?.displayLabel || "Cloud Server"} · ${chosenSrv?.quality || "HD"} Backup Stream`;
             }
           };
           wrap.addEventListener("click", e => {
             const btn = e.target.closest("[data-embed-srv]");
-            if (btn) mountFrame(Number(btn.dataset.embedSrv) || 0);
+            if (btn) {
+              mountFrame(Number(btn.dataset.embedSrv) || 0);
+              return;
+            }
+            if (e.target.closest("[data-embed-retry]")) {
+              wrap.remove();
+              playEpisode(idx, { ...opts, retryCount: 0 });
+              return;
+            }
+            if (e.target.closest("[data-embed-trailer]") && safeYtId) {
+              wrap.innerHTML = `<iframe title="Official Trailer" src="https://www.youtube.com/embed/${encodeURIComponent(safeYtId)}?autoplay=1&rel=0" style="width:100%;height:100%;border:0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>`;
+              if (streamMsg) streamMsg.textContent = "Playing Official Trailer";
+            }
           });
           mountFrame(0);
           stage.appendChild(wrap);

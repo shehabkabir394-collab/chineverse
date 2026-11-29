@@ -11,6 +11,7 @@ import {
   isMusicOrClipSubject,
   strictTitleMatchScore,
   dedupeRepeatedTitleYear,
+  normalizeCatalogTitleKey,
   parseEpisodeRangeFromTitle,
   cleanSearchTitleText,
   splitSearchTitleVariants,
@@ -3886,21 +3887,41 @@ export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
       }));
     const parsedRange = parseEpisodeRangeFromTitle(hintTitle || finalTitle);
     const fallbackSe = /^\/(?:series|drama|anime)\//i.test(cleanPath) ? (parsedRange?.season || 1) : 0;
-    const fallbackEp = parsedRange?.startEp || 1;
-    episodes = [
-      {
-        label: fallbackSe > 0 ? `Episode ${fallbackEp}` : "Full Video",
-        number: fallbackEp,
-        episodeNumber: fallbackEp,
-        seasonNumber: fallbackSe,
-        se: fallbackSe,
-        ep: fallbackEp,
-        sources: fallbackSources,
-        subtitles: dedupGlobalSubs,
-        audioTracks: globalAudio,
-        downloadButtons: [...mp4Buttons, ...pageDownloadButtons]
+    const startEpNum = parsedRange?.startEp || 1;
+    const endEpNum = fallbackSe > 0 ? Math.max(startEpNum, parsedRange?.endEp || startEpNum) : 1;
+    if (fallbackSe > 0 && endEpNum > startEpNum) {
+      episodes = [];
+      for (let epNum = startEpNum; epNum <= endEpNum; epNum++) {
+        const isFirst = epNum === startEpNum;
+        episodes.push({
+          label: `S${String(fallbackSe).padStart(2, "0")}E${String(epNum).padStart(2, "0")}`,
+          number: epNum,
+          episodeNumber: epNum,
+          seasonNumber: fallbackSe,
+          se: fallbackSe,
+          ep: epNum,
+          sources: isFirst ? fallbackSources : [],
+          subtitles: isFirst ? dedupGlobalSubs : [],
+          audioTracks: globalAudio,
+          downloadButtons: isFirst ? [...mp4Buttons, ...pageDownloadButtons] : []
+        });
       }
-    ];
+    } else {
+      episodes = [
+        {
+          label: fallbackSe > 0 ? `Episode ${startEpNum}` : "Full Video",
+          number: startEpNum,
+          episodeNumber: startEpNum,
+          seasonNumber: fallbackSe,
+          se: fallbackSe,
+          ep: startEpNum,
+          sources: fallbackSources,
+          subtitles: dedupGlobalSubs,
+          audioTracks: globalAudio,
+          downloadButtons: [...mp4Buttons, ...pageDownloadButtons]
+        }
+      ];
+    }
   }
 
   const isSeries = /^\/(?:series|drama|anime)\//i.test(cleanPath) || episodes.length > 1;
@@ -3960,10 +3981,7 @@ function attachFastRelatedSeasons(detailObj, rawPath = "", hintTitle = "") {
   loadMlbdArchiveFromDisk();
   const baseSeriesName = extractBaseSeriesTitle(hintTitle || detailObj.title || "");
   const cleanSelfPath = normalizeUpstreamPath(detailObj.path || rawPath);
-  const selfTitleKey = `${String(detailObj.title || "").trim()} ${String(detailObj.qualityNote || detailObj.episodePill || "").trim()}`
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .trim();
+  const selfTitleKey = normalizeCatalogTitleKey(detailObj.title || hintTitle || "");
   const matchingSiblings = [];
   const seenPaths = new Set([cleanSelfPath, String(rawPath || "")]);
   const seenTitleKeys = new Set();
@@ -3975,7 +3993,7 @@ function attachFastRelatedSeasons(detailObj, rawPath = "", hintTitle = "") {
       if (!item?.path || seenPaths.has(item.path)) continue;
       if (extractBaseSeriesTitle(item.title).toLowerCase() === baseLower) {
         seenPaths.add(item.path);
-        const titleKey = `${String(item.title || "").trim()}`.toLowerCase().replace(/\s+/g, " ").trim();
+        const titleKey = normalizeCatalogTitleKey(item.title || "");
         if (titleKey && seenTitleKeys.has(titleKey)) continue;
         if (titleKey) seenTitleKeys.add(titleKey);
         matchingSiblings.push(item);
@@ -4126,6 +4144,48 @@ async function lookupImdbIdForBackup(rawTitle, year = "", isSeries = false) {
   }
 }
 
+const embedAvailabilityCache = new Map();
+
+function isUnsupportedForGlobalEmbedBackup({ title = "", language = "", isSeries = false, ep = 1 } = {}) {
+  const combined = `${title} ${language}`;
+  if (/\b(?:bangla|bengali|natok|kolkata|tollywood|gopal\s*bhar|dadagiri|bachelor\s*point|mirakkel|indian\s*idol|sa\s*re\s*ga\s*ma|crime\s*patrol|motu\s*patlu|sultan\s*salahuddin|bigg\s*boss)\b/i.test(combined)) {
+    return true;
+  }
+  if (isSeries && Number(ep) > 200) {
+    return true;
+  }
+  return false;
+}
+
+async function verifyEmbedUrlAvailable(url) {
+  if (!url) return false;
+  if (embedAvailabilityCache.has(url)) return embedAvailabilityCache.get(url);
+  const remember = ok => {
+    if (embedAvailabilityCache.size > 400) embedAvailabilityCache.clear();
+    embedAvailabilityCache.set(url, ok);
+    return ok;
+  };
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: {
+        "User-Agent": MOVIEBOX_UA,
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(2600)
+    });
+    if (!res.ok) return remember(false);
+    const body = (await res.text()).slice(0, 24000);
+    if (/\b(?:media\s+not\s+found|video\s+not\s+found|title\s+not\s+found|404\s+not\s+found|file\s+was\s+deleted|no\s+sources?\s+found|not\s+available)\b/i.test(body)) {
+      return remember(false);
+    }
+    return remember(true);
+  } catch {
+    return remember(false);
+  }
+}
+
 export async function buildImdbEmbedBackupSources({
   title = "",
   year = "",
@@ -4134,60 +4194,65 @@ export async function buildImdbEmbedBackupSources({
   ep = 1,
   language = "Original"
 } = {}) {
+  if (isUnsupportedForGlobalEmbedBackup({ title, language, isSeries, ep })) {
+    return [];
+  }
   const imdbId = await lookupImdbIdForBackup(title, year, Boolean(isSeries));
   if (!imdbId) return [];
   const sNum = Math.max(1, Number(se) || 1);
   const eNum = Math.max(1, Number(ep) || 1);
-  if (isSeries) {
-    return [
-      {
-        id: `vidsrc-${imdbId}-s${sNum}-e${eNum}`,
-        quality: "1080p",
-        qualityLabel: "1080p Cloud Server 1",
-        provider: "Cloud Server 1",
-        format: "embed",
-        type: "embed",
-        mime: "text/html",
-        audioLanguage: language,
-        url: `https://vidsrc.me/embed/tv?imdb=${encodeURIComponent(imdbId)}&season=${sNum}&episode=${eNum}`
-      },
-      {
-        id: `twoembed-${imdbId}-s${sNum}-e${eNum}`,
-        quality: "1080p",
-        qualityLabel: "1080p Cloud Server 2",
-        provider: "Cloud Server 2",
-        format: "embed",
-        type: "embed",
-        mime: "text/html",
-        audioLanguage: language,
-        url: `https://www.2embed.cc/embedtv/${encodeURIComponent(imdbId)}&s=${sNum}&e=${eNum}`
-      }
-    ];
-  }
-  return [
-    {
-      id: `vidsrc-${imdbId}-movie`,
-      quality: "1080p",
-      qualityLabel: "1080p Cloud Server 1",
-      provider: "Cloud Server 1",
-      format: "embed",
-      type: "embed",
-      mime: "text/html",
-      audioLanguage: language,
-      url: `https://vidsrc.me/embed/movie?imdb=${encodeURIComponent(imdbId)}`
-    },
-    {
-      id: `twoembed-${imdbId}-movie`,
-      quality: "1080p",
-      qualityLabel: "1080p Cloud Server 2",
-      provider: "Cloud Server 2",
-      format: "embed",
-      type: "embed",
-      mime: "text/html",
-      audioLanguage: language,
-      url: `https://www.2embed.cc/embed/${encodeURIComponent(imdbId)}`
-    }
-  ];
+  const candidates = isSeries
+    ? [
+        {
+          id: `vidsrc-${imdbId}-s${sNum}-e${eNum}`,
+          quality: "1080p",
+          qualityLabel: "1080p Cloud Server 1",
+          provider: "Cloud Server 1",
+          format: "embed",
+          type: "embed",
+          mime: "text/html",
+          audioLanguage: language,
+          url: `https://vidsrc.me/embed/tv?imdb=${encodeURIComponent(imdbId)}&season=${sNum}&episode=${eNum}`
+        },
+        {
+          id: `twoembed-${imdbId}-s${sNum}-e${eNum}`,
+          quality: "1080p",
+          qualityLabel: "1080p Cloud Server 2",
+          provider: "Cloud Server 2",
+          format: "embed",
+          type: "embed",
+          mime: "text/html",
+          audioLanguage: language,
+          url: `https://www.2embed.cc/embedtv/${encodeURIComponent(imdbId)}&s=${sNum}&e=${eNum}`
+        }
+      ]
+    : [
+        {
+          id: `vidsrc-${imdbId}-movie`,
+          quality: "1080p",
+          qualityLabel: "1080p Cloud Server 1",
+          provider: "Cloud Server 1",
+          format: "embed",
+          type: "embed",
+          mime: "text/html",
+          audioLanguage: language,
+          url: `https://vidsrc.me/embed/movie?imdb=${encodeURIComponent(imdbId)}`
+        },
+        {
+          id: `twoembed-${imdbId}-movie`,
+          quality: "1080p",
+          qualityLabel: "1080p Cloud Server 2",
+          provider: "Cloud Server 2",
+          format: "embed",
+          type: "embed",
+          mime: "text/html",
+          audioLanguage: language,
+          url: `https://www.2embed.cc/embed/${encodeURIComponent(imdbId)}`
+        }
+      ];
+
+  const checks = await Promise.all(candidates.map(c => verifyEmbedUrlAvailable(c.url)));
+  return candidates.filter((_, idx) => checks[idx]);
 }
 
 export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dubLock = false } = {}) {

@@ -1034,6 +1034,23 @@
     resetTimer();
   }
 
+  function homeItemNormKey(item, { preserveSeason = false } = {}) {
+    if (!item) return "";
+    let s = String(item.title || "").trim();
+    if (!s) return String(item.path || item.subjectId || "").trim().toLowerCase();
+    const seasonMatch = preserveSeason ? (/\bs(\d{1,2})\b/i.exec(s) || /\bseason\s*(\d{1,2})\b/i.exec(s)) : null;
+    const seasonTag = seasonMatch ? `s${Number(seasonMatch[1])}` : "";
+    s = s
+      .replace(/\[[^\]]*\]/g, " ")
+      .replace(/\(\s*(?:19|20)\d{2}\s*(?:[-–]\s*(?:19|20)?\d{2})?\s*\)/g, " ")
+      .replace(/\b(?:s\d{1,2}(?:\s*e\d{1,5}(?:\s*[-–to]+\s*\d{1,5})?)?|season\s*\d{1,2}|ep(?:isode)?s?\s*\d{1,5}(?:\s*[-–to]+\s*\d{1,5})?)\b/gi, " ")
+      .replace(/\b(?:added|complete|hdrip|web-?dl|webrip|hdtc|camrip|bluray|dvdrip|1080p|720p|480p|360p|x264|x265|hevc|10bit|the best quality|full movie|dual audio|hindi org|org|uncut|bangla dubbed|bengali dubbed|hindi dubbed|official)\b/gi, " ")
+      .toLowerCase()
+      .replace(/[^a-z0-9\u0980-\u09ff]+/g, "");
+    if (!s) return String(item.path || item.subjectId || "").trim().toLowerCase();
+    return seasonTag ? `${s}:${seasonTag}` : s;
+  }
+
   function dedupeList(list) {
     const seen = new Set();
     const seenTitles = new Set();
@@ -1044,12 +1061,7 @@
       if (/\b(?:official\s+video|video\s+song|lyrical(?:\s+video)?|full\s+song|audio\s+song)\b/i.test(String(item.title || ""))) continue;
       const key = item.path || item.subjectId || item.title;
       if (!key || seen.has(key)) continue;
-      const coreTitle = String(item.title || "")
-        .replace(/\[[^\]]*\]/g, " ")
-        .replace(/\((?:19|20)\d{2}[^)]*\)/g, " ")
-        .toLowerCase()
-        .replace(/[^a-z0-9\u0980-\u09ff]+/g, " ")
-        .trim();
+      const coreTitle = homeItemNormKey(item, { preserveSeason: true });
       const titleYearKey = coreTitle ? `${coreTitle}|${String(item.year || "").slice(0, 4)}` : "";
       if (titleYearKey && seenTitles.has(titleYearKey)) continue;
       seen.add(key);
@@ -1187,13 +1199,17 @@
       ]).filter(x => safeImg(posterOf(x)) && !isUpcomingUnreleased(x))
     );
 
+    const findMlbdSecItems = re =>
+      mlbdSections.filter(sec => re.test(`${sec?.title || ""} ${sec?.categoryPath || ""}`)).flatMap(s => s?.items || []);
+
+    const redundantMlbdShelfTitleRe = /^(?:new\s*&?\s*popular|latest\s*release|latest\s*(?:archive\s*)?movies?|movies?|series\s*&?\s*tv\s*shows?|tv\s*shows?|web\s*series|south\s*indian(?:\s*movies?)?|anime\s*(?:zone|collection)?|trending(?:\s*(?:now|series|movies))?|top\s*10(?:\s*this\s*week)?|bangla(?:\s*movies?)?|bengali(?:\s*movies?)?|hindi\s*dubbed(?:\s*(?:movies|series))?|k\s*-?\s*dramas?|hollywood(?:\s*movies?)?)$/i;
+
     const mlbdSectionShelves = mlbdSections
       .filter(sec => !isNigerian(null, sec?.title) && !isFilipinoOrPinoy(null, sec?.title))
       .map(sec => {
-        let cleanTitle = stripCatBrand(String(sec?.title || "").trim());
-        if (/^latest movies$/i.test(cleanTitle.replace(/[^\p{L}\p{N}\s]+/gu, "").trim())) {
-          cleanTitle = "🎞️ Latest Archive Movies";
-        }
+        const cleanTitle = stripCatBrand(String(sec?.title || "").trim());
+        const alphaTitle = cleanTitle.replace(/[^\p{L}\p{N}\s&-]+/gu, "").replace(/\s+/g, " ").trim();
+        if (!alphaTitle || redundantMlbdShelfTitleRe.test(alphaTitle)) return null;
         const catPath = String(sec?.categoryPath || "/new").trim();
         const mlbdOnly = prioritizePostered(sortNewestFirst(dedupeList(sec?.items || [])));
         const extraCurated = mlbdOnly.length < 12
@@ -1209,14 +1225,6 @@
       })
       .filter(Boolean);
 
-    const indiaBdItems = prioritizePostered(dedupeList([
-      ...(curated.indiaBangladeshTrending || []),
-      ...(curated.bengali || []),
-      ...(Array.isArray(homeData.mlbdBangla) ? homeData.mlbdBangla : []).slice(0, 12),
-      ...(curated.southIndian || []).slice(0, 10),
-      ...(curated.hindiMovies || []).slice(0, 10)
-    ]));
-
     const orderedShelves = [
       ...(recentlyUploadedItems.length
         ? [{
@@ -1227,22 +1235,37 @@
         : []),
       {
         title: "🎬 Latest Movies",
-        items: prioritizePostered(dedupeList([...(curated.latestMovies || []), ...matchAny(x => x.type === "movie" || x.isMovie)])),
+        items: prioritizePostered(
+          dedupeList([
+            ...(curated.latestMovies || []),
+            ...findMlbdSecItems(/\bmovies?\b|^\/type\/movies|^\/movie/i),
+            ...matchAny(x => x.type === "movie" || x.isMovie)
+          ])
+        ),
         moreHref: "catalog.html?category=%2Ftype%2Fmovies"
       },
       {
         title: "🔄 Latest Web Series & Dramas",
-        items: prioritizePostered(dedupeList([...(curated.recentlyUpdated || []), ...matchAny(x => x.isSeries || x.type === "series")])),
+        items: prioritizePostered(
+          dedupeList([
+            ...(curated.recentlyUpdated || []),
+            ...findMlbdSecItems(/series|tv\s*shows?|^\/type\/series|^\/series/i),
+            ...matchAny(x => x.isSeries || x.type === "series")
+          ])
+        ),
         moreHref: "catalog.html?category=%2Frecently-updated"
       },
       {
-        title: "🔥 Trending in India & Bangladesh",
-        items: indiaBdItems,
-        moreHref: "catalog.html?category=%2FsouthIndian"
-      },
-      {
-        title: "🟢 Latest & Bangla",
-        items: prioritizePostered(sortNewestFirst(dedupeList([...mlbdItems, ...(curated.bengali || [])]))),
+        title: "🇧🇩 Bangla & Bengali",
+        items: prioritizePostered(
+          sortNewestFirst(
+            dedupeList([
+              ...mlbdItems,
+              ...(curated.bengali || []),
+              ...matchAny(x => hasLang(x, /bengali|bangla|bangladesh/i))
+            ])
+          )
+        ),
         moreHref: "catalog.html?category=%2Flanguage%2Fbangla"
       },
       {
@@ -1281,23 +1304,30 @@
       },
       {
         title: "🌏 South Indian Movies",
-        items: sortNewestFirst(dedupeList([...(curated.southIndian || []), ...matchAny(x => hasLang(x, /india|tamil|telugu|malayalam/i))])),
+        items: sortNewestFirst(
+          dedupeList([
+            ...(curated.southIndian || []),
+            ...findMlbdSecItems(/south\s*indian/i),
+            ...matchAny(x => hasLang(x, /india|tamil|telugu|malayalam/i))
+          ])
+        ),
         moreHref: "catalog.html?category=%2FsouthIndian"
       },
       {
         title: "🍥 Anime Collection",
-        items: sortNewestFirst(dedupeList([...(curated.anime || []), ...matchAny(x => x.isAnime || x.type === "anime" || /anime/i.test(x.genre || ""))])),
+        items: sortNewestFirst(
+          dedupeList([
+            ...(curated.anime || []),
+            ...findMlbdSecItems(/\banime\b/i),
+            ...matchAny(x => x.isAnime || x.type === "anime" || /anime/i.test(x.genre || ""))
+          ])
+        ),
         moreHref: "catalog.html?category=%2Fanime"
       },
       {
         title: "🌍 Hollywood Movies",
         items: sortNewestFirst(dedupeList([...(curated.hollywood || []), ...matchAny(x => hasLang(x, /united states|english|usa/i) && !x.isSeries)])),
         moreHref: "catalog.html?category=%2Flanguage%2Fenglish"
-      },
-      {
-        title: "🇧🇩 Bengali Movies",
-        items: sortNewestFirst(dedupeList([...(curated.bengali || []), ...matchAny(x => hasLang(x, /bengali|bangla|bangladesh/i))])),
-        moreHref: "catalog.html?category=%2Flanguage%2Fbengali"
       },
       {
         title: "⭐ IMDb Top Rated",
@@ -1327,6 +1357,8 @@
       .map(sec => {
         const cleanTitle = stripCatBrand(String(sec?.title || "").trim());
         if (!cleanTitle || isNigerian(null, cleanTitle) || /upcoming/i.test(cleanTitle)) return null;
+        const alphaTitle = cleanTitle.replace(/[^\p{L}\p{N}\s&-]+/gu, "").replace(/\s+/g, " ").trim();
+        if (!alphaTitle || redundantMlbdShelfTitleRe.test(alphaTitle)) return null;
         const items = sortNewestFirst(dedupeList(sec?.items || []));
         if (!items.length) return null;
         const nTitle = normShelfTitle(cleanTitle);
@@ -1353,7 +1385,50 @@
       moreHref: ""
     };
 
-    const allShelves = [...orderedShelves, ...extraLiveSections, upcomingShelf].filter(s => s.items.length > 0);
+    const rawShelves = [...orderedShelves, ...extraLiveSections, upcomingShelf].filter(s => s.items.length > 0);
+    const shownCounts = new Map();
+    const allShelves = rawShelves
+      .map((s, shelfIdx) => {
+        if (s.isUpcomingShelf) return s;
+        const limit = s.top10 ? 10 : 18;
+        const seenInShelf = new Set();
+        const fresh = [];
+        const onceUsed = [];
+        for (const item of s.items) {
+          const k = homeItemNormKey(item, { preserveSeason: false }) || String(item?.path || item?.subjectId || "");
+          if (!k || seenInShelf.has(k)) continue;
+          seenInShelf.add(k);
+          const count = shownCounts.get(k) || 0;
+          if (count === 0) fresh.push({ item, k });
+          else if (count === 1) onceUsed.push({ item, k });
+        }
+        let chosen;
+        if (s.top10) {
+          chosen = [...fresh, ...onceUsed].slice(0, limit);
+          if (chosen.length < limit) {
+            for (const item of s.items) {
+              const k = homeItemNormKey(item, { preserveSeason: false }) || String(item?.path || item?.subjectId || "");
+              if (!k || chosen.some(c => c.k === k)) continue;
+              chosen.push({ item, k });
+              if (chosen.length >= limit) break;
+            }
+          }
+        } else {
+          chosen = fresh.slice(0, limit);
+          if (chosen.length < 6 && shelfIdx < 6) {
+            for (const cand of onceUsed) {
+              chosen.push(cand);
+              if (chosen.length >= Math.min(8, limit)) break;
+            }
+          }
+          if (shelfIdx > 0 && chosen.length < 4) return null;
+        }
+        for (const entry of chosen) {
+          shownCounts.set(entry.k, (shownCounts.get(entry.k) || 0) + 1);
+        }
+        return { ...s, items: chosen.map(c => c.item) };
+      })
+      .filter(s => s && s.items.length > 0);
 
     const buildShelfHtml = (s, shelfIdx) => {
       const visible = s.items.slice(0, s.top10 ? 10 : 18);
