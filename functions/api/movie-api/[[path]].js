@@ -321,7 +321,9 @@ export async function onRequest({ request, env, params }) {
           })
           .slice(0, 28);
       }
-      return json(payload, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
+      const hasMb = Boolean((payload.sections?.length || 0) > 0 || (payload.trending?.length || 0) > 0);
+      const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) > 0);
+      return json(payload, 200, hasMb && hasLiveMlbd ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
     }
 
     if (legacy === "categories") {

@@ -1028,6 +1028,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
 
     let lastErr = null;
     let sawDeTemporary = false;
+    let deForbiddenCount = 0;
     const perMirrorTimeoutMs = options.timeoutMs || 6500;
 
     for (let i = 0; i < candidateBases.length; i++) {
@@ -1059,6 +1060,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
           }
           const isCfChallenge = isCloudflareBlockedResponse(out.res.status, out.res.headers, out.text);
           if (isCfChallenge || out.res.status === 403 || out.res.status === 401) {
+            if (/\.movielinkbd\.de$/i.test(new URL(base).hostname)) deForbiddenCount++;
             lastErr = new Error(
               isCfChallenge
                 ? `Cloudflare challenge (403) from ${base}`
@@ -1127,12 +1129,19 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
 
       if (!portalChecked) {
         portalChecked = true;
-        const discovered = await discoverLiveMirrorOrigin(3500, true);
+        const discovered = await discoverLiveMirrorOrigin(3000, true);
+        let addedNew = false;
         for (const d of discovered) {
           if (!tried.has(d) && !candidateBases.includes(d)) {
             candidateBases.splice(i + 1, 0, d);
+            addedNew = true;
           }
         }
+        if (deForbiddenCount >= 1 && !addedNew && isCinePulseConfigured()) {
+          break;
+        }
+      } else if (deForbiddenCount >= 2) {
+        break;
       }
     }
 
@@ -3068,7 +3077,7 @@ export async function getMlbdHomeFeed() {
     }
 
     if (isCinePulseConfigured()) {
-      const cp = await fetchCinePulseApi("home", { source: "movielinkbd", lang: "en" }, { timeoutMs: 12000 });
+      const cp = await fetchCinePulseApi("home", { source: "movielinkbd", lang: "en" }, { timeoutMs: 10000 });
       const rawCp = cp.data?.separated && cp.data?.movielinkbd ? cp.data.movielinkbd : cp.data;
       if (cp.ok && rawCp) {
         const norm = normalizeCinePulsePayload("home", rawCp);
@@ -3084,13 +3093,17 @@ export async function getMlbdHomeFeed() {
             .filter(g => g.items.length > 0);
           sections = fallbackGroups;
         }
-        if (sections.length || norm.trending?.length) {
+        const cpLatest = normalizeCinePulsePayload("home", { items: rawCp.latestUploads || rawCp.mlbdLatest || [] }).items || sections[0]?.items || [];
+        if (sections.length || norm.trending?.length || cpLatest.length) {
           mlbdCinePulseHasContent = true;
           return setCached("home-feed", {
             ok: true,
             source: "movielinkbd",
             activeMirror: rawCp.activeMirror || "CinePulse Gateway",
+            contentSource: "cinepulse-live",
+            isArchiveFallback: false,
             sections,
+            latest: cpLatest,
             trending: norm.trending || sections.flatMap(s => s.items || []).slice(0, 28),
             banners: norm.banners || [],
             categories: norm.categories?.length ? norm.categories : DEFAULT_FALLBACK_CATEGORIES.map(c => ({ ...c, source: "movielinkbd" }))
