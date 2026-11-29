@@ -1008,12 +1008,8 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
   }
 
   const job = (async () => {
-    let cachedOrigins = getCached("portal:mirrors") || [];
+    const cachedOrigins = getCached("portal:mirrors") || [];
     let portalChecked = false;
-    if (!hasConfirmedLiveMirror && !cachedOrigins.length) {
-      portalChecked = true;
-      cachedOrigins = await discoverLiveMirrorOrigin(3000, false).catch(() => []);
-    }
     const candidateBases = [...new Set([
       ...cachedOrigins,
       activeResolvedOrigin,
@@ -1031,6 +1027,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     )];
 
     let lastErr = null;
+    let sawDeTemporary = false;
     const perMirrorTimeoutMs = options.timeoutMs || 6500;
 
     for (let i = 0; i < candidateBases.length; i++) {
@@ -1123,13 +1120,14 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
           if (out.res.status === 429 || out.res.status >= 500) break;
         } catch (err) {
           err.isTemporary = true;
+          if (/\.movielinkbd\.de$/i.test(new URL(base).hostname)) sawDeTemporary = true;
           lastErr = err;
         }
       }
 
       if (!portalChecked) {
         portalChecked = true;
-        const discovered = await discoverLiveMirrorOrigin(4500, true);
+        const discovered = await discoverLiveMirrorOrigin(3500, true);
         for (const d of discovered) {
           if (!tried.has(d) && !candidateBases.includes(d)) {
             candidateBases.splice(i + 1, 0, d);
@@ -1138,19 +1136,19 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       }
     }
 
-    if (isAuthOrForbiddenError(lastErr)) {
-      mirrorsBlockedUntil = Date.now() + 15000;
+    if (!sawDeTemporary && isAuthOrForbiddenError(lastErr)) {
+      mirrorsBlockedUntil = Date.now() + 8000;
       mlbdDirectMirrorsBlocked = true;
       deleteStaleCached(cacheKey);
       throw lastErr;
     }
 
-    if (isTemporaryOrRateLimitError(lastErr)) {
+    if (sawDeTemporary || isTemporaryOrRateLimitError(lastErr)) {
       const stale = getStaleCached(cacheKey);
       if (stale) return stale;
     }
 
-    mirrorsBlockedUntil = Date.now() + 15000;
+    mirrorsBlockedUntil = Date.now() + 5000;
     mlbdDirectMirrorsBlocked = true;
     throw lastErr || new Error("All MovieStreamBD mirrors are currently unreachable");
   })();
@@ -2981,10 +2979,10 @@ export async function getMlbdCategories() {
 export async function getMlbdHomeFeed() {
   await ensureMlbdArchiveLoaded();
   const cached = getCached("home-feed");
-  if (cached) return cached;
+  if (cached && (!cached.isArchiveFallback || !hasConfirmedLiveMirror)) return cached;
 
   try {
-    const page = await mlbdFetchPage("/", { ttlMs: 120000, timeoutMs: 5500 });
+    const page = await mlbdFetchPage("/", { ttlMs: 120000, timeoutMs: 6500 });
     let sections = extractHomeSections(page.html, page.origin);
     const categories = extractCategoriesFromHtml(page.html);
 
@@ -3020,8 +3018,8 @@ export async function getMlbdHomeFeed() {
 
     // Fetch true /new (Latest) and true /mostwatch/7d (7-day Trending) routes separately; never substitute Homepage sections
     const [liveLatestRes, liveTrendingRes] = await Promise.allSettled([
-      Promise.race([getMlbdCatalog({ path: "/new", page: 1 }), new Promise(r => setTimeout(() => r(null), 5000))]),
-      Promise.race([getMlbdCatalog({ path: "/mostwatch/7d", page: 1 }), new Promise(r => setTimeout(() => r(null), 5000))])
+      Promise.race([getMlbdCatalog({ path: "/new", page: 1 }), new Promise(r => setTimeout(() => r(null), 6500))]),
+      Promise.race([getMlbdCatalog({ path: "/mostwatch/7d", page: 1 }), new Promise(r => setTimeout(() => r(null), 6500))])
     ]);
 
     const latest = (liveLatestRes.status === "fulfilled" && !liveLatestRes.value?.isArchiveFallback && Array.isArray(liveLatestRes.value?.items))
@@ -3101,7 +3099,7 @@ export async function getMlbdHomeFeed() {
       }
     }
     const portalFeed = await getMlbdComHomeFeed();
-    return setCached("home-feed", portalFeed, 120000);
+    return setCached("home-feed", portalFeed, 10000);
   }
 }
 

@@ -167,9 +167,9 @@ function timingSafeEqualStr(a, b) {
 export const MOVIEBOX_API = "https://h5-api.aoneroom.com";
 export const MOVIEBOX_MIRRORS = [
   MOVIEBOX_API,
+  "https://movie-box.co",
   "https://moviebox.ph",
-  "https://moviebox01.com",
-  "https://movie-box.co"
+  "https://moviebox01.com"
 ];
 export const MOVIEBOX_SPORT_API = "https://h5-sport-api.aoneroom.com";
 export const MOVIEBOX_REFERER = "https://moviebox01.com/";
@@ -309,20 +309,25 @@ async function ensureMbGuestToken(forceRefresh = false) {
     return await mbGuestTokenPromise;
   }
   mbGuestTokenPromise = (async () => {
-    for (const host of MOVIEBOX_MIRRORS) {
-      try {
-        const res = await fetch(`${host}/wefeed-h5api-bff/subject/search-suggest`, {
-          method: "POST",
-          headers: buildMovieBoxHeaders({ Referer: `${host}/` }, { useBearer: false }),
-          body: JSON.stringify({ keyword: "a", perPage: 1 }),
-          signal: AbortSignal.timeout(8000)
-        });
-        captureGuestTokenFromResponse(res);
-        await res.text().catch(() => "");
-        if (mbGuestToken) return mbGuestToken;
-      } catch {}
+    try {
+      const winner = await Promise.any(
+        MOVIEBOX_MIRRORS.map(async host => {
+          const res = await fetch(`${host}/wefeed-h5api-bff/subject/search-suggest`, {
+            method: "POST",
+            headers: buildMovieBoxHeaders({ Referer: `${host}/` }, { useBearer: false }),
+            body: JSON.stringify({ keyword: "a", perPage: 1 }),
+            signal: AbortSignal.timeout(3500)
+          });
+          captureGuestTokenFromResponse(res);
+          await res.text().catch(() => "");
+          if (!mbGuestToken) throw new Error("No guest token");
+          return mbGuestToken;
+        })
+      );
+      return winner || mbGuestToken;
+    } catch {
+      return mbGuestToken;
     }
-    return mbGuestToken;
   })().finally(() => {
     mbGuestTokenPromise = null;
   });
@@ -1003,19 +1008,30 @@ function categoryToFilterBody(category, page = 1) {
 }
 
 export async function getHomeFeed() {
+  const capPromise = (p, ms, fallback) =>
+    Promise.race([Promise.resolve(p).catch(() => fallback), new Promise(r => setTimeout(() => r(fallback), ms))]);
+
   const filterCall = (body, extra = {}) =>
-    mbFetch(
-      `${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`,
-      { method: "POST", body: JSON.stringify(body), timeoutMs: 5500, maxRounds: 1 },
-      180000
-    ).then(j => indexList(j?.data?.items, extra).filter(x => x.hasResource !== false && !isNigerianContent(x)));
+    capPromise(
+      mbFetch(
+        `${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`,
+        { method: "POST", body: JSON.stringify(body), timeoutMs: 5500, maxRounds: 1 },
+        180000
+      ).then(j => indexList(j?.data?.items, extra).filter(x => x.hasResource !== false && !isNigerianContent(x))),
+      8000,
+      []
+    );
 
   const searchCall = (keyword, perPage = 14) =>
-    mbFetch(
-      `${MOVIEBOX_API}/wefeed-h5api-bff/subject/search`,
-      { method: "POST", body: JSON.stringify({ keyword, page: 1, perPage, subjectType: 0 }), timeoutMs: 5000, maxRounds: 1 },
-      300000
-    ).then(j => indexList(j?.data?.items).filter(x => x.hasResource !== false && !isNigerianContent(x)));
+    capPromise(
+      mbFetch(
+        `${MOVIEBOX_API}/wefeed-h5api-bff/subject/search`,
+        { method: "POST", body: JSON.stringify({ keyword, page: 1, perPage, subjectType: 0 }), timeoutMs: 5000, maxRounds: 1 },
+        300000
+      ).then(j => indexList(j?.data?.items).filter(x => x.hasResource !== false && !isNigerianContent(x))),
+      7500,
+      []
+    );
 
   const [
     homeRes,
@@ -1045,13 +1061,17 @@ export async function getHomeFeed() {
     fantasyLatestRes,
     cDramaLatestRes
   ] = await Promise.allSettled([
-    mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/home`, { timeoutMs: 6500, maxRounds: 1 }, 180000),
-    mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/trending?page=1&perPage=24`, { timeoutMs: 6000, maxRounds: 1 }, 180000),
-    mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/upcoming-subject-list?page=1&perPage=18`, { timeoutMs: 5000, maxRounds: 1 }, 300000),
+    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/home`, { timeoutMs: 6500, maxRounds: 1 }, 180000), 9000, null),
+    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/trending?page=1&perPage=24`, { timeoutMs: 6000, maxRounds: 1 }, 180000), 8500, null),
+    capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/upcoming-subject-list?page=1&perPage=18`, { timeoutMs: 5000, maxRounds: 1 }, 300000), 7500, null),
     filterCall({ page: 1, perPage: 24, channelId: 1, classify: "Hindi dub", sort: "Latest" }, { _hindiCatalog: true }),
     filterCall({ page: 1, perPage: 18, channelId: 1, classify: "Hindi dub", sort: "Hottest" }, { _hindiCatalog: true }),
-    mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/ranking-list/content?id=872031290915189720&page=1&perPage=12`, { timeoutMs: 5500, maxRounds: 1 }, 180000)
-      .then(j => indexList(j?.data?.subjectList).filter(x => x.hasResource !== false && !isNigerianContent(x))),
+    capPromise(
+      mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/ranking-list/content?id=872031290915189720&page=1&perPage=12`, { timeoutMs: 5500, maxRounds: 1 }, 180000)
+        .then(j => indexList(j?.data?.subjectList).filter(x => x.hasResource !== false && !isNigerianContent(x))),
+      8000,
+      []
+    ),
     filterCall({ page: 1, perPage: 36, channelId: 1, sort: "Latest" }),
     filterCall({ page: 1, perPage: 36, channelId: 2, classify: "Hindi dub", sort: "Latest" }, { _hindiCatalog: true }),
     filterCall({ page: 1, perPage: 30, channelId: 2, country: "Korea", sort: "Latest" }),
@@ -1267,17 +1287,19 @@ export async function getHomeFeed() {
     .slice(0, 24);
 
   const curated = {
-    indiaBangladeshTrending,
+    indiaBangladeshTrending: indiaBangladeshTrending.length ? indiaBangladeshTrending : (lastGoodHomeFeed?.curated?.indiaBangladeshTrending || []),
     trending,
     top10: sortByReleaseNewest(pick(top10Res, trendingTop10.slice(0, 10)).filter(x => !isNigerianContent(x)).slice(0, 10)),
-    hindiMovies: sortByReleaseNewest(mergeOrdered(pick(hindiHottestRes), hindiMoviesList)),
+    hindiMovies: hindiMoviesList.length || pick(hindiHottestRes).length
+      ? sortByReleaseNewest(mergeOrdered(pick(hindiHottestRes), hindiMoviesList))
+      : (lastGoodHomeFeed?.curated?.hindiMovies || []),
     latestMovies: sortByReleaseNewest(latestMoviesPool),
     hindiSeries: sortByReleaseNewest(pick(hindiSeriesRes, lastGoodHomeFeed?.curated?.hindiSeries || [])),
     kDramas: kDramaPool,
-    southIndian: southMerged,
-    anime: animeMerged,
+    southIndian: southMerged.length ? southMerged : (lastGoodHomeFeed?.curated?.southIndian || []),
+    anime: animeMerged.length ? animeMerged : (lastGoodHomeFeed?.curated?.anime || []),
     hollywood: sortByReleaseNewest(pick(hollywoodRes, lastGoodHomeFeed?.curated?.hollywood || [])),
-    bengali: bengaliMerged,
+    bengali: bengaliMerged.length ? bengaliMerged : (lastGoodHomeFeed?.curated?.bengali || []),
     recentlyAdded: mergeLists(latestMoviesPool, latestSeriesPool, trending).slice(0, 30),
     recentlyUpdated: sortByReleaseNewest(latestSeriesPool),
     imdbTopRated,
@@ -1300,7 +1322,7 @@ export async function getHomeFeed() {
     sections: finalSections,
     curated
   };
-  if (sections.length && trendingRaw.length) {
+  if (sections.length && (trendingRaw.length || latestMoviesPool.length)) {
     lastGoodHomeFeed = result;
   }
   return result;

@@ -68,8 +68,9 @@
 
   const WATCHLIST_KEY = "cv_watchlist_v1";
   const SPORTS_REMINDER_KEY = "cv_sports_reminders_v1";
-  const HOME_CACHE_KEY = "cv_home_cache_v3";
+  const HOME_CACHE_KEY = "cv_home_cache_v4";
   const HOME_CACHE_TTL_MS = 20 * 60 * 1000;
+  try { localStorage.removeItem("cv_home_cache_v3"); } catch {}
 
   const EXPLORE_CATEGORIES = [
     { icon: "🇧🇩", title: "Bangla", href: "catalog.html?category=%2Flanguage%2Fbangla" },
@@ -1642,6 +1643,33 @@
     );
   }
 
+  function isFullHomeContent(payload) {
+    if (!hasHomeContent(payload) || payload?.isMockFallback) return false;
+    const hasMb = Boolean(
+      (Array.isArray(payload.sections) && payload.sections.length > 0) ||
+      (Array.isArray(payload.trending) && payload.trending.length > 0) ||
+      (payload.curated && Object.values(payload.curated).some(v => Array.isArray(v) && v.length > 0))
+    );
+    const hasMlbd = Boolean(
+      Array.isArray(payload.mlbdSections) &&
+      payload.mlbdSections.length > 0 &&
+      payload.mlbdContentSource !== "archive"
+    );
+    return hasMb && hasMlbd;
+  }
+
+  function countHomeShelves(payload) {
+    if (!payload || payload.ok !== true) return 0;
+    const curatedShelves = payload.curated && typeof payload.curated === "object"
+      ? Object.values(payload.curated).filter(v => Array.isArray(v) && v.length > 0).length
+      : 0;
+    return (
+      (Array.isArray(payload.mlbdSections) ? payload.mlbdSections.length : 0) +
+      (Array.isArray(payload.sections) ? payload.sections.length : 0) +
+      curatedShelves
+    );
+  }
+
   function readCachedHomeSnapshot() {
     try {
       const raw = localStorage.getItem(HOME_CACHE_KEY);
@@ -1660,7 +1688,7 @@
   }
 
   function writeCachedHomeSnapshot(payload) {
-    if (!hasHomeContent(payload)) return;
+    if (!isFullHomeContent(payload)) return;
     try {
       const trimList = (arr, n = 18) => (Array.isArray(arr) ? arr.slice(0, n) : []);
       const slimCurated = {};
@@ -1672,17 +1700,18 @@
       const snapshot = {
         ok: true,
         mlbdDirectAvailable: payload.mlbdDirectAvailable !== false,
+        mlbdContentSource: payload.mlbdContentSource || "live",
         banners: trimList(payload.banners, 8),
         recentlyUploaded: trimList(payload.recentlyUploaded, 20),
         mlbdLatest: trimList(payload.mlbdLatest, 18),
         trending: trimList(payload.trending, 18),
-        mlbdBangla: trimList(payload.mlbdBangla, 16),
-        mlbdTrending: trimList(payload.mlbdTrending, 16),
-        mlbdSections: trimList(payload.mlbdSections, 6).map(s => ({ ...s, items: trimList(s?.items, 16) })),
-        sections: trimList(payload.sections, 8).map(s => ({ ...s, items: trimList(s?.items, 16) })),
+        mlbdBangla: trimList(payload.mlbdBangla, 18),
+        mlbdTrending: trimList(payload.mlbdTrending, 18),
+        mlbdSections: trimList(payload.mlbdSections, 14).map(s => ({ ...s, items: trimList(s?.items, 16) })),
+        sections: trimList(payload.sections, 16).map(s => ({ ...s, items: trimList(s?.items, 16) })),
         curated: slimCurated,
-        upcoming: trimList(payload.upcoming, 12),
-        categories: Array.isArray(payload.categories) ? payload.categories.slice(0, 60) : []
+        upcoming: trimList(payload.upcoming, 14),
+        categories: Array.isArray(payload.categories) ? payload.categories.slice(0, 80) : []
       };
       localStorage.setItem(HOME_CACHE_KEY, JSON.stringify({ savedAt: Date.now(), data: snapshot }));
     } catch {}
@@ -1717,11 +1746,11 @@
         d = await r.json();
         if (!r.ok || d.ok !== true) throw new Error(d.error || "API unavailable");
       }
-      if (!hasHomeContent(d)) {
+      if (!isFullHomeContent(d)) {
         await new Promise(resolve => setTimeout(resolve, 1500));
         const r2 = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
         const d2 = await r2.json().catch(() => null);
-        if (r2.ok && d2?.ok === true && hasHomeContent(d2)) {
+        if (r2.ok && d2?.ok === true && (isFullHomeContent(d2) || countHomeShelves(d2) > countHomeShelves(d))) {
           d = d2;
         }
       }
@@ -1733,8 +1762,13 @@
       } else {
         loadAllCategories(true);
       }
-      if (isHomeView && (!renderedFromCache || window.scrollY < 180)) {
+      const homeUpgraded = Boolean(renderedFromCache && countHomeShelves(d) > countHomeShelves(cachedHome));
+      if (isHomeView && (!renderedFromCache || window.scrollY < 180 || homeUpgraded)) {
+        const prevY = window.scrollY;
         renderHomeView();
+        if (homeUpgraded && prevY > 0) {
+          window.scrollTo(0, prevY);
+        }
       }
     } catch (err) {
       loadAllCategories(false);
