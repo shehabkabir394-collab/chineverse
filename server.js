@@ -2985,7 +2985,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     Promise.race([Promise.resolve(p).catch(() => fallback), new Promise(r => setTimeout(() => r(fallback), ms))]);
   const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
     withHomeCap(handleMovieBoxRoute("home", query), 17000, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
-    withHomeCap(getMlbdHomeFeed(), 15000, null),
+    withHomeCap(getMlbdHomeFeed(), 16500, null),
     withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 12000, null)
   ]);
   let resolvedMlbd = mlbdRes.status === "fulfilled" && mlbdRes.value?.ok ? mlbdRes.value : null;
@@ -3351,11 +3351,11 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
   const now = Date.now();
   const hasContent = hasCachedHomeContent(mergedHomeCache);
   const isComplete = isCompleteHomePayload(mergedHomeCache?.payload);
-  const effectiveFreshMs = isComplete ? HOME_FRESH_MS : 10000;
+  const effectiveFreshMs = isComplete ? HOME_FRESH_MS : 3000;
   if (hasContent && now - mergedHomeCache.builtAt < effectiveFreshMs) {
     return mergedHomeCache;
   }
-  if (hasContent && now - mergedHomeCache.builtAt < HOME_STALE_MS) {
+  const ensureHomeRefresh = () => {
     if (!mergedHomeInFlight) {
       mergedHomeInFlight = buildMergedHomePayload(new URLSearchParams())
         .then(res => {
@@ -3365,31 +3365,27 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
               broadcastIfNew: liveFeatures.syncState.syncCount > 0
             });
           }
-          return res;
+          return mergedHomeCache || res;
         })
         .catch(() => mergedHomeCache)
         .finally(() => {
           mergedHomeInFlight = null;
         });
     }
+    return mergedHomeInFlight;
+  };
+  if (hasContent && isComplete && now - mergedHomeCache.builtAt < HOME_STALE_MS) {
+    ensureHomeRefresh();
     return mergedHomeCache;
   }
-  if (!mergedHomeInFlight) {
-    mergedHomeInFlight = buildMergedHomePayload(new URLSearchParams())
-      .then(res => {
-        if (homeCompletenessScore(res?.payload) >= homeCompletenessScore(mergedHomeCache?.payload) || !hasCachedHomeContent(mergedHomeCache)) {
-          mergedHomeCache = res;
-          liveFeatures.recordHomeSnapshotForSync(res?.payload, {
-            broadcastIfNew: liveFeatures.syncState.syncCount > 0
-          });
-        }
-        return mergedHomeCache || res;
-      })
-      .finally(() => {
-        mergedHomeInFlight = null;
-      });
+  const refreshPromise = ensureHomeRefresh();
+  if (hasContent) {
+    return await Promise.race([
+      refreshPromise,
+      new Promise(resolve => setTimeout(() => resolve(mergedHomeCache), 8000))
+    ]);
   }
-  return await mergedHomeInFlight;
+  return await refreshPromise;
 }
 
 // Cached pre-gzipped static text serving (.html, .css, .js, .svg, .xml, .txt)
@@ -3531,7 +3527,7 @@ const startPeriodicAutoSync = () => {
 };
 
 const warmStartupCaches = () => {
-  setTimeout(() => {
+  setImmediate(() => {
     const homeWarmPromise = getMergedHomePayloadCached().catch(() => {});
     getSwrJsonCached(
       "api:sports",
@@ -3577,7 +3573,7 @@ const warmStartupCaches = () => {
         }
       }, 4500);
     });
-  }, 150);
+  });
 };
 
 for (const sig of ["SIGTERM", "SIGINT"]) {

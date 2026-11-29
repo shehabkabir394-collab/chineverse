@@ -2015,6 +2015,20 @@
     );
   }
 
+  function homeFeedSignature(payload) {
+    if (!payload || typeof payload !== "object") return "";
+    const headKey = arr => {
+      const first = Array.isArray(arr) ? arr[0] : null;
+      return first ? String(first.path || first.subjectId || first.title || "") : "";
+    };
+    return [
+      headKey(payload.banners),
+      headKey(payload.recentlyUploaded),
+      headKey(payload.mlbdLatest),
+      headKey(payload.mlbdTrending)
+    ].join("|");
+  }
+
   function readCachedHomeSnapshot() {
     try {
       const raw = localStorage.getItem(HOME_CACHE_KEY);
@@ -2022,7 +2036,7 @@
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.data || !parsed.savedAt) return null;
       if (Date.now() - Number(parsed.savedAt) > HOME_CACHE_TTL_MS) return null;
-      if (!hasHomeContent(parsed.data)) {
+      if (!isFullHomeContent(parsed.data)) {
         localStorage.removeItem(HOME_CACHE_KEY);
         return null;
       }
@@ -2087,38 +2101,50 @@
         d = await pre.catch(() => null);
       }
       if (!d || d.ok !== true || !hasHomeContent(d)) {
-        const r = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" } });
+        const r = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
         d = await r.json();
         if (!r.ok || d.ok !== true) throw new Error(d.error || "API unavailable");
       }
-      if (!isFullHomeContent(d)) {
-        await new Promise(resolve => setTimeout(resolve, 1500));
-        const r2 = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
-        const d2 = await r2.json().catch(() => null);
-        if (r2.ok && d2?.ok === true && (isFullHomeContent(d2) || countHomeShelves(d2) > countHomeShelves(d))) {
-          d = d2;
+
+      const applyHomePayload = (nextPayload, { allowIfScrolled = false } = {}) => {
+        const prevRenderedSig = renderedFromCache || homeData ? homeFeedSignature(homeData) : "";
+        const nextSig = homeFeedSignature(nextPayload);
+        const upgraded = Boolean(
+          (renderedFromCache || homeData) && (
+            !isFullHomeContent(homeData) ||
+            countHomeShelves(nextPayload) > countHomeShelves(homeData) ||
+            (nextPayload.recentlyUploaded?.length || 0) > (homeData?.recentlyUploaded?.length || 0) ||
+            (nextSig && prevRenderedSig && nextSig !== prevRenderedSig)
+          )
+        );
+        homeData = nextPayload;
+        writeCachedHomeSnapshot(nextPayload);
+        if (Array.isArray(nextPayload.categories) && nextPayload.categories.length) {
+          try { localStorage.setItem("cv_categories_cache_v1", JSON.stringify({ ts: Date.now(), val: nextPayload.categories })); } catch {}
+          renderMoreCategories(nextPayload.categories);
+        } else {
+          loadAllCategories(true);
         }
-      }
-      homeData = d;
-      writeCachedHomeSnapshot(d);
-      if (Array.isArray(d.categories) && d.categories.length) {
-        try { localStorage.setItem("cv_categories_cache_v1", JSON.stringify({ ts: Date.now(), val: d.categories })); } catch {}
-        renderMoreCategories(d.categories);
-      } else {
-        loadAllCategories(true);
-      }
-      const homeUpgraded = Boolean(
-        renderedFromCache && (
-          !isFullHomeContent(cachedHome) ||
-          countHomeShelves(d) > countHomeShelves(cachedHome) ||
-          (d.recentlyUploaded?.length || 0) > (cachedHome.recentlyUploaded?.length || 0)
-        )
-      );
-      if (isHomeView && (!renderedFromCache || window.scrollY < 180 || homeUpgraded)) {
-        const prevY = window.scrollY;
-        renderHomeView();
-        if (homeUpgraded && prevY > 0) {
-          window.scrollTo(0, prevY);
+        if (isHomeView && (!renderedFromCache || window.scrollY < 180 || upgraded || allowIfScrolled)) {
+          const prevY = window.scrollY;
+          renderHomeView();
+          if ((upgraded || allowIfScrolled) && prevY > 0) {
+            window.scrollTo(0, prevY);
+          }
+        }
+      };
+
+      applyHomePayload(d);
+
+      if (!isFullHomeContent(d)) {
+        for (const delayMs of [1500, 3500]) {
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+          const r2 = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
+          const d2 = await r2.json().catch(() => null);
+          if (r2.ok && d2?.ok === true && (isFullHomeContent(d2) || countHomeShelves(d2) > countHomeShelves(homeData))) {
+            applyHomePayload(d2, { allowIfScrolled: true });
+            if (isFullHomeContent(d2)) break;
+          }
         }
       }
     } catch (err) {
