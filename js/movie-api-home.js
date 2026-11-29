@@ -1336,7 +1336,15 @@
     }
 
     if (!allShelves.length) {
-      sectionsRoot.innerHTML = `<div class="cv-status-banner">No titles available right now.</div>`;
+      sectionsRoot.innerHTML = `<div class="cv-status-banner">No titles available right now. <button type="button" id="cvRetryHomeBtn" class="cv-btn-glass" style="margin-left:10px;padding:6px 14px;font-size:13px">Retry</button></div>`;
+      const retryBtn = $("#cvRetryHomeBtn");
+      if (retryBtn) {
+        retryBtn.onclick = () => {
+          retryBtn.disabled = true;
+          retryBtn.textContent = "Loading…";
+          init();
+        };
+      }
       statusEl.hidden = true;
       return;
     }
@@ -1619,6 +1627,21 @@
     } catch {}
   }
 
+  function hasHomeContent(payload) {
+    if (!payload || payload.ok !== true) return false;
+    const curatedCount = payload.curated && typeof payload.curated === "object"
+      ? Object.values(payload.curated).some(v => Array.isArray(v) && v.length > 0)
+      : false;
+    return Boolean(
+      (Array.isArray(payload.banners) && payload.banners.length > 0) ||
+      (Array.isArray(payload.recentlyUploaded) && payload.recentlyUploaded.length > 0) ||
+      (Array.isArray(payload.mlbdSections) && payload.mlbdSections.length > 0) ||
+      (Array.isArray(payload.sections) && payload.sections.length > 0) ||
+      (Array.isArray(payload.trending) && payload.trending.length > 0) ||
+      curatedCount
+    );
+  }
+
   function readCachedHomeSnapshot() {
     try {
       const raw = localStorage.getItem(HOME_CACHE_KEY);
@@ -1626,6 +1649,10 @@
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.data || !parsed.savedAt) return null;
       if (Date.now() - Number(parsed.savedAt) > HOME_CACHE_TTL_MS) return null;
+      if (!hasHomeContent(parsed.data)) {
+        localStorage.removeItem(HOME_CACHE_KEY);
+        return null;
+      }
       return parsed.data;
     } catch {
       return null;
@@ -1633,7 +1660,7 @@
   }
 
   function writeCachedHomeSnapshot(payload) {
-    if (!payload || payload.ok !== true) return;
+    if (!hasHomeContent(payload)) return;
     try {
       const trimList = (arr, n = 18) => (Array.isArray(arr) ? arr.slice(0, n) : []);
       const slimCurated = {};
@@ -1685,10 +1712,18 @@
         window.__cvHomePreload = null;
         d = await pre.catch(() => null);
       }
-      if (!d || d.ok !== true) {
+      if (!d || d.ok !== true || !hasHomeContent(d)) {
         const r = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" } });
         d = await r.json();
         if (!r.ok || d.ok !== true) throw new Error(d.error || "API unavailable");
+      }
+      if (!hasHomeContent(d)) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const r2 = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
+        const d2 = await r2.json().catch(() => null);
+        if (r2.ok && d2?.ok === true && hasHomeContent(d2)) {
+          d = d2;
+        }
       }
       homeData = d;
       writeCachedHomeSnapshot(d);

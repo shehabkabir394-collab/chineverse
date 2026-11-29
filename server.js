@@ -29,6 +29,7 @@ import {
   getActiveMlbdReferer,
   getMlbdCatalog,
   getMlbdCategories,
+  getMlbdComHomeFeed,
   getMlbdDetails,
   getMlbdHomeFeed,
   getMlbdServerHealth,
@@ -2841,10 +2842,19 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
   const withHomeCap = (p, ms, fallback = null) =>
     Promise.race([Promise.resolve(p).catch(() => fallback), new Promise(r => setTimeout(() => r(fallback), ms))]);
   const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
-    withHomeCap(handleMovieBoxRoute("home", query), 7500, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
-    withHomeCap(getMlbdHomeFeed(), 6500, null),
-    withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 6000, null)
+    withHomeCap(handleMovieBoxRoute("home", query), 11500, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
+    withHomeCap(getMlbdHomeFeed(), 10500, null),
+    withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 9000, null)
   ]);
+  let resolvedMlbd = mlbdRes.status === "fulfilled" && mlbdRes.value?.ok ? mlbdRes.value : null;
+  if (!resolvedMlbd || (!resolvedMlbd.sections?.length && !resolvedMlbd.latest?.length)) {
+    try {
+      const archiveFeed = await getMlbdComHomeFeed();
+      if (archiveFeed?.ok && archiveFeed.sections?.length) {
+        resolvedMlbd = archiveFeed;
+      }
+    } catch {}
+  }
   const mlbdDirectOk = isMlbdDirectPlaybackAvailable();
   const isDirectlyStreamable = x => Boolean(x && x.hasResource !== false && (mlbdDirectOk || x.source !== "movielinkbd" || x.mbSubjectId));
   const hasPlayableStream = x => Boolean(x && x.hasResource !== false);
@@ -2893,8 +2903,8 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
   };
 
   let mlbdFreshNewItems = [];
-  if (mlbdRes.status === "fulfilled" && mlbdRes.value?.ok) {
-    const mlbd = mlbdRes.value;
+  if (resolvedMlbd?.ok) {
+    const mlbd = resolvedMlbd;
     const rankTrendingItems = list => {
       const arr = Array.isArray(list) ? list : [];
       return arr
@@ -3020,16 +3030,42 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
 
   // Prioritize freshest recent uploads right at the front of Spotlight Banners
   const mbBanners = (rawMb.banners || []).filter(x => !isNigerianContent(x) && x?.hasResource !== false).map(compactHomeCard);
-  const mlbdBanners = (mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.banners) ? mlbdRes.value.banners : [])
+  const mlbdBanners = (resolvedMlbd?.ok && Array.isArray(resolvedMlbd?.banners) ? resolvedMlbd.banners : [])
     .filter(x => !isNigerianContent(x) && hasPlayableStream(x) && hasCardPoster(x))
     .map(compactHomeCard);
   payload.banners = dedupeCatalogItems([...payload.recentlyUploaded.slice(0, 6), ...mbBanners, ...mlbdBanners])
     .sort(sortByPlayableThenRecency)
     .slice(0, 8);
 
+  const hasAnyHomeItems = Boolean(
+    payload.banners.length ||
+    payload.recentlyUploaded.length ||
+    payload.mlbdSections.length ||
+    payload.sections.length ||
+    payload.trending.length
+  );
+  if (!hasAnyHomeItems) {
+    const mockHome = handleMockMovieApi("home", query, "");
+    if (mockHome && typeof mockHome === "object") {
+      Object.assign(payload, mockHome);
+    }
+  }
+
   const jsonStr = JSON.stringify(payload);
   const gzipBuf = await gzipAsync(Buffer.from(jsonStr, "utf8"), { level: 4 }).catch(() => null);
   return { payload, jsonStr, gzipBuf, builtAt: Date.now() };
+}
+
+function hasCachedHomeContent(entry) {
+  const p = entry?.payload;
+  if (!p || p.ok !== true) return false;
+  return Boolean(
+    (Array.isArray(p.banners) && p.banners.length > 0) ||
+    (Array.isArray(p.recentlyUploaded) && p.recentlyUploaded.length > 0) ||
+    (Array.isArray(p.mlbdSections) && p.mlbdSections.length > 0) ||
+    (Array.isArray(p.sections) && p.sections.length > 0) ||
+    (Array.isArray(p.trending) && p.trending.length > 0)
+  );
 }
 
 async function getMergedHomePayloadCached(query = new URLSearchParams()) {
@@ -3038,16 +3074,19 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
     return await buildMergedHomePayload(query);
   }
   const now = Date.now();
+  const hasContent = hasCachedHomeContent(mergedHomeCache);
   const hasMlbdData = Array.isArray(mergedHomeCache?.payload?.mlbdSections) && mergedHomeCache.payload.mlbdSections.length > 0;
   const effectiveFreshMs = hasMlbdData ? HOME_FRESH_MS : 10000;
-  if (mergedHomeCache && now - mergedHomeCache.builtAt < effectiveFreshMs) {
+  if (hasContent && now - mergedHomeCache.builtAt < effectiveFreshMs) {
     return mergedHomeCache;
   }
-  if (mergedHomeCache && now - mergedHomeCache.builtAt < HOME_STALE_MS) {
+  if (hasContent && now - mergedHomeCache.builtAt < HOME_STALE_MS) {
     if (!mergedHomeInFlight) {
       mergedHomeInFlight = buildMergedHomePayload(new URLSearchParams())
         .then(res => {
-          mergedHomeCache = res;
+          if (hasCachedHomeContent(res) || !hasCachedHomeContent(mergedHomeCache)) {
+            mergedHomeCache = res;
+          }
           return res;
         })
         .catch(() => mergedHomeCache)

@@ -32,14 +32,15 @@ import {
 } from "./lib/media-delivery.js";
 
 export const MLBD_MIRRORS = [
-  { id: "mirror2", name: "Mirror 2 (.de)", baseUrl: "https://74wyzj.movielinkbd.de", priority: 1 },
-  { id: "primary", name: "Primary (.de)", baseUrl: "https://rnztvk.movielinkbd.de", priority: 2 },
-  { id: "mirror1", name: "Mirror 1 (.de)", baseUrl: "https://5njsa5.movielinkbd.de", priority: 3 },
-  { id: "mirror3", name: "Mirror 3 (.de)", baseUrl: "https://xuysbd.movielinkbd.de", priority: 4 },
-  { id: "portal", name: "Portal", baseUrl: "https://movielinkbd.com", priority: 5 },
-  { id: "alt-tv", name: "MovieLinkBD .tv", baseUrl: "https://movielinkbd.tv", priority: 6 },
-  { id: "alt-one", name: "Alt .one", baseUrl: "https://movielinkbd.one", priority: 7 },
-  { id: "alt-shop", name: "Alt .shop", baseUrl: "https://movielinkbd.shop", priority: 8 }
+  { id: "mirror-live", name: "Live Mirror (.de)", baseUrl: "https://f7dpra.movielinkbd.de", priority: 1 },
+  { id: "mirror2", name: "Mirror 2 (.de)", baseUrl: "https://74wyzj.movielinkbd.de", priority: 2 },
+  { id: "primary", name: "Primary (.de)", baseUrl: "https://rnztvk.movielinkbd.de", priority: 3 },
+  { id: "mirror1", name: "Mirror 1 (.de)", baseUrl: "https://5njsa5.movielinkbd.de", priority: 4 },
+  { id: "mirror3", name: "Mirror 3 (.de)", baseUrl: "https://xuysbd.movielinkbd.de", priority: 5 },
+  { id: "portal", name: "Portal", baseUrl: "https://movielinkbd.com", priority: 6 },
+  { id: "alt-tv", name: "MovieLinkBD .tv", baseUrl: "https://movielinkbd.tv", priority: 7 },
+  { id: "alt-one", name: "Alt .one", baseUrl: "https://movielinkbd.one", priority: 8 },
+  { id: "alt-shop", name: "Alt .shop", baseUrl: "https://movielinkbd.shop", priority: 9 }
 ];
 
 const DEFAULT_FALLBACK_CATEGORIES = [
@@ -130,7 +131,8 @@ const mlbdArchiveByNormTitle = new Map();
 let mlbdArchiveRecords = [];
 let mlbdArchiveLoaded = false;
 let mlbdArchiveLoadPromise = null;
-let activeResolvedOrigin = "https://rnztvk.movielinkbd.de";
+let activeResolvedOrigin = "https://f7dpra.movielinkbd.de";
+let hasConfirmedLiveMirror = false;
 let mirrorsBlockedUntil = 0;
 let mlbdDirectMirrorsBlocked = false;
 let mlbdCinePulseHasContent = false;
@@ -1006,10 +1008,15 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
   }
 
   const job = (async () => {
-    const cachedOrigins = getCached("portal:mirrors") || [];
+    let cachedOrigins = getCached("portal:mirrors") || [];
+    let portalChecked = false;
+    if (!hasConfirmedLiveMirror && !cachedOrigins.length) {
+      portalChecked = true;
+      cachedOrigins = await discoverLiveMirrorOrigin(3000, false).catch(() => []);
+    }
     const candidateBases = [...new Set([
-      activeResolvedOrigin,
       ...cachedOrigins,
+      activeResolvedOrigin,
       ...MLBD_MIRRORS.map(m => m.baseUrl)
     ])].filter(b => {
       try { return !isTrapMirrorHost(new URL(b).hostname); } catch { return false; }
@@ -1024,7 +1031,6 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     )];
 
     let lastErr = null;
-    let portalChecked = false;
     const perMirrorTimeoutMs = options.timeoutMs || 6500;
 
     for (let i = 0; i < candidateBases.length; i++) {
@@ -1098,6 +1104,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
               }
             }
             activeResolvedOrigin = out.finalOrigin || base;
+            hasConfirmedLiveMirror = true;
             mirrorsBlockedUntil = 0;
             mlbdDirectMirrorsBlocked = false;
             const result = {
@@ -2866,7 +2873,7 @@ async function getMlbdComCatalog({ path = "/", q = "", page = 1 } = {}) {
   };
 }
 
-async function getMlbdComHomeFeed() {
+export async function getMlbdComHomeFeed() {
   await ensureMlbdArchiveLoaded();
   const specs = [
     { id: "mlbd-home-archive", title: "🎞️ Archive Highlights", path: "/", categoryPath: "/" },
