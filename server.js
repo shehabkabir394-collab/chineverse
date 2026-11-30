@@ -53,6 +53,7 @@ import {
   isMusicOrClipSubject,
   normalizeCatalogTitleKey,
   normalizeMatchText,
+  strictTitleMatchScore,
   expandSearchQueryVariants,
   scoreSearchMatch,
   collectTitleSuggestions,
@@ -60,6 +61,7 @@ import {
 } from "./lib/catalog-rules.js";
 import {
   cleanPlatformLookupTitle,
+  mapExternalPlatformLabel,
   resolvePlatformSpec,
   verifyPlatformItemsBatch
 } from "./lib/platform-rules.js";
@@ -2634,10 +2636,10 @@ app.all("/api/movie-api/*", async (req, res) => {
       const spec = resolvePlatformSpec(pName);
       const reqSource = String(query.get("source") || "all").trim().toLowerCase() || "all";
       const out = await getSwrJsonCached(
-        `api:platform:v2:${spec.key}:${reqSource}:${pPage}`,
+        `api:platform:v5:${spec.key}:${reqSource}:${pPage}`,
         {
-          freshMs: 120000,
-          staleMs: 480000,
+          freshMs: 300000,
+          staleMs: 900000,
           isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
         },
         () => buildAccuratePlatformPayload(pName, pPage, query)
@@ -2733,10 +2735,10 @@ app.all("/api/movie-api/*", async (req, res) => {
       if (/^\/ott\//i.test(category)) {
         const spec = resolvePlatformSpec(category);
         const out = await getSwrJsonCached(
-          `api:catalog:ott:v2:${spec.key}:${reqSource}:${page}`,
+          `api:catalog:ott:v5:${spec.key}:${reqSource}:${page}`,
           {
-            freshMs: 120000,
-            staleMs: 480000,
+            freshMs: 300000,
+            staleMs: 900000,
             isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
           },
           async () => {
@@ -3352,6 +3354,118 @@ async function getMovieBoxExclusionSet(mbPlatformName) {
   }
 }
 
+async function getCuratedAppleTvPlusItems() {
+  try {
+    const out = await getSwrJsonCached(
+      "api:curated:appletv:v3",
+      {
+        freshMs: 1800000,
+        staleMs: 7200000,
+        isCacheable: d => Array.isArray(d?.items) && d.items.length > 0
+      },
+      async () => {
+        const q = {
+          query: `query {
+            popularTitles(country: "US", first: 36, filter: { packages: ["atp"] }) {
+              edges {
+                node {
+                  objectType
+                  ... on MovieOrShow {
+                    content(country: "US", language: "en") {
+                      title
+                      originalReleaseYear
+                    }
+                    offers(country: "US", platform: WEB) {
+                      monetizationType
+                      package {
+                        clearName
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }`
+        };
+        const j = await fetch("https://apis.justwatch.com/graphql", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" },
+          body: JSON.stringify(q),
+          signal: AbortSignal.timeout(3500)
+        }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+
+        const edges = Array.isArray(j?.data?.popularTitles?.edges) ? j.data.popularTitles.edges : [];
+        const targets = [];
+        for (const edge of edges) {
+          const node = edge?.node;
+          const content = node?.content;
+          if (!content?.title) continue;
+          const yr = Number(content.originalReleaseYear || 0);
+          const isShow = node.objectType === "SHOW";
+          // Focus on genuine Apple TV+ series and modern Apple TV+ films (Apple TV+ launched late 2019)
+          if (!isShow && yr > 0 && yr < 2020) continue;
+          const hasAtpFlat = (Array.isArray(node.offers) ? node.offers : []).some(
+            o => o?.monetizationType === "FLATRATE" && mapExternalPlatformLabel(o?.package?.clearName || "") === "appletv"
+          );
+          if (!hasAtpFlat) continue;
+          targets.push({ title: content.title, year: yr, isShow });
+          if (targets.length >= 20) break;
+        }
+
+        const matched = [];
+        const concurrency = 6;
+        let cursor = 0;
+        async function worker() {
+          while (cursor < targets.length) {
+            const t = targets[cursor++];
+            try {
+              const [mbS, mlS] = await Promise.allSettled([
+                Promise.race([
+                  handleMovieBoxRoute("search", new URLSearchParams({ q: t.title, page: "1" })),
+                  new Promise(r => setTimeout(() => r(null), 2600))
+                ]),
+                Promise.race([
+                  getMlbdCatalog({ path: "/search", q: t.title, page: 1 }),
+                  new Promise(r => setTimeout(() => r(null), 2600))
+                ])
+              ]);
+              const pool = [
+                ...(mlS.status === "fulfilled" && Array.isArray(mlS.value?.items) ? mlS.value.items : []),
+                ...(mbS.status === "fulfilled" && Array.isArray(mbS.value?.items) ? mbS.value.items : [])
+              ].filter(x => x && x.hasResource !== false);
+
+              let best = null;
+              let bestSc = 0;
+              for (const cand of pool) {
+                if (t.isShow && cand.isSeries === false) continue;
+                if (!t.isShow && cand.isSeries === true) continue;
+                if (/\b(?:thai|thailand|indones|filipino|tagalog|vietnam)\b/i.test(`${cand.language || ""} ${cand.country || ""}`)) continue;
+                const sc = strictTitleMatchScore(t.title, cand.searchTitle || cand.title || "", {
+                  queryYear: t.year || "",
+                  candidateYear: cand.year || "",
+                  isSeries: t.isShow
+                });
+                if (sc >= 0.85 && sc > bestSc) {
+                  bestSc = sc;
+                  best = cand;
+                }
+              }
+              if (best) {
+                matched.push({ ...best, _verifiedAppleTv: true });
+              }
+            } catch {}
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()));
+        return { items: dedupeCatalogItems(matched) };
+      }
+    );
+    return Array.isArray(out?.payload?.items) ? out.payload.items : [];
+  } catch {
+    return [];
+  }
+}
+
 async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new URLSearchParams()) {
   const spec = resolvePlatformSpec(rawPlatform);
   const pPage = Math.max(1, Number(page) || 1);
@@ -3359,7 +3473,7 @@ async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new U
   const mlbdSlug = Array.isArray(spec.mlbdSlugs) && spec.mlbdSlugs.length ? spec.mlbdSlugs[0] : "";
   const needsAppleExcl = ["zee5", "sonyliv", "jiohotstar", "hoichoi"].includes(spec.key);
 
-  const [mlbdRes, mbRes, cpPlatRes, cpOttRes, vivamaxExcl, appleExcl] = await Promise.allSettled([
+  const [mlbdRes, mbRes, appleCuratedRes, cpPlatRes, cpOttRes, vivamaxExcl, appleExcl] = await Promise.allSettled([
     reqSource !== "moviebox" && mlbdSlug
       ? Promise.race([
           getMlbdCatalog({ path: mlbdSlug, page: pPage }),
@@ -3369,6 +3483,9 @@ async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new U
     reqSource !== "movielinkbd" && spec.mbName
       ? handleMovieBoxRoute("platform", new URLSearchParams({ platform: spec.mbName, page: String(pPage) }))
       : Promise.resolve(null),
+    spec.key === "appletv" && pPage === 1 && reqSource !== "movielinkbd"
+      ? getCuratedAppleTvPlusItems()
+      : Promise.resolve([]),
     isCinePulseConfigured() && spec.mbName
       ? fetchCinePulseApi("platform", new URLSearchParams({ platform: spec.key, page: String(pPage) }), { timeoutMs: 8000 })
       : Promise.resolve(null),
@@ -3383,6 +3500,9 @@ async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new U
   const mbVal = mbRes.status === "fulfilled" ? mbRes.value : null;
   const mlbdItems = Array.isArray(mlbdVal?.items) ? mlbdVal.items : [];
   const mbItems = Array.isArray(mbVal?.items) ? mbVal.items : [];
+  const appleCuratedItems = appleCuratedRes.status === "fulfilled" && Array.isArray(appleCuratedRes.value)
+    ? appleCuratedRes.value
+    : [];
   const cpPlatItems = cpPlatRes.status === "fulfilled" && cpPlatRes.value?.ok && cpPlatRes.value?.data
     ? (normalizeCinePulsePayload("platform", cpPlatRes.value.data)?.items || [])
     : [];
@@ -3390,7 +3510,7 @@ async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new U
     ? (normalizeCinePulsePayload("catalog", cpOttRes.value.data)?.items || [])
     : [];
 
-  const merged = dedupeCatalogItems([...mlbdItems, ...mbItems, ...cpPlatItems, ...cpOttItems]);
+  const merged = dedupeCatalogItems([...appleCuratedItems, ...mlbdItems, ...mbItems, ...cpPlatItems, ...cpOttItems]);
   const newestFirst = sortCatalogNewestFirst(merged);
 
   const blockedIds = new Set();
@@ -3402,8 +3522,8 @@ async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new U
   }
 
   const verified = await verifyPlatformItemsBatch(newestFirst, spec.key, {
-    maxVerify: 64,
-    timeoutMs: 4200,
+    maxVerify: 90,
+    timeoutMs: 6000,
     extraExclusions: { blockedIds, blockedTitles }
   });
 
