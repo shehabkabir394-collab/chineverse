@@ -3777,11 +3777,12 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
         .sort((a, b) => (b.score - a.score) || (b.views - a.views) || (a.idx - b.idx))
         .map(x => x.item);
     };
+    const itemHomeEligible = x => isCleanHomeItem(x) && hasPlayableStream(x) && (mlbdDirectOk || !resolvedMlbd.isArchiveFallback || isDirectlyStreamable(x));
     const cleanMlbdSecs = (mlbd.sections || [])
       .filter(s => !isNigerianContent(null, s?.title) && !isFilipinoOrPinoyContent(null, s?.title))
       .map(s => {
         const validItems = dedupeCatalogItems(
-          (s.items || []).filter(x => isCleanHomeItem(x, s?.title) && hasPlayableStream(x))
+          (s.items || []).filter(x => isCleanHomeItem(x, s?.title) && hasPlayableStream(x) && (mlbdDirectOk || !resolvedMlbd.isArchiveFallback || isDirectlyStreamable(x)))
         );
         const postered = validItems.filter(hasCardPoster);
         const isMostWatchSec = /^\/mostwatch/i.test(String(s?.categoryPath || ""));
@@ -3798,7 +3799,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     mlbdFreshNewItems = liveMlbdLatest.slice(0, 28).map(compactCatalogCard);
     payload.mlbdSections = cleanMlbdSecs;
     payload.mlbdLatest = mlbdFreshNewItems;
-    payload.mlbdTrending = rankTrendingItems((mlbd.trending || []).filter(x => x && x.fromArchive !== true && isCleanHomeItem(x) && hasPlayableStream(x))).slice(0, 18).map(compactCatalogCard);
+    payload.mlbdTrending = rankTrendingItems((mlbd.trending || []).filter(x => x && x.fromArchive !== true && itemHomeEligible(x))).slice(0, 18).map(compactCatalogCard);
     payload.mlbdCategories = mlbd.categories || [];
     const existingCats = new Set((payload.categories || []).map(c => c?.path));
     payload.categories = [
@@ -3814,7 +3815,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     ? mlbdBanglaRes.value.items
     : [];
   const mergedBanglaPool = dedupeCatalogItems([...mlbdBanglaFeedItems, ...mlbdBanglaSecItems])
-    .filter(x => isCleanHomeItem(x) && hasPlayableStream(x));
+    .filter(x => isCleanHomeItem(x) && hasPlayableStream(x) && (mlbdDirectOk || !x?.fromArchive || isDirectlyStreamable(x)));
   if (mergedBanglaPool.length) {
     payload.mlbdBangla = rankHomeItems(mergedBanglaPool).slice(0, 18).map(compactHomeCard);
   }

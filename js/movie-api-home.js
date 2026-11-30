@@ -1339,7 +1339,7 @@
       ...(Array.isArray(homeData.banners) ? homeData.banners : []).filter(x => isBdOrIndia(x) || trendingKeys.has(x?.path || x?.subjectId || x?.title))
     ];
     const bannerSorted = sortFeaturedBdIndiaTrending(
-      dedupeList(bannersRaw).filter(item => !isAdultItem(item) && safeImg(posterOf(item)) && item.hasResource !== false && !isUpcomingUnreleased(item))
+      dedupeList(bannersRaw).filter(item => !isAdultItem(item) && safeImg(posterOf(item)) && isPlayableCard(item) && !isUpcomingUnreleased(item))
     );
     const bannerUniq = bannerSorted.slice(0, 8);
     renderSpotlight(bannerUniq);
@@ -1416,7 +1416,7 @@
         ...(curated.trending || []),
         ...(curated.top10 || []),
         ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : [])
-      ]).filter(x => !isAdultItem(x) && safeImg(posterOf(x)) && !isUpcomingUnreleased(x))
+      ]).filter(x => !isAdultItem(x) && safeImg(posterOf(x)) && isPlayableCard(x) && !isUpcomingUnreleased(x))
     );
 
     const findMlbdSecItems = re =>
@@ -1431,11 +1431,11 @@
         const alphaTitle = cleanTitle.replace(/[^\p{L}\p{N}\s&-]+/gu, "").replace(/\s+/g, " ").trim();
         if (!alphaTitle || redundantMlbdShelfTitleRe.test(alphaTitle)) return null;
         const catPath = String(sec?.categoryPath || "/new").trim();
-        const mlbdOnly = prioritizePostered(sortNewestFirst(dedupeList(sec?.items || [])));
+        const mlbdOnly = prioritizePostered(sortNewestFirst(dedupeList(sec?.items || []).filter(isPlayableCard)));
         const extraCurated = mlbdOnly.length < 12
-          ? (curatedPoolsForCat[catPath.toLowerCase()] || []).slice(0, 14 - mlbdOnly.length)
+          ? (curatedPoolsForCat[catPath.toLowerCase()] || []).filter(isPlayableCard).slice(0, 14 - mlbdOnly.length)
           : [];
-        const items = dedupeList([...mlbdOnly, ...extraCurated]);
+        const items = dedupeList([...mlbdOnly, ...extraCurated]).filter(isPlayableCard);
         if (!cleanTitle || !items.length) return null;
         return {
           title: cleanTitle,
@@ -1620,7 +1620,10 @@
         ),
         moreHref: "catalog.html?category=%2Ftop-rated"
       }
-    ].filter(s => Array.isArray(s.items) && s.items.length > 0);
+    ].map(s => ({
+      ...s,
+      items: Array.isArray(s.items) ? s.items.filter(isPlayableCard) : []
+    })).filter(s => s.items.length > 0);
 
     const normShelfTitle = t => String(t || "").replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim().toLowerCase();
     const usedShelfTitles = new Set();

@@ -1029,6 +1029,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
 
     let lastErr = null;
     let sawDeTemporary = false;
+    let sawLiveMirrorHostResponse = false;
     let deForbiddenCount = 0;
     const perMirrorTimeoutMs = options.timeoutMs || 6500;
 
@@ -1082,6 +1083,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
               lastErr = new Error(`Portal landing or challenge page from ${base}`);
               break;
             }
+            sawLiveMirrorHostResponse = true;
             if (cleanPath !== "/") {
               let finalPathNorm = "/";
               try {
@@ -1116,6 +1118,9 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
             };
             return setCached(cacheKey, result, ttlMs);
           }
+          if (out.res.status === 404 || (out.res.status >= 400 && out.res.status < 500 && out.res.status !== 429)) {
+            sawLiveMirrorHostResponse = true;
+          }
           const httpErr = new Error(`HTTP ${out.res.status} from ${base}${reqVariant}`);
           httpErr.status = out.res.status;
           httpErr.isTemporary = out.res.status === 429 || out.res.status >= 500;
@@ -1144,6 +1149,12 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       } else if (deForbiddenCount >= 4) {
         break;
       }
+    }
+
+    if (sawLiveMirrorHostResponse) {
+      mlbdDirectMirrorsBlocked = false;
+      mirrorsBlockedUntil = 0;
+      throw lastErr || new Error(`Route ${cleanPath} was not found on live MovieStreamBD mirrors`);
     }
 
     if (!sawDeTemporary && isAuthOrForbiddenError(lastErr)) {
@@ -3388,8 +3399,11 @@ async function lookupExternalTitleMetadata(searchTitle, year = "") {
         const cleanPageTitle = String(p?.title || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
         const extract = String(p?.extract || "");
         if (/may refer to:/i.test(extract)) return false;
+        const qLangTag = q.match(/\b(tamil|telugu|kannada|malayalam|marathi|bangla|bengali|punjabi)\b/i)?.[1]?.toLowerCase() || "";
+        const cLangTag = cleanPageTitle.match(/\b(tamil|telugu|kannada|malayalam|marathi|bangla|bengali|punjabi)\b/i)?.[1]?.toLowerCase() || "";
+        if (cLangTag && cLangTag !== qLangTag) return false;
         const sim = titleSimilarityScore(q, cleanPageTitle, { queryYear: year });
-        if (sim < 0.68) return false;
+        if (sim < 0.78) return false;
         if (year) {
           const leadYr = extract.slice(0, 260).match(/\b(19\d\d|20\d\d)\b/)?.[1];
           if (leadYr && Math.abs(Number(leadYr) - Number(year)) >= 2) return false;
@@ -3559,7 +3573,7 @@ async function resolveLiveMlbdPathBySearch(hintTitle = "", cleanPath = "", yearH
     const baseQuery = cleanMlbdSearchTitle(rawSeed);
     if (!baseQuery || baseQuery.length < 2) return "";
 
-    const searchPage = await mlbdFetchPage(`/search/?q=${encodeURIComponent(baseQuery)}`, { ttlMs: 60000 }).catch(() => null);
+    const searchPage = await mlbdFetchPage(`/search/?q=${encodeURIComponent(baseQuery)}`, { ttlMs: 60000, bypassCache: true }).catch(() => null);
     if (!searchPage?.html) return "";
     const cards = extractCardsFromHtml(searchPage.html, searchPage.origin);
     if (!cards.length) return "";
@@ -3619,22 +3633,44 @@ export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
       }
     }
     if (isCinePulseConfigured()) {
+      const seedTitle = String(hintTitle || regItemPre?.title || "").trim();
+      const yrGuess = String(regItemPre?.year || seedTitle.match(/\((19\d\d|20\d\d)\)/)?.[1] || "");
+      const wantSeriesPre = Boolean(regItemPre?.isSeries || /^\/(?:mlbd\/)?(?:series|drama|anime)\//i.test(cleanPath) || /\b(?:S\d{1,2}|Season\s*\d+|Ep(?:isode)?s?\s*\d+)\b/i.test(seedTitle));
       const cp = await fetchCinePulseApi("details", {
         path: cleanPath,
-        title: String(hintTitle || regItemPre?.title || ""),
+        title: seedTitle,
         source: "movielinkbd"
       }, { timeoutMs: 12000 });
-      const cpRawDetail = cp.data?.detail || (cp.data?.title ? cp.data : null);
-      if (cp.ok && cpRawDetail) {
-        const cpDetail = normalizeCinePulseDetail(cpRawDetail, cleanPath);
-        if (cpDetail && cpDetail.hasResource) {
-          mlbdCinePulseHasContent = true;
-          cpDetail.mlbdOriginalPath = rawPath;
-          cpDetail.source = "movielinkbd-cinepulse";
-          if (!cpDetail.poster && regItemPre?.poster) cpDetail.poster = regItemPre.poster;
-          if (!cpDetail.rawPoster && regItemPre?.rawPoster) cpDetail.rawPoster = regItemPre.rawPoster;
-          return setCached(cacheKey, { ok: true, source: "movielinkbd", detail: attachFastRelatedSeasons(cpDetail, rawPath, hintTitle) }, 120000);
+      let cpRawDetail = cp.ok ? (cp.data?.detail || (cp.data?.title ? cp.data : null)) : null;
+      let cpDetail = cpRawDetail ? normalizeCinePulseDetail(cpRawDetail, cleanPath) : null;
+      if (!cpDetail?.hasResource && seedTitle) {
+        const cleanTitleQuery = splitSearchTitleVariants(seedTitle)[0] || cleanMlbdSearchTitle(seedTitle);
+        if (cleanTitleQuery && cleanTitleQuery.length >= 2) {
+          const cpTitleRes = await fetchCinePulseApi("details", { title: cleanTitleQuery }, { timeoutMs: 12000 });
+          const candRaw = cpTitleRes.ok ? (cpTitleRes.data?.detail || (cpTitleRes.data?.title ? cpTitleRes.data : null)) : null;
+          if (candRaw) {
+            const sim = titleSimilarityScore(cleanTitleQuery, candRaw.title || "", {
+              queryYear: yrGuess,
+              candidateYear: candRaw.year || "",
+              isSeries: wantSeriesPre
+            });
+            const sameFormat = Boolean(candRaw.isSeries) === wantSeriesPre || sim >= 0.88;
+            if (sim >= 0.72 && sameFormat) {
+              const candNorm = normalizeCinePulseDetail(candRaw, candRaw.path || cleanPath);
+              if (candNorm?.hasResource) {
+                cpDetail = candNorm;
+              }
+            }
+          }
         }
+      }
+      if (cpDetail && cpDetail.hasResource) {
+        mlbdCinePulseHasContent = true;
+        cpDetail.mlbdOriginalPath = rawPath;
+        cpDetail.source = "movielinkbd-cinepulse";
+        if (!cpDetail.poster && regItemPre?.poster) cpDetail.poster = regItemPre.poster;
+        if (!cpDetail.rawPoster && regItemPre?.rawPoster) cpDetail.rawPoster = regItemPre.rawPoster;
+        return setCached(cacheKey, { ok: true, source: "movielinkbd", detail: attachFastRelatedSeasons(cpDetail, rawPath, hintTitle) }, 120000);
       }
     }
 
@@ -4102,7 +4138,7 @@ export async function findExactTitleMlbdBackup(rawTitle = "", wantMovie = true) 
 
     let matchedPath = matches[0]?.path || "";
     if (!matchedPath && !mlbdDirectMirrorsBlocked) {
-      const searchPage = await mlbdFetchPage(`/search/?q=${encodeURIComponent(baseTitle)}`, { ttlMs: 60000 }).catch(() => null);
+      const searchPage = await mlbdFetchPage(`/search/?q=${encodeURIComponent(baseTitle)}`, { ttlMs: 60000, bypassCache: true }).catch(() => null);
       if (searchPage?.html) {
         const cards = extractCardsFromHtml(searchPage.html, searchPage.origin)
           .filter(it => norm(it.title) === wantNorm)
@@ -4374,14 +4410,24 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
   const targetSe = Number(se) || 0;
   const targetEp = Number(ep) || 0;
   if ((detail?.source === "movielinkbd-cinepulse" || !sources.length) && isCinePulseConfigured()) {
-    const cp = await fetchCinePulseApi("stream", {
-      path: normalizeUpstreamPath(detail?.path || path),
-      subjectId: String(detail?.subjectId || ""),
-      se: String(targetSe),
-      ep: String(targetEp),
-      title: String(title || detail?.title || ""),
-      source: detail?.source === "movielinkbd-cinepulse" ? "movielinkbd" : "all"
-    }, { timeoutMs: 14000 });
+    const isCpLiveMlbd = detail?.source === "movielinkbd-cinepulse";
+    const cpParams = isCpLiveMlbd
+      ? {
+          ...(detail?.subjectId && !/^mKs_|^\/(?:movie|series|drama|anime|download18plus)\//i.test(String(detail.subjectId)) ? { subjectId: String(detail.subjectId) } : {}),
+          ...(detail?.path && detail.path !== path ? { path: normalizeUpstreamPath(detail.path) } : { path: normalizeUpstreamPath(detail?.path || path) }),
+          se: String(targetSe),
+          ep: String(targetEp),
+          title: String(title || detail?.title || "")
+        }
+      : {
+          path: normalizeUpstreamPath(detail?.path || path),
+          subjectId: String(detail?.subjectId || ""),
+          se: String(targetSe),
+          ep: String(targetEp),
+          title: String(title || detail?.title || ""),
+          source: "all"
+        };
+    const cp = await fetchCinePulseApi("stream", cpParams, { timeoutMs: 14000 });
     if (cp.ok && cp.data) {
       const norm = normalizeCinePulsePayload("stream", cp.data);
       const cpSources = Array.isArray(norm?.sources) ? norm.sources : [];
@@ -4389,6 +4435,39 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
         sources = cpSources;
         subtitles = Array.isArray(norm?.subtitles) && norm.subtitles.length ? norm.subtitles : subtitles;
         audioTracks = Array.isArray(norm?.audioTracks) && norm.audioTracks.length ? norm.audioTracks : audioTracks;
+      }
+    }
+    if (!sources.length && (title || detail?.title)) {
+      const rawT = String(title || detail?.title || "").trim();
+      const cleanT = splitSearchTitleVariants(rawT)[0] || cleanMlbdSearchTitle(rawT);
+      if (cleanT && cleanT.length >= 2) {
+        const cpDet = await fetchCinePulseApi("details", { title: cleanT }, { timeoutMs: 10000 });
+        const cand = cpDet.ok ? (cpDet.data?.detail || (cpDet.data?.title ? cpDet.data : null)) : null;
+        if (cand) {
+          const sim = titleSimilarityScore(cleanT, cand.title || "", {
+            queryYear: detail?.year || "",
+            candidateYear: cand.year || "",
+            isSeries: Boolean(detail?.isSeries || targetSe > 0)
+          });
+          if (sim >= 0.72) {
+            const cpStream2 = await fetchCinePulseApi("stream", {
+              ...(cand.subjectId ? { subjectId: String(cand.subjectId) } : {}),
+              ...(cand.detailPath ? { detailPath: String(cand.detailPath) } : {}),
+              title: String(cand.title || cleanT),
+              se: String(detail?.isSeries ? (targetSe || 1) : targetSe),
+              ep: String(detail?.isSeries ? (targetEp || 1) : targetEp)
+            }, { timeoutMs: 12000 });
+            if (cpStream2.ok && cpStream2.data) {
+              const norm2 = normalizeCinePulsePayload("stream", cpStream2.data);
+              const cpSources2 = Array.isArray(norm2?.sources) ? norm2.sources : [];
+              if (cpSources2.length) {
+                sources = cpSources2;
+                subtitles = Array.isArray(norm2?.subtitles) && norm2.subtitles.length ? norm2.subtitles : subtitles;
+                audioTracks = Array.isArray(norm2?.audioTracks) && norm2.audioTracks.length ? norm2.audioTracks : audioTracks;
+              }
+            }
+          }
+        }
       }
     }
   }
