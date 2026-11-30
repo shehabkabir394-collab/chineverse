@@ -861,8 +861,89 @@
     renderMeContent();
   }
 
+  const FB_PAGE_URL = "https://www.facebook.com/moviestreamBd";
+  const FB_FOLLOWED_KEY = "cv_fb_followed_v1";
+  const FB_DISMISSED_SESSION_KEY = "cv_fb_follow_dismissed_v1";
+
+  function closeFacebookFollowPopup(markDismissed = true) {
+    const popup = $("#cvFbFollowModal");
+    if (!popup || popup.hidden) return;
+    popup.hidden = true;
+    if (markDismissed) {
+      try { sessionStorage.setItem(FB_DISMISSED_SESSION_KEY, "1"); } catch {}
+    }
+  }
+
+  function showFacebookFollowPopup() {
+    let popup = $("#cvFbFollowModal");
+    if (!popup) {
+      popup = document.createElement("div");
+      popup.id = "cvFbFollowModal";
+      popup.className = "cv-fb-backdrop";
+      popup.hidden = true;
+      popup.innerHTML = `
+        <div class="cv-fb-card" role="dialog" aria-modal="true" aria-labelledby="cvFbTitle">
+          <button type="button" class="cv-fb-close" aria-label="Close popup">×</button>
+          <div class="cv-fb-icon-wrap" aria-hidden="true">
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M14 13.5h2.5l1-4H14v-2c0-1.03 0-2 2-2h1.5V2.14c-.326-.043-1.557-.14-2.857-.14C11.928 2 10 3.657 10 6.7v2.8H7v4h3V22h4v-8.5z"/>
+            </svg>
+          </div>
+          <div class="cv-fb-badge">Official Facebook Page</div>
+          <h2 id="cvFbTitle" class="cv-fb-title">Follow MovieStream BD</h2>
+          <p class="cv-fb-desc">নতুন মুভি, ওয়েব সিরিজ, K-Drama এবং লাইভ স্পোর্টস আপডেট পেতে আমাদের অফিসিয়াল Facebook পেজটি ফলো করুন।</p>
+          <a class="cv-fb-link-box" href="${FB_PAGE_URL}" target="_blank" rel="noopener noreferrer" data-fb-follow-link>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="#60a5fa" aria-hidden="true"><path d="M14 13.5h2.5l1-4H14v-2c0-1.03 0-2 2-2h1.5V2.14c-.326-.043-1.557-.14-2.857-.14C11.928 2 10 3.657 10 6.7v2.8H7v4h3V22h4v-8.5z"/></svg>
+            <span>${FB_PAGE_URL}</span>
+          </a>
+          <div class="cv-fb-actions">
+            <a class="cv-fb-follow-btn" href="${FB_PAGE_URL}" target="_blank" rel="noopener noreferrer" data-fb-follow-link>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M14 13.5h2.5l1-4H14v-2c0-1.03 0-2 2-2h1.5V2.14c-.326-.043-1.557-.14-2.857-.14C11.928 2 10 3.657 10 6.7v2.8H7v4h3V22h4v-8.5z"/></svg>
+              <span>Follow on Facebook</span>
+            </a>
+            <button type="button" class="cv-fb-later-btn">Maybe Later</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(popup);
+
+      popup.addEventListener("click", e => {
+        if (e.target === popup || e.target.closest(".cv-fb-close") || e.target.closest(".cv-fb-later-btn")) {
+          closeFacebookFollowPopup(true);
+          return;
+        }
+        if (e.target.closest("[data-fb-follow-link]")) {
+          try {
+            localStorage.setItem(FB_FOLLOWED_KEY, "1");
+            sessionStorage.setItem(FB_DISMISSED_SESSION_KEY, "1");
+          } catch {}
+          closeFacebookFollowPopup(false);
+          showToast("Thanks for following MovieStream BD!");
+        }
+      });
+    }
+    popup.hidden = false;
+  }
+
+  function maybeShowFacebookEntryPopup() {
+    const pathName = String(window.location.pathname || "").toLowerCase();
+    if (/\/(?:admin|community-admin|upload)\.html$/i.test(pathName)) return;
+    try {
+      if (localStorage.getItem(FB_FOLLOWED_KEY) === "1") return;
+      if (sessionStorage.getItem(FB_DISMISSED_SESSION_KEY) === "1") return;
+    } catch {}
+
+    setTimeout(() => {
+      const meOpen = $("#cvMePanel") && !$("#cvMePanel").hidden;
+      const searchOpen = $("#cvSearchOverlay") && !$("#cvSearchOverlay").hidden;
+      if (meOpen || searchOpen) return;
+      showFacebookFollowPopup();
+    }, 900);
+  }
+
   window.CineVerseAccount = {
     open: showMe,
+    openFacebookPopup: showFacebookFollowPopup,
     getFamilySafe,
     setFamilySafe,
     getPlaybackMode,
@@ -879,10 +960,22 @@
     if (modal && !modal.hidden) renderMeContent();
   });
 
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") {
+      closeFacebookFollowPopup(true);
+    }
+  });
+
   document.addEventListener("click", e => {
     if (e.target.closest("#cvMeOpen, [data-open-me]")) {
       e.preventDefault();
       showMe();
     }
   });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", maybeShowFacebookEntryPopup, { once: true });
+  } else {
+    maybeShowFacebookEntryPopup();
+  }
 })();
