@@ -13,6 +13,7 @@ import {
 } from "./lib/catalog-rules.js";
 import { curlHttpRequest, isCurlPreferredForHost, markCurlPreferredForHost } from "./lib/http-transport.js";
 import { isDirectPublicImageCdn } from "./lib/media-delivery.js";
+import { passesPlatformContentRules, resolvePlatformSpec } from "./lib/platform-rules.js";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -1757,6 +1758,16 @@ export async function handleMovieBoxRoute(legacy, query) {
       if (lower === "/shorts" || lower === "/reels") {
         return await handleMovieBoxRoute("shorts", query);
       }
+      if (lower.startsWith("/ott/")) {
+        const spec = resolvePlatformSpec(cat);
+        if (!spec.mbName) {
+          return { ok: true, items: [], page, totalPages: page, maxPage: page, hasMore: false };
+        }
+        const pQuery = new URLSearchParams(query);
+        pQuery.set("platform", spec.mbName);
+        pQuery.set("page", String(page));
+        return await handleMovieBoxRoute("platform", pQuery);
+      }
       if (lower === "/new" || lower === "/popular") {
         const [mRes, sRes, aRes] = await Promise.allSettled([
           mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 1, sort: "Latest" }) }, 120000),
@@ -1976,7 +1987,11 @@ export async function handleMovieBoxRoute(legacy, query) {
 
     case "platform": {
       const page = Math.max(1, Number(query.get("page") || 1));
-      const platform = mapPlatformName(query.get("platform") || query.get("name") || "Netflix");
+      const spec = resolvePlatformSpec(query.get("platform") || query.get("name") || "Netflix");
+      if (!spec.mbName) {
+        return { ok: true, platform: spec.label, items: [], page, totalPages: page, hasMore: false, pager: {} };
+      }
+      const platform = mapPlatformName(spec.mbName);
       // MovieBox requires perPage <= 6 (400 Error if > 6)
       const j = await mbFetch(
         `${MOVIEBOX_API}/wefeed-h5api-bff/platform/play-list?page=${page}&perPage=6&platform=${encodeURIComponent(platform)}`,
@@ -1985,7 +2000,9 @@ export async function handleMovieBoxRoute(legacy, query) {
       );
       const months = Array.isArray(j?.data?.monthList) ? j.data.monthList : [];
       const rawSubjects = months.flatMap(m => (Array.isArray(m.subjects) ? m.subjects : []));
-      const items = sortByReleaseNewest(indexList(rawSubjects, { platform }));
+      const items = sortByReleaseNewest(
+        indexList(rawSubjects, { platform }).filter(x => passesPlatformContentRules(x, spec.key))
+      );
       const totalCount = Number(j?.data?.pager?.totalCount || 0);
       const totalPages = totalCount > 0 ? Math.max(1, Math.ceil(totalCount / 6)) : (j?.data?.pager?.hasMore ? page + 1 : page);
       return { ok: true, platform, items, page, totalPages, pager: j?.data?.pager || {} };

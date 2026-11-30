@@ -52,11 +52,17 @@ import {
   isUpcomingUnreleased,
   isMusicOrClipSubject,
   normalizeCatalogTitleKey,
+  normalizeMatchText,
   expandSearchQueryVariants,
   scoreSearchMatch,
   collectTitleSuggestions,
   paginateCatalogItems
 } from "./lib/catalog-rules.js";
+import {
+  cleanPlatformLookupTitle,
+  resolvePlatformSpec,
+  verifyPlatformItemsBatch
+} from "./lib/platform-rules.js";
 import {
   CINEPULSE_UPSTREAM,
   fetchCinePulseApi,
@@ -2625,46 +2631,16 @@ app.all("/api/movie-api/*", async (req, res) => {
     if (legacy === "platform") {
       const pName = String(query.get("name") || query.get("platform") || "Netflix").trim();
       const pPage = Math.max(1, Number(query.get("page")) || 1);
+      const spec = resolvePlatformSpec(pName);
+      const reqSource = String(query.get("source") || "all").trim().toLowerCase() || "all";
       const out = await getSwrJsonCached(
-        `api:platform:${pName.toLowerCase()}:${pPage}`,
+        `api:platform:v2:${spec.key}:${reqSource}:${pPage}`,
         {
-          freshMs: 90000,
-          staleMs: 360000,
+          freshMs: 120000,
+          staleMs: 480000,
           isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
         },
-        async () => {
-          const ottSlug = pName.toLowerCase().replace(/\+/g, "-plus").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-          const [mbRes, cpPlatRes, cpOttRes] = await Promise.allSettled([
-            handleMovieBoxRoute("platform", query),
-            isCinePulseConfigured()
-              ? fetchCinePulseApi("platform", new URLSearchParams({ platform: ottSlug, page: String(pPage) }), { timeoutMs: 10000 })
-              : Promise.resolve(null),
-            isCinePulseConfigured()
-              ? fetchCinePulseApi("catalog", new URLSearchParams({ category: `/ott/${ottSlug}`, page: String(pPage), source: "all" }), { timeoutMs: 10000 })
-              : Promise.resolve(null)
-          ]);
-          const mbItems = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.items) ? mbRes.value.items : [];
-          const cpPlatItems = cpPlatRes.status === "fulfilled" && cpPlatRes.value?.ok && cpPlatRes.value?.data
-            ? (normalizeCinePulsePayload("platform", cpPlatRes.value.data)?.items || [])
-            : [];
-          const cpOttItems = cpOttRes.status === "fulfilled" && cpOttRes.value?.ok && cpOttRes.value?.data
-            ? (normalizeCinePulsePayload("catalog", cpOttRes.value.data)?.items || [])
-            : [];
-          const merged = dedupeCatalogItems([...mbItems, ...cpPlatItems, ...cpOttItems])
-            .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x));
-          const ordered = sortCatalogNewestFirst(merged).map(compactCatalogCard);
-          const totalPages = Math.max(
-            Number(mbRes.status === "fulfilled" ? mbRes.value?.totalPages || mbRes.value?.maxPage || 1 : 1),
-            ordered.length >= 20 ? pPage + 1 : pPage
-          );
-          return {
-            ok: true,
-            platform: pName,
-            page: pPage,
-            totalPages,
-            items: ordered
-          };
-        }
+        () => buildAccuratePlatformPayload(pName, pPage, query)
       );
       return sendPreGzipped(req, res, out, out?.payload?.items?.length ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
     }
@@ -2754,7 +2730,37 @@ app.all("/api/movie-api/*", async (req, res) => {
         setApiNoEdgeCache(res, paged.items.length ? 30 : 0);
         return res.json({ ok: true, category, heading: "Last 24h Updates", ...paged });
       }
-      if (/^\/(?:ott|web)\//i.test(category) && isCinePulseConfigured()) {
+      if (/^\/ott\//i.test(category)) {
+        const spec = resolvePlatformSpec(category);
+        const out = await getSwrJsonCached(
+          `api:catalog:ott:v2:${spec.key}:${reqSource}:${page}`,
+          {
+            freshMs: 120000,
+            staleMs: 480000,
+            isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
+          },
+          async () => {
+            const p = await buildAccuratePlatformPayload(category, page, query);
+            const items = Array.isArray(p?.items) ? p.items : [];
+            const totalPages = Math.max(page, Number(p?.totalPages || page));
+            return {
+              ok: true,
+              category,
+              heading: spec.label,
+              page,
+              perPage: items.length || CATALOG_PAGE_SIZE,
+              totalCount: items.length,
+              totalPages,
+              maxPage: totalPages,
+              hasMore: page < totalPages,
+              items
+            };
+          }
+        );
+        const hasItems = Array.isArray(out?.payload?.items) && out.payload.items.length > 0;
+        return sendPreGzipped(req, res, out, hasItems ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
+      }
+      if (/^\/web\//i.test(category) && isCinePulseConfigured()) {
         const cpOut = await getSwrJsonCached(
           `api:cp-catalog:${category.toLowerCase()}:${reqSource}:${page}`,
           { freshMs: 90000, staleMs: 420000, isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0) },
@@ -3299,6 +3305,7 @@ function compactHomeCard(item) {
     uploadedAtMs: item.uploadedAtMs,
     duration: item.duration,
     hasResource: item.hasResource,
+    ...(item.platform ? { platform: item.platform } : {}),
     source: item.source,
     mbSubjectId: item.mbSubjectId,
     mbDetailPath: item.mbDetailPath,
@@ -3309,6 +3316,112 @@ function compactHomeCard(item) {
   }
   if (item.hasResource === false) out.hasResource = false;
   return out;
+}
+
+async function getMovieBoxExclusionSet(mbPlatformName) {
+  const key = String(mbPlatformName || "").trim();
+  if (!key) return { blockedIds: new Set(), blockedTitles: new Set() };
+  try {
+    const res = await getSwrJsonCached(
+      `mb:excl:${key.toLowerCase()}`,
+      {
+        freshMs: 300000,
+        staleMs: 900000,
+        isCacheable: d => Boolean(d && Array.isArray(d.ids) && d.ids.length > 0)
+      },
+      async () => {
+        const mb = await Promise.race([
+          handleMovieBoxRoute("platform", new URLSearchParams({ platform: key, page: "1" })),
+          new Promise(r => setTimeout(() => r(null), 2800))
+        ]).catch(() => null);
+        const list = Array.isArray(mb?.items) ? mb.items : [];
+        const ids = list.map(x => String(x?.subjectId || "")).filter(Boolean);
+        const titles = list
+          .map(x => normalizeMatchText(cleanPlatformLookupTitle(x?.searchTitle || x?.title || "").title))
+          .filter(Boolean);
+        return { ids, titles };
+      }
+    );
+    const p = res?.payload || {};
+    return {
+      blockedIds: new Set(Array.isArray(p.ids) ? p.ids : []),
+      blockedTitles: new Set(Array.isArray(p.titles) ? p.titles : [])
+    };
+  } catch {
+    return { blockedIds: new Set(), blockedTitles: new Set() };
+  }
+}
+
+async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new URLSearchParams()) {
+  const spec = resolvePlatformSpec(rawPlatform);
+  const pPage = Math.max(1, Number(page) || 1);
+  const reqSource = String(query?.get?.("source") || "all").trim().toLowerCase() || "all";
+  const mlbdSlug = Array.isArray(spec.mlbdSlugs) && spec.mlbdSlugs.length ? spec.mlbdSlugs[0] : "";
+  const needsAppleExcl = ["zee5", "sonyliv", "jiohotstar", "hoichoi"].includes(spec.key);
+
+  const [mlbdRes, mbRes, cpPlatRes, cpOttRes, vivamaxExcl, appleExcl] = await Promise.allSettled([
+    reqSource !== "moviebox" && mlbdSlug
+      ? Promise.race([
+          getMlbdCatalog({ path: mlbdSlug, page: pPage }),
+          new Promise(r => setTimeout(() => r(null), 9500))
+        ])
+      : Promise.resolve(null),
+    reqSource !== "movielinkbd" && spec.mbName
+      ? handleMovieBoxRoute("platform", new URLSearchParams({ platform: spec.mbName, page: String(pPage) }))
+      : Promise.resolve(null),
+    isCinePulseConfigured() && spec.mbName
+      ? fetchCinePulseApi("platform", new URLSearchParams({ platform: spec.key, page: String(pPage) }), { timeoutMs: 8000 })
+      : Promise.resolve(null),
+    isCinePulseConfigured() && mlbdSlug
+      ? fetchCinePulseApi("catalog", new URLSearchParams({ category: mlbdSlug, page: String(pPage), source: reqSource }), { timeoutMs: 8000 })
+      : Promise.resolve(null),
+    spec.key !== "vivamax" ? getMovieBoxExclusionSet("Vivamax") : Promise.resolve(null),
+    needsAppleExcl ? getMovieBoxExclusionSet("AppleTV") : Promise.resolve(null)
+  ]);
+
+  const mlbdVal = mlbdRes.status === "fulfilled" ? mlbdRes.value : null;
+  const mbVal = mbRes.status === "fulfilled" ? mbRes.value : null;
+  const mlbdItems = Array.isArray(mlbdVal?.items) ? mlbdVal.items : [];
+  const mbItems = Array.isArray(mbVal?.items) ? mbVal.items : [];
+  const cpPlatItems = cpPlatRes.status === "fulfilled" && cpPlatRes.value?.ok && cpPlatRes.value?.data
+    ? (normalizeCinePulsePayload("platform", cpPlatRes.value.data)?.items || [])
+    : [];
+  const cpOttItems = cpOttRes.status === "fulfilled" && cpOttRes.value?.ok && cpOttRes.value?.data
+    ? (normalizeCinePulsePayload("catalog", cpOttRes.value.data)?.items || [])
+    : [];
+
+  const merged = dedupeCatalogItems([...mlbdItems, ...mbItems, ...cpPlatItems, ...cpOttItems]);
+  const newestFirst = sortCatalogNewestFirst(merged);
+
+  const blockedIds = new Set();
+  const blockedTitles = new Set();
+  for (const res of [vivamaxExcl, appleExcl]) {
+    if (res.status !== "fulfilled" || !res.value) continue;
+    res.value.blockedIds?.forEach(id => blockedIds.add(id));
+    res.value.blockedTitles?.forEach(t => blockedTitles.add(t));
+  }
+
+  const verified = await verifyPlatformItemsBatch(newestFirst, spec.key, {
+    maxVerify: 64,
+    timeoutMs: 4200,
+    extraExclusions: { blockedIds, blockedTitles }
+  });
+
+  const tagged = verified.map(item => compactCatalogCard({ ...item, platform: spec.label }));
+  const mbTotal = Number(mbVal?.totalPages || mbVal?.maxPage || 1);
+  const mlbdTotal = Number(mlbdVal?.maxPage || mlbdVal?.totalPages || 1);
+  const totalPages = tagged.length > 0
+    ? Math.max(mbTotal, mlbdTotal, tagged.length >= 16 ? pPage + 1 : pPage)
+    : pPage;
+
+  return {
+    ok: true,
+    platform: spec.label,
+    key: spec.key,
+    page: pPage,
+    totalPages,
+    items: tagged
+  };
 }
 
 function compactCatalogCard(item) {

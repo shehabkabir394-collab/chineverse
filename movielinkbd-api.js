@@ -31,6 +31,7 @@ import {
   applyDirectSourceMetadata,
   isDirectPublicImageCdn
 } from "./lib/media-delivery.js";
+import { resolvePlatformSpec } from "./lib/platform-rules.js";
 
 export const MLBD_MIRRORS = [
   { id: "mirror-live", name: "Live Mirror (.de)", baseUrl: "https://f7dpra.movielinkbd.de", priority: 1 },
@@ -2594,6 +2595,9 @@ async function getMlbdComFullIndex() {
 
 export function mapCategoryToMlbdComUrls(rawPath = "/") {
   const p = String(rawPath || "/").toLowerCase().replace(/\/+$/, "") || "/";
+  if (p.startsWith("/ott/")) {
+    return [];
+  }
   if (p === "/new" || p === "/latest" || p === "/popular" || p.startsWith("/mostwatch")) {
     return [];
   }
@@ -2769,6 +2773,19 @@ export function matchesMlbdCategoryItem(item, categoryPath = "/") {
   if (p.startsWith("/genre/")) {
     const slug = p.slice("/genre/".length).replace(/-/g, " ");
     return hay.includes(slug);
+  }
+  if (p.startsWith("/ott/")) {
+    const targetSpec = resolvePlatformSpec(p);
+    if (Array.isArray(item?.categories) && item.categories.some(c => {
+      const lc = String(c || "").toLowerCase();
+      return lc.startsWith("/ott/") && resolvePlatformSpec(lc).key === targetSpec.key;
+    })) {
+      return true;
+    }
+    if (item?.platform && resolvePlatformSpec(item.platform).key === targetSpec.key) {
+      return true;
+    }
+    return false;
   }
   if (p.startsWith("/category/") || p.startsWith("/collection/")) {
     const stopWords = new Set(["best", "top", "rated", "must", "watch", "night", "movies", "movie", "series", "web", "blockbusters", "hits", "collection", "all", "new", "the", "and", "for"]);
@@ -3188,6 +3205,11 @@ export function resolveMlbdUpstreamCatalogPath({ path = "/", q = "", page = 1 } 
   if (lowerClean === "/top10" || lowerClean === "/top-rated") {
     return pageNum > 1 ? `/mostwatch/7d/page/${pageNum}/` : "/mostwatch/7d";
   }
+  if (lowerClean.startsWith("/ott/")) {
+    const spec = resolvePlatformSpec(lowerClean);
+    const canonicalSlug = (Array.isArray(spec.mlbdSlugs) && spec.mlbdSlugs[0]) || lowerClean;
+    return pageNum > 1 ? `${canonicalSlug}/page/${pageNum}/` : `${canonicalSlug}/`;
+  }
   return pageNum > 1 ? `${cleanBase}/page/${pageNum}/` : `${cleanBase}/`;
 }
 
@@ -3247,7 +3269,7 @@ export async function getMlbdCatalog({ path = "/", q = "", page = 1 } = {}) {
 
     // Keep live items and archive content strictly separate (never inject archive items into live results)
     let archiveItems = [];
-    if (!isTrendingRoute && !isLatestRoute && items.length < 10 && pageNum === 1) {
+    if (!isTrendingRoute && !isLatestRoute && !normBase.startsWith("/ott/") && items.length < 10 && pageNum === 1) {
       const seen = new Set(items.map(x => x.path));
       archiveItems = queryMlbdArchive({ q: cleanQuery, category: basePath, includeAdult: true, limit: 30 })
         .items
