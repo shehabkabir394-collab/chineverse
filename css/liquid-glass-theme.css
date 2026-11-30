@@ -3466,7 +3466,7 @@ body.cv-modal-open {
 }
 
 .cv-fb-title {
-  margin: 0 0 8px;
+  margin: 0 0 14px;
   font-family: var(--cv-font-display, 'Plus Jakarta Sans', system-ui, sans-serif);
   font-size: 20px;
   font-weight: 800;
