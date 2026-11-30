@@ -6,9 +6,14 @@
   const box = $("#sportsPlayerBox");
   const video = $("#sportsVideo");
   const title = $("#sportsPlayerTitle");
+  const leaguesBar = $("#sportsLeaguesBar");
+  const channelBar = $("#sportsChannelBar");
   let hls = null;
+  let allRawItems = [];
   let items = [];
   let playSeq = 0;
+  let activeLeagueId = "";
+  let liveOnly = false;
 
   const val = (o, keys) => {
     for (const k of keys) {
@@ -195,7 +200,35 @@
     const name = nameOf(x);
     const logo = logoOf(x);
     const stream = streamOf(x);
-    const sub = val(x, ["league", "category", "sport", "group", "country", "quality"]);
+    const sub = val(x, ["league", "leagueName", "category", "sport", "group", "country", "quality"]);
+    if (x?.team1 && x?.team2) {
+      const t1Name = x.team1.name || "Team A";
+      const t2Name = x.team2.name || "Team B";
+      const t1Avatar = safe(x.team1.avatar || "");
+      const t2Avatar = safe(x.team2.avatar || "");
+      const s1 = x.team1.score !== undefined && x.team1.score !== "" ? String(x.team1.score) : "";
+      const s2 = x.team2.score !== undefined && x.team2.score !== "" ? String(x.team2.score) : "";
+      const scoreText = s1 !== "" && s2 !== "" ? `${s1} - ${s2}` : "VS";
+      const timeText = x.timeDesc || (x.live ? "LIVE NOW" : "Upcoming");
+      return (
+        '<article class="sports-card sports-card-match" tabindex="0" role="button" data-index="' + i + '">' +
+        '<div class="sports-match-head">' +
+        '<span class="sports-live">' + (x?.live ? "● LIVE" : esc(x?.quality || "MATCH")) + '</span>' +
+        '<small>' + esc(sub || "Sports") + '</small>' +
+        '</div>' +
+        '<div class="sports-match-versus">' +
+        '<div class="sports-match-team">' +
+        (t1Avatar ? '<img loading="lazy" referrerpolicy="no-referrer" src="' + esc(t1Avatar) + '" alt="' + esc(t1Name) + '" onerror="this.style.display=\'none\'">' : '') +
+        '<b>' + esc(t1Name) + '</b></div>' +
+        '<div class="sports-match-score"><strong class="tabular-nums">' + esc(scoreText) + '</strong><span>' + esc(timeText) + '</span></div>' +
+        '<div class="sports-match-team">' +
+        (t2Avatar ? '<img loading="lazy" referrerpolicy="no-referrer" src="' + esc(t2Avatar) + '" alt="' + esc(t2Name) + '" onerror="this.style.display=\'none\'">' : '') +
+        '<b>' + esc(t2Name) + '</b></div>' +
+        '</div>' +
+        (stream ? "" : '<small class="sports-no-stream">Stream not started</small>') +
+        "</article>"
+      );
+    }
     return (
       '<article class="sports-card" tabindex="0" role="button" data-index="' +
       i +
@@ -250,9 +283,40 @@
     }
   }
 
-  async function play(item) {
-    const url = streamOf(item);
+  function renderPlaySources(item, activeUrl) {
+    if (!channelBar) return;
+    const sources = Array.isArray(item?.playSource) ? item.playSource : [];
+    const normalized = sources
+      .map((src, idx) => {
+        if (typeof src === "string") return { label: `Channel ${idx + 1}`, url: safe(src) };
+        const u = safe(src?.url || src?.playUrl || src?.streamUrl || src?.path || "");
+        const label = src?.title || src?.name || src?.label || `Channel ${idx + 1}`;
+        return u ? { label, url: u } : null;
+      })
+      .filter(Boolean);
+    if (normalized.length <= 1) {
+      channelBar.hidden = true;
+      channelBar.innerHTML = "";
+      return;
+    }
+    channelBar.hidden = false;
+    channelBar.innerHTML = normalized
+      .map(
+        (ch, idx) =>
+          `<button type="button" class="catalog-chip ${ch.url === activeUrl || (!activeUrl && idx === 0) ? "active" : ""}" data-sports-src="${esc(ch.url)}">${esc(ch.label)}</button>`
+      )
+      .join("");
+    channelBar.onclick = e => {
+      const btn = e.target.closest("[data-sports-src]");
+      if (!btn?.dataset.sportsSrc) return;
+      play(item, btn.dataset.sportsSrc);
+    };
+  }
+
+  async function play(item, overrideUrl = "") {
+    const url = overrideUrl ? safe(overrideUrl) : streamOf(item);
     const matchName = nameOf(item);
+    renderPlaySources(item, url);
     if (!url) {
       status.textContent = "এই চ্যানেলের stream URL পাওয়া যায়নি।";
       return;
@@ -456,45 +520,98 @@
     }
   }
 
-  async function load() {
-    let paintedCached = false;
+  function applyLeagueAndLiveFilter({ autoSelectRequested = false } = {}) {
+    let list = [...allRawItems];
+    if (liveOnly) {
+      list = list.filter(x => Boolean(x?.live));
+    }
+    renderSportsList(list, { autoSelectRequested });
+  }
+
+  async function loadLeagues() {
+    if (!leaguesBar) return;
     try {
-      const cached = JSON.parse(localStorage.getItem("cv_sports_cache_v1") || "null");
-      if (cached && cached.ts && Date.now() - cached.ts < 3 * 60 * 1000 && Array.isArray(cached.channels) && cached.channels.length) {
-        renderSportsList(cached.channels, { autoSelectRequested: false });
-        paintedCached = true;
-      }
+      const r = await fetch("/api/movie-api/sports-leagues", { headers: { Accept: "application/json" } });
+      const d = await r.json();
+      const leagues = Array.isArray(d?.leagues) ? d.leagues : [];
+      const chips = [
+        `<button type="button" class="catalog-chip ${!activeLeagueId ? "active" : ""}" data-league-id="">All Leagues</button>`,
+        `<button type="button" class="catalog-chip ${liveOnly ? "active" : ""}" id="sportsLiveOnlyBtn">● LIVE Only</button>`,
+        ...leagues.map(
+          l =>
+            `<button type="button" class="catalog-chip ${String(activeLeagueId) === String(l.id) ? "active" : ""}" data-league-id="${esc(String(l.id))}">${esc(l.name || "League")}</button>`
+        )
+      ];
+      leaguesBar.innerHTML = chips.join("");
+      leaguesBar.onclick = async e => {
+        if (e.target.closest("#sportsLiveOnlyBtn")) {
+          liveOnly = !liveOnly;
+          e.target.closest("#sportsLiveOnlyBtn").classList.toggle("active", liveOnly);
+          applyLeagueAndLiveFilter({ autoSelectRequested: false });
+          return;
+        }
+        const btn = e.target.closest("[data-league-id]");
+        if (!btn) return;
+        activeLeagueId = btn.dataset.leagueId || "";
+        leaguesBar.querySelectorAll("[data-league-id]").forEach(el => {
+          el.classList.toggle("active", (el.dataset.leagueId || "") === activeLeagueId);
+        });
+        await load({ usePreload: false });
+      };
     } catch {}
+  }
+
+  async function load({ usePreload = true } = {}) {
+    let paintedCached = false;
+    if (!activeLeagueId && usePreload) {
+      try {
+        const cached = JSON.parse(localStorage.getItem("cv_sports_cache_v1") || "null");
+        if (cached && cached.ts && Date.now() - cached.ts < 3 * 60 * 1000 && Array.isArray(cached.channels) && cached.channels.length) {
+          allRawItems = cached.channels;
+          applyLeagueAndLiveFilter({ autoSelectRequested: false });
+          paintedCached = true;
+        }
+      } catch {}
+    }
     if (!paintedCached) {
       status.textContent = "Live Sports চ্যানেল লোড হচ্ছে…";
       grid.innerHTML = "";
     }
     try {
       let data = null;
-      const pre = window.__cvSportsPreload;
+      const pre = !activeLeagueId && usePreload ? window.__cvSportsPreload : null;
       if (pre) {
         window.__cvSportsPreload = null;
         data = await pre.catch(() => null);
       }
       if (!data) {
-        const r = await fetch("/api/movie-api/sports", { headers: { Accept: "application/json" } });
+        const qs = activeLeagueId ? `?leagueId=${encodeURIComponent(activeLeagueId)}` : "";
+        const r = await fetch(`/api/movie-api/sports${qs}`, { headers: { Accept: "application/json" } });
         data = await r.json();
         if (!r.ok) throw Error(data.error || "HTTP " + r.status);
       }
       const freshItems = findArray(data);
       if (!freshItems.length) {
-        if (!paintedCached) status.textContent = "API connected, কিন্তু channel list পাওয়া যায়নি।";
+        allRawItems = [];
+        if (!paintedCached) {
+          grid.innerHTML = "";
+          status.textContent = activeLeagueId ? "এই league-এ বর্তমানে কোনো ম্যাচ পাওয়া যায়নি।" : "API connected, কিন্তু channel list পাওয়া যায়নি।";
+        }
         return;
       }
-      try {
-        localStorage.setItem("cv_sports_cache_v1", JSON.stringify({ ts: Date.now(), channels: freshItems.slice(0, 32) }));
-      } catch {}
-      renderSportsList(freshItems, { autoSelectRequested: true });
+      allRawItems = freshItems;
+      if (!activeLeagueId) {
+        try {
+          localStorage.setItem("cv_sports_cache_v1", JSON.stringify({ ts: Date.now(), channels: freshItems.slice(0, 32) }));
+        } catch {}
+      }
+      applyLeagueAndLiveFilter({ autoSelectRequested: true });
     } catch (e) {
       if (!paintedCached) status.textContent = "Live Sports লোড হয়নি: " + e.message;
     }
   }
 
-  $("#sportsRefresh")?.addEventListener("click", load);
-  load();
+  $("#sportsRefresh")?.addEventListener("click", () => load({ usePreload: false }));
+  loadLeagues();
+  load({ usePreload: true });
 })();

@@ -89,12 +89,34 @@
   const statusEl = $("#movieApiStatus");
   const platformEl = $("#cvPlatformsSection");
   const liveSportsEl = $("#cvLiveSportsSection");
+  const reelsEl = $("#cvReelsSection");
+  const updates24hEl = $("#cvUpdates24hSection");
+  const homeLangSelect = $("#cvHomeLangSelect");
   const moreDropdown = $("#cvMoreDropdown");
 
   const WATCHLIST_KEY = "cv_watchlist_v1";
   const SPORTS_REMINDER_KEY = "cv_sports_reminders_v1";
   const HOME_CACHE_KEY = "cv_home_cache_v5";
+  const API_LANG_KEY = "cv_api_lang_v1";
   const HOME_CACHE_TTL_MS = 10 * 60 * 1000;
+
+  function getApiLang() {
+    try {
+      const v = String(localStorage.getItem(API_LANG_KEY) || "en").trim().toLowerCase();
+      return ["en", "bn", "hi", "ar", "fr", "id", "ur"].includes(v) ? v : "en";
+    } catch {
+      return "en";
+    }
+  }
+  function setApiLang(lang) {
+    const clean = ["en", "bn", "hi", "ar", "fr", "id", "ur"].includes(String(lang || "").toLowerCase())
+      ? String(lang).toLowerCase()
+      : "en";
+    try { localStorage.setItem(API_LANG_KEY, clean); } catch {}
+    if (homeLangSelect && homeLangSelect.value !== clean) homeLangSelect.value = clean;
+    window.dispatchEvent(new CustomEvent("cv:lang-change", { detail: { lang: clean } }));
+    return clean;
+  }
   try {
     localStorage.removeItem("cv_home_cache_v3");
     localStorage.removeItem("cv_home_cache_v4");
@@ -173,12 +195,16 @@
   }
 
   const PLATFORMS = [
+    { name: "Chorki", short: "CH", logo: "https://www.google.com/s2/favicons?domain=chorki.com&sz=128" },
+    { name: "Bongo", short: "BG", logo: "https://www.google.com/s2/favicons?domain=bongobd.com&sz=128" },
+    { name: "Hoichoi", short: "H", logo: "https://www.google.com/s2/favicons?domain=hoichoi.tv&sz=128" },
+    { name: "Zee5", short: "Z5", logo: "https://www.google.com/s2/favicons?domain=zee5.com&sz=128" },
     { name: "Netflix", short: "N", logo: "https://www.google.com/s2/favicons?domain=netflix.com&sz=128" },
     { name: "Prime Video", short: "PV", logo: "https://www.google.com/s2/favicons?domain=primevideo.com&sz=128" },
     { name: "Disney+", short: "D+", logo: "https://www.google.com/s2/favicons?domain=disneyplus.com&sz=128" },
-    { name: "Hoichoi", short: "H", logo: "https://www.google.com/s2/favicons?domain=hoichoi.tv&sz=128" },
-    { name: "Zee5", short: "Z5", logo: "https://www.google.com/s2/favicons?domain=zee5.com&sz=128" },
     { name: "Apple TV+", short: "TV+", logo: "https://www.google.com/s2/favicons?domain=tv.apple.com&sz=128" },
+    { name: "Max", short: "MAX", logo: "https://www.google.com/s2/favicons?domain=max.com&sz=128" },
+    { name: "Crunchyroll", short: "CR", logo: "https://www.google.com/s2/favicons?domain=crunchyroll.com&sz=128" },
     { name: "Viu", short: "Viu", logo: "https://www.google.com/s2/favicons?domain=viu.com&sz=128" },
     { name: "Hulu", short: "hulu", logo: "https://www.google.com/s2/favicons?domain=hulu.com&sz=128" }
   ];
@@ -566,7 +592,7 @@
 
     const dropBody = $("#cvMoreDropdownBody");
     if (!dropBody) return;
-    const groupsOrder = ["Collections", "Languages & Regions", "Genres"];
+    const groupsOrder = ["Collections", "OTT Platforms", "Languages & Regions", "Genres"];
     const grouped = new Map();
     for (const c of deduped) {
       if (!grouped.has(c.group)) grouped.set(c.group, []);
@@ -1247,6 +1273,8 @@
     catSection.hidden = false;
     renderPlatforms();
     renderLiveSportsSection();
+    if (reelsEl && reelsPreviewItems.length) renderReelsPreview();
+    if (updates24hEl && updates24hItems.length) renderUpdates24hPreview();
 
     const mlbdDirectAvailable = homeData.mlbdDirectAvailable !== false;
     const isPlayableCard = x => Boolean(x && x.hasResource !== false && (mlbdDirectAvailable || x.source !== "movielinkbd" || x.mbSubjectId));
@@ -1781,6 +1809,8 @@
     catSection.hidden = true;
     if (platformEl) platformEl.hidden = true;
     if (liveSportsEl) liveSportsEl.hidden = true;
+    if (reelsEl) reelsEl.hidden = true;
+    if (updates24hEl) updates24hEl.hidden = true;
 
     let paintedCached = false;
     if (appendPage === 1) {
@@ -2087,9 +2117,124 @@
     } catch {}
   }
 
-  async function init() {
+  let reelsPreviewItems = [];
+  let updates24hItems = [];
+
+  function formatReelDur(sec) {
+    const n = Number(sec || 0);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    return `${Math.floor(n / 60)}:${String(Math.round(n % 60)).padStart(2, "0")}`;
+  }
+
+  function renderReelsPreview() {
+    if (!reelsEl) return;
+    if (!isHomeView || !reelsPreviewItems.length) {
+      reelsEl.hidden = true;
+      return;
+    }
+    const lang = getApiLang();
+    reelsEl.hidden = false;
+    reelsEl.innerHTML = `
+      <div class="cv-section-header">
+        <div class="cv-section-title-group">
+          <h2 class="cv-section-title">🎬 Trailer Reels &amp; ShortTV</h2>
+          <span class="cv-section-sub">Vertical HD clips</span>
+        </div>
+        <a class="cv-more-link" href="reels.html">Watch All ›</a>
+      </div>
+      <div class="cv-shelf-row">
+        ${reelsPreviewItems.slice(0, 14).map((r, idx) => {
+          const poster = safeImg(posterOf(r));
+          const dur = formatReelDur(r.durationSec);
+          const tag = r.reelType === "shorttv" ? "ShortTV" : "Trailer";
+          const href = `reels.html?id=${encodeURIComponent(String(r.id || r.subjectId || ""))}&type=${encodeURIComponent(r.reelType === "shorttv" ? "shorttv" : "all")}&lang=${encodeURIComponent(lang)}`;
+          return `
+            <a class="cv-reels-card" href="${esc(href)}" aria-label="${esc(r.title || "Watch Reel")}">
+              <div class="cv-reels-thumb">
+                ${poster ? `<img ${posterImgAttrs(poster, rawPosterOf(r), r.title || "Reel", idx < 4, false)}>` : `<div class="cv-card-fallback"><b>▶</b></div>`}
+                <span class="cv-reels-card-badge">${esc(tag)}</span>
+                ${dur ? `<span class="cv-reels-card-dur tabular-nums">${esc(dur)}</span>` : ""}
+                <span class="cv-reels-card-play" aria-hidden="true">▶</span>
+              </div>
+              <div class="cv-card-meta">
+                <h3 class="cv-card-title">${esc(r.title || "Untitled Reel")}</h3>
+                <div class="cv-card-sub">${esc([r.year, r.episode ? `Ep ${r.episode}` : "", r.genre].filter(Boolean).join(" · ") || "CinePulse Reels")}</div>
+              </div>
+            </a>
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
+  async function loadReelsPreview() {
+    if (!reelsEl) return;
+    try {
+      const lang = getApiLang();
+      const r = await fetch(`/api/movie-api/reels?type=all&page=1&lang=${encodeURIComponent(lang)}`, { priority: "low" });
+      const d = await r.json();
+      if (r.ok && d?.ok && Array.isArray(d.items) && d.items.length) {
+        reelsPreviewItems = d.items.filter(x => x && (x.playUrl || x.videoUrl || x.directVideoUrl));
+        renderReelsPreview();
+      }
+    } catch {}
+  }
+
+  function renderUpdates24hPreview() {
+    if (!updates24hEl) return;
+    if (!isHomeView || !updates24hItems.length) {
+      updates24hEl.hidden = true;
+      return;
+    }
+    updates24hEl.hidden = false;
+    updates24hEl.innerHTML = `
+      <div class="cv-section-header">
+        <div class="cv-section-title-group">
+          <h2 class="cv-section-title">⚡ Last 24h Updates</h2>
+          <span class="cv-section-sub tabular-nums">· ${updates24hItems.length} fresh releases</span>
+        </div>
+        <a class="cv-more-link" href="catalog.html?category=%2Fupdates-24h">View All ›</a>
+      </div>
+      <div class="cv-shelf-row">
+        ${updates24hItems.slice(0, 18).map((item, idx) => cardMarkup(item, idx < 4, false)).join("")}
+      </div>
+    `;
+  }
+
+  async function loadUpdates24hPreview() {
+    if (!updates24hEl) return;
+    try {
+      const lang = getApiLang();
+      const r = await fetch(`/api/movie-api/updates-24h?lang=${encodeURIComponent(lang)}`, { priority: "low" });
+      const d = await r.json();
+      if (r.ok && d?.ok && Array.isArray(d.items) && d.items.length) {
+        updates24hItems = dedupeList(d.items).filter(x => safeImg(posterOf(x)));
+        renderUpdates24hPreview();
+      }
+    } catch {}
+  }
+
+  async function init({ forceFresh = false } = {}) {
+    const lang = getApiLang();
+    if (homeLangSelect) homeLangSelect.value = lang;
+    const langCacheKey = `${HOME_CACHE_KEY}:${lang}`;
+    const homeUrl = lang && lang !== "en" ? `/api/movie-api/home?lang=${encodeURIComponent(lang)}` : "/api/movie-api/home";
+
     renderCategories();
-    const cachedHome = readCachedHomeSnapshot();
+    let cachedHome = null;
+    if (!forceFresh) {
+      if (lang === "en") {
+        cachedHome = readCachedHomeSnapshot();
+      } else {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(langCacheKey) || "null");
+          if (parsed && parsed.data && parsed.savedAt && Date.now() - Number(parsed.savedAt) < HOME_CACHE_TTL_MS && hasHomeContent(parsed.data)) {
+            cachedHome = parsed.data;
+          }
+        } catch {}
+      }
+    }
+
     let renderedFromCache = false;
     if (cachedHome) {
       homeData = cachedHome;
@@ -2104,13 +2249,16 @@
     }
 
     loadSportsPreview(renderedFromCache ? 0 : 250);
+    setTimeout(() => loadReelsPreview(), renderedFromCache ? 200 : 350);
+    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 280 : 450);
+
     try {
       let d = null;
-      if (window.__CV_INITIAL_HOME__) {
+      if (!forceFresh && window.__CV_INITIAL_HOME__) {
         d = window.__CV_INITIAL_HOME__;
         window.__CV_INITIAL_HOME__ = null;
         window.__cvHomePreload = null;
-      } else {
+      } else if (!forceFresh) {
         const pre = window.__cvHomePreload;
         if (pre) {
           window.__cvHomePreload = null;
@@ -2120,7 +2268,7 @@
       if (!d || d.ok !== true || !hasHomeContent(d)) {
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
-            const r = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
+            const r = await fetch(homeUrl, { headers: { Accept: "application/json" }, cache: "no-store" });
             const cand = await r.json().catch(() => null);
             if (r.ok && cand?.ok === true && hasHomeContent(cand)) {
               d = cand;
@@ -2148,7 +2296,11 @@
           )
         );
         homeData = nextPayload;
-        writeCachedHomeSnapshot(nextPayload);
+        if (lang === "en") {
+          writeCachedHomeSnapshot(nextPayload);
+        } else {
+          try { localStorage.setItem(langCacheKey, JSON.stringify({ savedAt: Date.now(), data: nextPayload })); } catch {}
+        }
         if (Array.isArray(nextPayload.categories) && nextPayload.categories.length) {
           try { localStorage.setItem("cv_categories_cache_v1", JSON.stringify({ ts: Date.now(), val: nextPayload.categories })); } catch {}
           renderMoreCategories(nextPayload.categories);
@@ -2168,7 +2320,7 @@
 
       if (!isFullHomeContent(d)) {
         await new Promise(resolve => setTimeout(resolve, 2500));
-        const r2 = await fetch("/api/movie-api/home", { headers: { Accept: "application/json" }, cache: "no-store" });
+        const r2 = await fetch(homeUrl, { headers: { Accept: "application/json" }, cache: "no-store" });
         const d2 = await r2.json().catch(() => null);
         if (r2.ok && d2?.ok === true && (isFullHomeContent(d2) || countHomeShelves(d2) > countHomeShelves(homeData))) {
           applyHomePayload(d2, { allowIfScrolled: true });
@@ -2184,12 +2336,26 @@
           retryInitBtn.onclick = () => {
             retryInitBtn.disabled = true;
             retryInitBtn.textContent = "Loading…";
-            init();
+            init({ forceFresh: true });
           };
         }
       }
     }
   }
+
+  homeLangSelect?.addEventListener("change", () => {
+    const next = setApiLang(homeLangSelect.value);
+    showToast(`Language set to ${next.toUpperCase()}`);
+    init({ forceFresh: true });
+  });
+
+  window.addEventListener("cv:lang-change", ev => {
+    const nextLang = ev?.detail?.lang || getApiLang();
+    if (homeLangSelect && homeLangSelect.value !== nextLang) {
+      homeLangSelect.value = nextLang;
+      init({ forceFresh: true });
+    }
+  });
 
   // Fast poster recovery: try direct fallback once, then show clean card title block without network retry loops
   if (!window.__cvPosterRecoveryInstalled) {

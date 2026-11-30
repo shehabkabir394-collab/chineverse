@@ -645,7 +645,7 @@ async function fetchUpstreamMedia(targetUrl, method, headers, clientAbortSignal,
     try {
       await upstream.body?.cancel();
     } catch {}
-    for (const altRef of ["https://moviebox.ph/", MOVIEBOX_REFERER]) {
+    for (const altRef of ["https://moviebox.ph/", "https://movie-box.co/", MOVIEBOX_REFERER]) {
       const altHeaders = new Headers(headers);
       altHeaders.set("Referer", altRef);
       upstream = await fetchMediaWithRetry(targetUrl, method, altHeaders, clientAbortSignal, 1, connectTimeoutMs);
@@ -2023,11 +2023,211 @@ app.all("/api/movie-api/*", async (req, res) => {
     }
 
     if (legacy === "home") {
+      const reqLang = String(query.get("lang") || "").trim().toLowerCase();
+      const reqSource = String(query.get("source") || "").trim().toLowerCase();
+      if ((reqLang && reqLang !== "en") || (reqSource && reqSource !== "all")) {
+        if (isCinePulseConfigured()) {
+          const cpOut = await getSwrJsonCached(
+            `api:cp-home:${reqSource || "all"}:${reqLang || "en"}`,
+            { freshMs: 60000, staleMs: 300000, isCacheable: d => Boolean(d?.ok) },
+            async () => {
+              const cpRes = await fetchCinePulseApi("home", query, { timeoutMs: 14000 });
+              if (cpRes.ok && cpRes.data) {
+                const norm = normalizeCinePulsePayload("home", cpRes.data);
+                const mb = norm.moviebox || {};
+                const ml = norm.movielinkbd || {};
+                const sections = [
+                  ...(mb.sections || []),
+                  ...(mb.shelves || []),
+                  ...(norm.sections || [])
+                ].filter(s => Array.isArray(s?.items) && s.items.length > 0);
+                const mlbdSections = (ml.sections || []).filter(s => Array.isArray(s?.items) && s.items.length > 0);
+                const banners = [...(mb.heroSlideshow || []), ...(norm.banners || [])];
+                const mlLatest = [...(ml.latestUploads || []), ...(ml.items || [])];
+                const trending = [...(mb.trending || []), ...(norm.trending || [])];
+                return {
+                  ...norm,
+                  ok: true,
+                  banners,
+                  sections,
+                  mlbdSections,
+                  trending,
+                  mlbdLatest: mlLatest,
+                  mlbdBangla: Array.isArray(ml.bangla) ? ml.bangla : [],
+                  recentlyUploaded: [...mlLatest, ...trending, ...(sections[0]?.items || [])].slice(0, 20)
+                };
+              }
+              return null;
+            }
+          ).catch(() => null);
+          if (cpOut?.payload?.ok) {
+            return sendPreGzipped(req, res, cpOut, "public, max-age=30, s-maxage=0, must-revalidate");
+          }
+        }
+      }
       const homeOut = await getMergedHomePayloadCached(query);
       const cachePolicy = isCompleteHomePayload(homeOut?.payload)
         ? "public, max-age=30, s-maxage=0, must-revalidate"
         : "no-store";
       return sendPreGzipped(req, res, homeOut, cachePolicy);
+    }
+
+    if (legacy === "reels" || legacy === "shorts") {
+      const rType = String(query.get("type") || "all").trim().toLowerCase();
+      const rPage = Math.max(1, Number(query.get("page")) || 1);
+      const rLang = String(query.get("lang") || "en").trim().toLowerCase();
+      const out = await getSwrJsonCached(
+        `api:reels:${rType}:${rPage}:${rLang}`,
+        {
+          freshMs: 60000,
+          staleMs: 300000,
+          isCacheable: d => Boolean(d?.ok && ((Array.isArray(d?.items) && d.items.length > 0) || (Array.isArray(d?.trailers) && d.trailers.length > 0)))
+        },
+        async () => {
+          if (isCinePulseConfigured()) {
+            const cpRes = await fetchCinePulseApi("reels", new URLSearchParams({ type: rType, page: String(rPage), lang: rLang }), { timeoutMs: 14000 });
+            if (cpRes.ok && cpRes.data) {
+              return normalizeCinePulsePayload("reels", cpRes.data);
+            }
+          }
+          return await handleMovieBoxRoute("shorts", query);
+        }
+      );
+      const hasReels = Boolean(out?.payload?.items?.length || out?.payload?.trailers?.length || out?.payload?.shorttv?.length);
+      return sendPreGzipped(req, res, out, hasReels ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
+    }
+
+    if (legacy === "updates-24h") {
+      const uSource = String(query.get("source") || "all").trim().toLowerCase();
+      const uLang = String(query.get("lang") || "en").trim().toLowerCase();
+      const out = await getSwrJsonCached(
+        `api:updates-24h:${uSource}:${uLang}`,
+        {
+          freshMs: 45000,
+          staleMs: 180000,
+          isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
+        },
+        async () => {
+          let mbItems = [];
+          let mlItems = [];
+          if (isCinePulseConfigured()) {
+            const cpRes = await fetchCinePulseApi("updates-24h", new URLSearchParams({ source: uSource, lang: uLang }), { timeoutMs: 14000 });
+            if (cpRes.ok && cpRes.data) {
+              const norm = normalizeCinePulsePayload("updates-24h", cpRes.data);
+              mbItems = Array.isArray(norm.moviebox?.items) ? norm.moviebox.items : [];
+              mlItems = Array.isArray(norm.movielinkbd?.items) ? norm.movielinkbd.items : [];
+            }
+          }
+          if (!mlItems.length && uSource !== "moviebox" && Array.isArray(mergedHomeCache?.payload?.mlbdLatest)) {
+            mlItems = mergedHomeCache.payload.mlbdLatest;
+          }
+          const combined = dedupeCatalogItems([...mlItems, ...mbItems])
+            .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x))
+            .map(compactCatalogCard);
+          return {
+            ok: true,
+            source: uSource,
+            lang: uLang,
+            total: combined.length,
+            movieboxCount: mbItems.length,
+            movielinkbdCount: mlItems.length,
+            items: combined
+          };
+        }
+      );
+      return sendPreGzipped(req, res, out, out?.payload?.items?.length ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
+    }
+
+    if (legacy === "ranking") {
+      const rList = String(query.get("list") || "top").trim().toLowerCase();
+      const rSource = String(query.get("source") || "all").trim().toLowerCase();
+      const rLang = String(query.get("lang") || "en").trim().toLowerCase();
+      const out = await getSwrJsonCached(
+        `api:ranking:${rList}:${rSource}:${rLang}`,
+        {
+          freshMs: 60000,
+          staleMs: 300000,
+          isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
+        },
+        async () => {
+          if (isCinePulseConfigured()) {
+            const cpRes = await fetchCinePulseApi("ranking", new URLSearchParams({ list: rList, source: rSource, lang: rLang }), { timeoutMs: 14000 });
+            if (cpRes.ok && cpRes.data) {
+              const norm = normalizeCinePulsePayload("ranking", cpRes.data);
+              if (Array.isArray(norm.items) && norm.items.length) {
+                norm.items = norm.items.filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x)).map(compactCatalogCard);
+                return norm;
+              }
+            }
+          }
+          const mbRank = await handleMovieBoxRoute("ranking", query).catch(() => null);
+          if (mbRank?.ok) return mbRank;
+          const catMap = {
+            top: "/top10",
+            trending: "/mostwatch/7d",
+            movies: "/type/movies",
+            hollywood: "/language/english",
+            action: "/genre/action",
+            series: "/type/series",
+            anime: "/anime",
+            animation: "/genre/animation",
+            kdrama: "/language/korean",
+            bollywood: "/bollywood"
+          };
+          return await buildUnifiedCatalogPayload(catMap[rList] || "/mostwatch/7d", 1, query);
+        }
+      );
+      return sendPreGzipped(req, res, out, out?.payload?.items?.length ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
+    }
+
+    if (legacy === "filter") {
+      const fSource = String(query.get("source") || "all").trim().toLowerCase();
+      const fCat = String(query.get("cat") || "").trim();
+      const fGenre = String(query.get("genre") || "").trim();
+      const fCountry = String(query.get("country") || "").trim();
+      const fYear = String(query.get("year") || "").trim();
+      const fSort = String(query.get("sort") || "").trim();
+      const fLang = String(query.get("lang") || "en").trim().toLowerCase();
+      const fPage = Math.max(1, Number(query.get("page")) || 1);
+      const cacheKey = `api:filter:${fSource}:${fCat}:${fGenre}:${fCountry}:${fYear}:${fSort}:${fLang}:${fPage}`;
+      const out = await getSwrJsonCached(
+        cacheKey,
+        {
+          freshMs: 60000,
+          staleMs: 300000,
+          isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
+        },
+        async () => {
+          if (isCinePulseConfigured()) {
+            const cpQ = new URLSearchParams({ source: fSource, page: String(fPage), lang: fLang });
+            if (fCat) cpQ.set("cat", fCat);
+            if (fGenre) cpQ.set("genre", fGenre);
+            if (fCountry) cpQ.set("country", fCountry);
+            if (fYear) cpQ.set("year", fYear);
+            if (fSort) cpQ.set("sort", fSort);
+            const cpRes = await fetchCinePulseApi("filter", cpQ, { timeoutMs: 14000 });
+            if (cpRes.ok && cpRes.data) {
+              const norm = normalizeCinePulsePayload("filter", cpRes.data);
+              const items = (Array.isArray(norm.items) ? norm.items : [])
+                .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x))
+                .map(compactCatalogCard);
+              return {
+                ok: true,
+                source: fSource,
+                page: fPage,
+                perPage: norm.perPage || items.length || 24,
+                totalCount: norm.totalCount || items.length,
+                totalPages: norm.hasMore ? Math.max(fPage + 1, 10) : fPage,
+                hasMore: Boolean(norm.hasMore),
+                items
+              };
+            }
+          }
+          const catFallback = fGenre ? `/genre/${fGenre.toLowerCase()}` : fCat === "series" ? "/type/series" : fCat === "anime" ? "/anime" : "/type/movies";
+          return await buildUnifiedCatalogPayload(catFallback, fPage, query);
+        }
+      );
+      return sendPreGzipped(req, res, out, out?.payload?.items?.length ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
     }
 
     if (legacy === "categories") {
@@ -2039,17 +2239,41 @@ app.all("/api/movie-api/*", async (req, res) => {
           isCacheable: d => Boolean(d?.ok && Array.isArray(d?.categories) && d.categories.length > 0)
         },
         async () => {
-          const [mbRes, mlbdRes] = await Promise.allSettled([
+          const [mbRes, mlbdRes, cpRes] = await Promise.allSettled([
             handleMovieBoxRoute("categories", new URLSearchParams()),
-            getMlbdCategories()
+            getMlbdCategories(),
+            isCinePulseConfigured() ? fetchCinePulseApi("categories", {}, { timeoutMs: 8000 }) : Promise.resolve(null)
           ]);
           const mbCats = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.categories) ? mbRes.value.categories : [];
           const mlbdCats = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.categories) ? mlbdRes.value.categories : [];
+          const cpRaw = cpRes.status === "fulfilled" && cpRes.value?.ok ? cpRes.value.data : null;
+          const cpCats = [];
+          if (cpRaw?.moviebox?.channels) {
+            for (const ch of cpRaw.moviebox.channels) {
+              if (ch?.slug && ch?.name && !/^\/web\//i.test(String(ch.path || ""))) continue;
+              if (ch?.slug === "midnight") cpCats.push({ label: "Midnight / Short Drama", path: "/adult18plus", group: "Collections", icon: "🔞" });
+            }
+          }
+          const ottCats = [
+            { label: "Chorki", path: "/ott/chorki", group: "OTT Platforms", icon: "🇧🇩" },
+            { label: "Hoichoi", path: "/ott/hoichoi", group: "OTT Platforms", icon: "🎬" },
+            { label: "Bongo", path: "/ott/bongo", group: "OTT Platforms", icon: "📺" },
+            { label: "Zee5", path: "/ott/zee5", group: "OTT Platforms", icon: "⚡" },
+            { label: "Netflix", path: "/ott/netflix", group: "OTT Platforms", icon: "🔴" },
+            { label: "Prime Video", path: "/ott/prime-video", group: "OTT Platforms", icon: "💠" },
+            { label: "Disney+", path: "/ott/disney-plus", group: "OTT Platforms", icon: "✨" }
+          ];
           const seen = new Set(mbCats.map(c => c.path));
-          const mergedCats = [...mbCats, ...mlbdCats.filter(c => c?.path && !seen.has(c.path))];
+          const mergedCats = [
+            ...mbCats,
+            ...mlbdCats.filter(c => c?.path && !seen.has(c.path) && seen.add(c.path)),
+            ...cpCats.filter(c => c?.path && !seen.has(c.path) && seen.add(c.path)),
+            ...ottCats.filter(c => c?.path && !seen.has(c.path) && seen.add(c.path))
+          ];
           return {
             ok: true,
             categories: mergedCats,
+            supportedLanguages: cpRaw?.supportedLanguages || ["en", "hi", "bn", "ar", "fr", "id", "ur"],
             servers: mlbdRes.status === "fulfilled" ? mlbdRes.value?.servers || [] : []
           };
         }
@@ -2058,11 +2282,31 @@ app.all("/api/movie-api/*", async (req, res) => {
       return sendPreGzipped(req, res, out, hasCats ? "public, max-age=120, s-maxage=0, must-revalidate" : "no-store");
     }
 
-    if (legacy === "filter-options" && !query.toString()) {
+    if (legacy === "filter-options") {
       const out = await getSwrJsonCached(
-        "api:filter-options",
+        "api:filter-options:v2",
         { freshMs: 600000, staleMs: 1800000 },
-        () => handleMovieBoxRoute("filter-options", new URLSearchParams())
+        async () => {
+          const mbOpts = await handleMovieBoxRoute("filter-options", new URLSearchParams()).catch(() => ({ ok: true }));
+          const currentYear = new Date().getUTCFullYear();
+          const years = Array.from({ length: 20 }, (_, i) => String(currentYear - i));
+          const countries = [
+            "Bangladesh", "India", "United States", "South Korea", "Japan",
+            "China", "United Kingdom", "Turkey", "Thailand", "Indonesia", "France", "Spain"
+          ];
+          const sortOptions = [
+            { value: "latest", label: "Latest" },
+            { value: "popular", label: "Most Popular" },
+            { value: "rating", label: "Top Rated" }
+          ];
+          return {
+            ...mbOpts,
+            ok: true,
+            years: Array.isArray(mbOpts?.years) && mbOpts.years.length ? mbOpts.years : years,
+            countries: Array.isArray(mbOpts?.countries) && mbOpts.countries.length ? mbOpts.countries : countries,
+            sortOptions
+          };
+        }
       );
       return sendPreGzipped(req, res, out, "public, max-age=300, s-maxage=0, must-revalidate");
     }
@@ -2099,18 +2343,146 @@ app.all("/api/movie-api/*", async (req, res) => {
       return sendPreGzipped(req, res, out, "public, max-age=60, s-maxage=0, must-revalidate");
     }
 
-    if (legacy === "sports" && !query.toString()) {
+    if (legacy === "sports-leagues") {
       const out = await getSwrJsonCached(
-        "api:sports",
+        "api:sports-leagues",
+        { freshMs: 300000, staleMs: 1800000, isCacheable: d => Boolean(d?.ok && Array.isArray(d?.leagues)) },
+        async () => {
+          if (isCinePulseConfigured()) {
+            const cpRes = await fetchCinePulseApi("sports/leagues", {}, { timeoutMs: 10000 });
+            if (cpRes.ok && cpRes.data?.data?.list) {
+              return {
+                ok: true,
+                leagues: cpRes.data.data.list.map(l => ({
+                  id: String(l.id ?? "0"),
+                  name: String(l.localName || l.name || "All").trim() || "All"
+                }))
+              };
+            }
+          }
+          return {
+            ok: true,
+            leagues: [
+              { id: "0", name: "All" },
+              { id: "4663840386660596064", name: "Premier League" },
+              { id: "8879209637879380320", name: "LaLiga" },
+              { id: "4807955574736451936", name: "Serie A" },
+              { id: "1391412307422509408", name: "Champions League" }
+            ]
+          };
+        }
+      );
+      return sendPreGzipped(req, res, out, "public, max-age=120, s-maxage=0, must-revalidate");
+    }
+
+    if (legacy === "sports") {
+      const leagueId = String(query.get("leagueId") || "").trim();
+      const cacheKey = leagueId && leagueId !== "0" ? `api:sports:${leagueId}` : "api:sports";
+      const out = await getSwrJsonCached(
+        cacheKey,
         {
           freshMs: 20000,
           staleMs: 90000,
           isCacheable: d => Boolean(d?.ok && Array.isArray(d?.channels) && d.channels.length > 0)
         },
-        () => handleMovieBoxRoute("sports", new URLSearchParams())
+        async () => {
+          const [mbSports, cpMatches] = await Promise.allSettled([
+            !leagueId || leagueId === "0" ? handleMovieBoxRoute("sports", new URLSearchParams()) : Promise.resolve(null),
+            isCinePulseConfigured()
+              ? fetchCinePulseApi("sports/matches", leagueId && leagueId !== "0" ? { leagueId } : {}, { timeoutMs: 10000 })
+              : Promise.resolve(null)
+          ]);
+          const mbChannels = mbSports.status === "fulfilled" && Array.isArray(mbSports.value?.channels) ? mbSports.value.channels : [];
+          const cpList = cpMatches.status === "fulfilled" && Array.isArray(cpMatches.value?.data?.data?.list)
+            ? cpMatches.value.data.data.list
+            : [];
+          const normalizedCpMatches = cpList.map(m => {
+            const t1 = m.team1 || {};
+            const t2 = m.team2 || {};
+            const isLive = m.status === "MatchIng" || m.status === "Live" || Number(m.statusLive) === 2;
+            const rawPlayPath = String(m.playPath || "").trim();
+            const proxiedPlayPath = rawPlayPath && /^https?:\/\//i.test(rawPlayPath)
+              ? (/aisports\.mobi/i.test(rawPlayPath)
+                  ? `/api/sports-hls/live.m3u8?t=${encodeURIComponent(signMediaToken(rawPlayPath))}`
+                  : `/api/mlbd-hls.m3u8?t=${encodeURIComponent(signMediaToken(rawPlayPath))}`)
+              : rawPlayPath;
+            return {
+              id: String(m.id || ""),
+              name: `${t1.name || "Team 1"} vs ${t2.name || "Team 2"}`,
+              title: `${t1.name || "Team 1"} vs ${t2.name || "Team 2"}`,
+              league: String(m.league || m.matchRound || "Live Sports"),
+              leagueId: String(m.leagueId || ""),
+              sport: String(m.type || t1.type || "sports"),
+              status: String(m.status || ""),
+              timeDesc: String(m.timeDesc || ""),
+              startTime: m.startTime,
+              live: isLive,
+              quality: isLive ? "● LIVE" : (m.timeDesc || "MATCH"),
+              logo: t1.avatar ? `/api/moviebox-image/team1.png?t=${encodeURIComponent(signMediaToken(t1.avatar))}` : "",
+              team1: {
+                ...t1,
+                avatar: t1.avatar ? `/api/moviebox-image/team1.png?t=${encodeURIComponent(signMediaToken(t1.avatar))}` : ""
+              },
+              team2: {
+                ...t2,
+                avatar: t2.avatar ? `/api/moviebox-image/team2.png?t=${encodeURIComponent(signMediaToken(t2.avatar))}` : ""
+              },
+              url: proxiedPlayPath,
+              playPath: proxiedPlayPath,
+              playSource: Array.isArray(m.playSource) ? m.playSource : []
+            };
+          });
+          if (leagueId && leagueId !== "0") {
+            return { ok: true, channels: normalizedCpMatches, matches: normalizedCpMatches };
+          }
+          const seenIds = new Set(mbChannels.map(c => String(c.id || c.name || "")));
+          const merged = [
+            ...mbChannels.map(ch => {
+              const cpMatch = normalizedCpMatches.find(x => x.id && String(ch.id) === x.id);
+              return cpMatch ? { ...cpMatch, ...ch, team1: ch.team1 || cpMatch.team1, team2: ch.team2 || cpMatch.team2, playSource: cpMatch.playSource } : ch;
+            }),
+            ...normalizedCpMatches.filter(x => x.id && !seenIds.has(x.id))
+          ];
+          return { ok: true, channels: merged, matches: normalizedCpMatches };
+        }
       );
       const hasChannels = Array.isArray(out?.payload?.channels) && out.payload.channels.length > 0;
       return sendPreGzipped(req, res, out, hasChannels ? "public, max-age=20, s-maxage=0, must-revalidate" : "no-store");
+    }
+
+    if (legacy === "bottom-tabs" || legacy === "app-info") {
+      const out = await getSwrJsonCached(
+        `api:cp:${legacy}`,
+        { freshMs: 600000, staleMs: 3600000, isCacheable: d => Boolean(d?.ok) },
+        async () => {
+          if (isCinePulseConfigured()) {
+            const cpRes = await fetchCinePulseApi(legacy, query, { timeoutMs: 8000 });
+            if (cpRes.ok && cpRes.data) return cpRes.data;
+          }
+          return { ok: true, data: [] };
+        }
+      );
+      return sendPreGzipped(req, res, out, "public, max-age=300, s-maxage=0, must-revalidate");
+    }
+
+    if (legacy === "upcoming") {
+      const out = await getSwrJsonCached(
+        "api:upcoming",
+        { freshMs: 180000, staleMs: 900000, isCacheable: d => Boolean(d?.ok) },
+        async () => {
+          const [mbRes, cpRes] = await Promise.allSettled([
+            handleMovieBoxRoute("upcoming", query),
+            isCinePulseConfigured() ? fetchCinePulseApi("upcoming", query, { timeoutMs: 8000 }) : Promise.resolve(null)
+          ]);
+          const mbItems = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.items) ? mbRes.value.items : [];
+          const cpItems = cpRes.status === "fulfilled" && cpRes.value?.ok && cpRes.value?.data
+            ? (normalizeCinePulsePayload("upcoming", cpRes.value.data)?.items || [])
+            : [];
+          const combined = dedupeCatalogItems([...mbItems, ...cpItems]).map(compactCatalogCard);
+          return { ok: true, items: combined };
+        }
+      );
+      return sendPreGzipped(req, res, out, "public, max-age=120, s-maxage=0, must-revalidate");
     }
 
     if (legacy === "platform") {
@@ -2124,11 +2496,37 @@ app.all("/api/movie-api/*", async (req, res) => {
           isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
         },
         async () => {
-          const d = await handleMovieBoxRoute("platform", query);
-          if (d && Array.isArray(d.items)) {
-            d.items = sortCatalogNewestFirst(d.items.filter(x => x && !isNigerianContent(x))).map(compactCatalogCard);
-          }
-          return d;
+          const ottSlug = pName.toLowerCase().replace(/\+/g, "-plus").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+          const [mbRes, cpPlatRes, cpOttRes] = await Promise.allSettled([
+            handleMovieBoxRoute("platform", query),
+            isCinePulseConfigured()
+              ? fetchCinePulseApi("platform", new URLSearchParams({ platform: ottSlug, page: String(pPage) }), { timeoutMs: 10000 })
+              : Promise.resolve(null),
+            isCinePulseConfigured()
+              ? fetchCinePulseApi("catalog", new URLSearchParams({ category: `/ott/${ottSlug}`, page: String(pPage), source: "all" }), { timeoutMs: 10000 })
+              : Promise.resolve(null)
+          ]);
+          const mbItems = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.items) ? mbRes.value.items : [];
+          const cpPlatItems = cpPlatRes.status === "fulfilled" && cpPlatRes.value?.ok && cpPlatRes.value?.data
+            ? (normalizeCinePulsePayload("platform", cpPlatRes.value.data)?.items || [])
+            : [];
+          const cpOttItems = cpOttRes.status === "fulfilled" && cpOttRes.value?.ok && cpOttRes.value?.data
+            ? (normalizeCinePulsePayload("catalog", cpOttRes.value.data)?.items || [])
+            : [];
+          const merged = dedupeCatalogItems([...mbItems, ...cpPlatItems, ...cpOttItems])
+            .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x));
+          const ordered = sortCatalogNewestFirst(merged).map(compactCatalogCard);
+          const totalPages = Math.max(
+            Number(mbRes.status === "fulfilled" ? mbRes.value?.totalPages || mbRes.value?.maxPage || 1 : 1),
+            ordered.length >= 20 ? pPage + 1 : pPage
+          );
+          return {
+            ok: true,
+            platform: pName,
+            page: pPage,
+            totalPages,
+            items: ordered
+          };
         }
       );
       return sendPreGzipped(req, res, out, out?.payload?.items?.length ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
@@ -2200,6 +2598,39 @@ app.all("/api/movie-api/*", async (req, res) => {
     if (legacy === "catalog") {
       const category = String(query.get("category") || "/");
       const page = Math.max(1, Number(query.get("page")) || 1);
+      if (/^\/updates-24h\/?$/i.test(category)) {
+        const cpRes = isCinePulseConfigured()
+          ? await fetchCinePulseApi("updates-24h", new URLSearchParams({ source: query.get("source") || "all", lang: query.get("lang") || "en" }), { timeoutMs: 14000 })
+          : null;
+        const norm = cpRes?.ok && cpRes?.data ? normalizeCinePulsePayload("updates-24h", cpRes.data) : null;
+        const raw = [
+          ...(Array.isArray(norm?.movielinkbd?.items) ? norm.movielinkbd.items : []),
+          ...(Array.isArray(norm?.moviebox?.items) ? norm.moviebox.items : []),
+          ...(Array.isArray(mergedHomeCache?.payload?.mlbdLatest) ? mergedHomeCache.payload.mlbdLatest : [])
+        ];
+        const items = dedupeCatalogItems(raw).filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x)).map(compactCatalogCard);
+        const paged = paginateCatalogItems(items, page, CATALOG_PAGE_SIZE);
+        setApiNoEdgeCache(res, paged.items.length ? 30 : 0);
+        return res.json({ ok: true, category, heading: "Last 24h Updates", ...paged });
+      }
+      if (/^\/(?:ott|web)\//i.test(category) && isCinePulseConfigured()) {
+        const cpOut = await getSwrJsonCached(
+          `api:cp-catalog:${category.toLowerCase()}:${page}`,
+          { freshMs: 90000, staleMs: 420000, isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0) },
+          async () => {
+            const cpRes = await fetchCinePulseApi("catalog", new URLSearchParams({ category, page: String(page), source: query.get("source") || "all" }), { timeoutMs: 14000 });
+            if (cpRes.ok && cpRes.data) {
+              const norm = normalizeCinePulsePayload("catalog", cpRes.data);
+              const items = dedupeCatalogItems(norm.items || []).filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x)).map(compactCatalogCard);
+              return { ok: true, category, page, totalPages: items.length >= 20 ? page + 1 : page, hasMore: items.length >= 20, items };
+            }
+            return { ok: true, category, page, totalPages: page, hasMore: false, items: [] };
+          }
+        );
+        if (cpOut?.payload?.items?.length) {
+          return sendPreGzipped(req, res, cpOut, "public, max-age=30, s-maxage=0, must-revalidate");
+        }
+      }
       const extraQuery = ["channelId", "genre", "country", "year", "sort", "classify"].some(k => query.has(k));
       const normCat = category.toLowerCase().replace(/\/+$/, "") || "/";
       const cacheKey = `api:catalog:${normCat}:${page}`;
@@ -2211,13 +2642,43 @@ app.all("/api/movie-api/*", async (req, res) => {
           bypass: extraQuery,
           isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
         },
-        () => buildUnifiedCatalogPayload(category, page, query)
+        async () => {
+          const unified = await buildUnifiedCatalogPayload(category, page, query);
+          if ((!unified?.items || !unified.items.length) && isCinePulseConfigured()) {
+            const cpRes = await fetchCinePulseApi("catalog", new URLSearchParams({ category, page: String(page), source: "all" }), { timeoutMs: 12000 });
+            if (cpRes.ok && cpRes.data) {
+              const norm = normalizeCinePulsePayload("catalog", cpRes.data);
+              if (Array.isArray(norm.items) && norm.items.length) {
+                unified.items = dedupeCatalogItems(norm.items).filter(x => x && !isNigerianContent(x)).map(compactCatalogCard);
+              }
+            }
+          }
+          return unified;
+        }
       );
       const hasItems = Array.isArray(out?.payload?.items) && out.payload.items.length > 0;
       return sendPreGzipped(req, res, out, hasItems ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
     }
 
     let payload = await handleMovieBoxRoute(legacy, query);
+    if (
+      isCinePulseConfigured() &&
+      ["details", "captions", "related", "comments", "staff"].includes(legacy) &&
+      (!payload || payload.ok === false ||
+        (legacy === "details" && (!payload.detail || payload.detail?.hasResource === false)) ||
+        (legacy === "captions" && !(Array.isArray(payload.captions) && payload.captions.length) && !(Array.isArray(payload.subtitles) && payload.subtitles.length)) ||
+        (legacy === "related" && !(Array.isArray(payload.items) && payload.items.length)) ||
+        (legacy === "comments" && !(Array.isArray(payload.comments) && payload.comments.length) && !(Array.isArray(payload.items) && payload.items.length)) ||
+        (legacy === "staff" && !(Array.isArray(payload.items) && payload.items.length) && !payload.staff))
+    ) {
+      const cpRes = await fetchCinePulseApi(legacy, query, { timeoutMs: 12000 }).catch(() => null);
+      if (cpRes?.ok && cpRes.data) {
+        const normCp = normalizeCinePulsePayload(legacy, cpRes.data);
+        if (normCp && normCp.ok !== false) {
+          payload = normCp;
+        }
+      }
+    }
     if (payload && payload.ok === false && /^Unknown MovieBox API endpoint/i.test(payload.error || "")) {
       return res.status(404).json(payload);
     }
@@ -2258,6 +2719,32 @@ app.all("/api/movie-api/*", async (req, res) => {
                 backupFrom: "moviestreambd"
               });
               sourceCount = Array.isArray(payload?.sources) ? payload.sources.length : bSources.length;
+            }
+          }
+        } catch {}
+      }
+      if (sourceCount === 0 && isCinePulseConfigured()) {
+        try {
+          const cpStreamRes = await fetchCinePulseApi("stream", query, { timeoutMs: 12000 });
+          if (cpStreamRes.ok && cpStreamRes.data) {
+            const normCpStream = normalizeCinePulsePayload("stream", cpStreamRes.data);
+            const cpSources = Array.isArray(normCpStream?.sources)
+              ? normCpStream.sources
+              : Array.isArray(normCpStream?.stream?.sources)
+                ? normCpStream.stream.sources
+                : [];
+            if (cpSources.length) {
+              payload = await probeAndRankStreamPayload({
+                ...(payload && typeof payload === "object" ? payload : { ok: true }),
+                ok: true,
+                sources: cpSources,
+                subtitles: Array.isArray(payload?.subtitles) && payload.subtitles.length
+                  ? payload.subtitles
+                  : (normCpStream.subtitles || normCpStream.stream?.subtitles || []),
+                backupFrom: "cinepulse"
+              });
+              curSources = Array.isArray(payload?.sources) ? payload.sources : [];
+              sourceCount = curSources.length;
             }
           }
         } catch {}
@@ -3661,29 +4148,6 @@ const warmStartupCaches = () => {
     homeWarmPromise.then(() => {
       startPeriodicAutoSync();
       setTimeout(() => {
-        getSwrJsonCached(
-          "api:categories",
-          {
-            freshMs: 180000,
-            staleMs: 900000,
-            isCacheable: d => Boolean(d?.ok && Array.isArray(d?.categories) && d.categories.length > 0)
-          },
-          async () => {
-            const [mbRes, mlbdRes] = await Promise.allSettled([
-              handleMovieBoxRoute("categories", new URLSearchParams()),
-              getMlbdCategories()
-            ]);
-            const mbCats = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.categories) ? mbRes.value.categories : [];
-            const mlbdCats = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.categories) ? mlbdRes.value.categories : [];
-            const seen = new Set(mbCats.map(c => c.path));
-            return {
-              ok: true,
-              categories: [...mbCats, ...mlbdCats.filter(c => c?.path && !seen.has(c.path))],
-              servers: mlbdRes.status === "fulfilled" ? mlbdRes.value?.servers || [] : []
-            };
-          }
-        ).catch(() => {});
-        getSwrJsonCached("api:filter-options", { freshMs: 600000, staleMs: 1800000 }, () => handleMovieBoxRoute("filter-options", new URLSearchParams())).catch(() => {});
         getSwrJsonCached("api:hot-search:0", { freshMs: 120000, staleMs: 600000 }, () => handleMovieBoxRoute("hot-search", new URLSearchParams())).catch(() => {});
       }, 2500);
 

@@ -14,7 +14,17 @@
  const compact=v=>norm(v).replace(/[^a-z0-9\u0980-\u09ff]/g,"");
  const params=new URLSearchParams(location.search);
  const selected=params.get("category")||"", letter=(params.get("letter")||"").toUpperCase(), page=Math.max(1,Number(params.get("page"))||1), viewAllCats=params.get("view")==="categories";
+ const rankingParam=text(params.get("ranking")||"");
+ const yearParam=text(params.get("year")||"");
+ const countryParam=text(params.get("country")||"");
+ const sourceParam=text(params.get("source")||"");
+ const sortParam=text(params.get("sort")||"");
+ const catFilterParam=text(params.get("cat")||"");
+ const genreFilterParam=text(params.get("genre")||"");
+ const filterMode=params.get("filter")==="1"||Boolean(!selected&&!rankingParam&&(yearParam||countryParam||sourceParam||sortParam||catFilterParam||genreFilterParam));
+ const getApiLang=()=>{try{const v=String(localStorage.getItem("cv_api_lang_v1")||"en").trim().toLowerCase();return ["en","bn","hi","ar","fr","id","ur"].includes(v)?v:"en";}catch{return "en";}};
  const root=$("#catalogGrid"),status=$("#catalogStatus"),pager=$("#catalogPager"),nav=$("#catalogCategories"),az=$("#catalogAZ"),search=$("#catalogSearch"),heading=$("#catalogHeading");
+ const rankingsBar=$("#catalogRankingsBar");
  const allCatsPanel=$("#catalogAllCatsPanel"),allCatsToggle=$("#catalogAllCatsToggle");
  const pageSize=30;
  const CATS_CACHE_KEY="cv_categories_cache_v1", CATS_TTL=60*60*1000;
@@ -221,10 +231,31 @@
   "/collection/thriller-mystery":"Thriller & Mystery",
   "/adult18plus":"Midnight (18+)",
   "/midnight":"Midnight (18+)",
+  "/updates-24h":"Last 24h Updates",
+  "/ott/chorki":"Chorki Originals",
+  "/ott/bongo":"Bongo BD",
+  "/ott/hoichoi":"Hoichoi Originals",
+  "/ott/netflix":"Netflix",
+  "/ott/prime-video":"Prime Video",
+  "/ott/disney-plus":"Disney+",
+  "/ott/zee5":"Zee5",
+  "/ott/sonyliv":"SonyLIV",
   "/genre/adult":"Adult",
   "/genre/erotic":"Erotic",
   "/genre/hot":"Hot (18+)"
  };
+ const RANKING_PRESETS=[
+  {id:"top",label:"🏆 Top"},
+  {id:"trending",label:"🔥 Trending"},
+  {id:"movies",label:"🎬 Movies"},
+  {id:"hollywood",label:"🌍 Hollywood"},
+  {id:"action",label:"💥 Action"},
+  {id:"series",label:"📺 Series"},
+  {id:"anime",label:"🍥 Anime"},
+  {id:"animation",label:"🎨 Animation"},
+  {id:"kdrama",label:"🇰🇷 K-Drama"},
+  {id:"bollywood",label:"🎭 Bollywood"}
+ ];
  const bnCatLabels={
   "/":"সব রিলিজ",
   "/type/movies":"মুভি",
@@ -360,7 +391,22 @@
   }
   return '<article class="movie-card movie-api-card"><button class="movie-api-poster" type="button" data-path="'+esc(path)+'" data-title="'+esc(title)+'" '+(!path?"disabled":"")+' aria-label="Open '+esc(title)+'">'+(p?'<img '+loadAttr+' decoding="async" referrerpolicy="no-referrer" src="'+esc(p)+'"'+fbAttr+' alt="'+esc(title)+'" data-poster-img="1">':'<span class="movie-api-placeholder">MOVIESTREAM BD</span>')+'<span class="quality">'+esc(item.quality||item.typeBadge||"HD")+'</span>'+(b?'<span class="movie-api-language-badge">'+b+'</span>':"")+'<span class="overlay">▶<small>View details &amp; watch</small></span></button><div class="movie-info"><h3>'+esc(title)+'</h3><p>'+esc(item.language||item.country||item.typeBadge||"")+'</p></div></article>';
  }
- function link(extra){const p=new URLSearchParams();if(selected)p.set("category",selected);if(letter)p.set("letter",letter);if(search?.value.trim())p.set("q",search.value.trim());Object.entries(extra||{}).forEach(([k,v])=>{if(v)p.set(k,String(v));else p.delete(k)});return "catalog.html?"+p.toString();}
+ function link(extra){
+  const p=new URLSearchParams();
+  if(selected)p.set("category",selected);
+  if(rankingParam)p.set("ranking",rankingParam);
+  if(filterMode)p.set("filter","1");
+  if(sourceParam)p.set("source",sourceParam);
+  if(yearParam)p.set("year",yearParam);
+  if(countryParam)p.set("country",countryParam);
+  if(sortParam)p.set("sort",sortParam);
+  if(catFilterParam)p.set("cat",catFilterParam);
+  if(genreFilterParam)p.set("genre",genreFilterParam);
+  if(letter)p.set("letter",letter);
+  if(search?.value.trim())p.set("q",search.value.trim());
+  Object.entries(extra||{}).forEach(([k,v])=>{if(v)p.set(k,String(v));else p.delete(k)});
+  return "catalog.html?"+p.toString();
+ }
  function render(){
   if(!data)return;
   const q=norm(search?.value||"");
@@ -368,8 +414,8 @@
   const hasLocalSubFilter=Boolean(
    letter ||
    norm($("#catalogLanguageFilter")?.value||"") ||
-   norm($("#catalogTypeFilter")?.value||"") ||
-   norm($("#catalogGenreFilter")?.value||"") ||
+   (!filterMode && norm($("#catalogTypeFilter")?.value||"")) ||
+   (!filterMode && norm($("#catalogGenreFilter")?.value||"")) ||
    (q&&!keepSearchOrder)
   );
   const matched=all.filter(item=>!isNigerian(item)&&matches(item));
@@ -389,7 +435,14 @@
    : filtered.slice(start,start+effectivePageSize);
   root.innerHTML=items.map((item,idx)=>card(item,idx)).join("")||'<p class="muted">এই Category-তে কোনো title পাওয়া যায়নি। অন্য Category নির্বাচন করো।</p>';
   const c=(data.categories||[]).find(x=>[x.path,x.slug,x.label,x.name,x.title].some(v=>norm(v)===norm(selected)));
-  heading.textContent=selected?stripCatBrand(customLabels[selected]||c?.label||c?.name||c?.title||selected)||selected:"All Movies & Dramas A–Z";
+  if(rankingParam){
+   const rp=RANKING_PRESETS.find(r=>r.id===rankingParam);
+   heading.textContent=(rp?rp.label.replace(/^[^\p{L}\p{N}]+/u,"").trim():rankingParam.toUpperCase())+" Ranking";
+  }else if(filterMode){
+   heading.textContent="Filtered Catalog";
+  }else{
+   heading.textContent=selected?stripCatBrand(customLabels[selected]||c?.label||c?.name||c?.title||selected)||selected:"All Movies & Dramas A–Z";
+  }
   if(apiCatalogMode){
    if(hasLocalSubFilter){
     status.textContent="Page "+safePage+" of "+pages+" · Filtered "+items.length+" titles on this page";
@@ -425,7 +478,7 @@
  function renderAllCatsPanel(cats){
   if(!allCatsPanel)return;
   if(!cats.length){allCatsPanel.hidden=true;return;}
-  const groupsOrder=["Collections","Languages & Regions","Genres"];
+  const groupsOrder=["Collections","OTT Platforms","Languages & Regions","Genres"];
   const grouped=new Map();
   cats.forEach(c=>{
    const g=text(c.group)||"Collections";
@@ -449,7 +502,16 @@
   const shouldOpen=viewAllCats||allCatsToggle?.getAttribute("aria-expanded")==="true";
   setAllCatsOpen(shouldOpen);
  }
+ function renderRankingsBar(){
+  if(!rankingsBar)return;
+  rankingsBar.innerHTML=RANKING_PRESETS.map(r=>
+   '<a class="cv-ranking-chip '+(rankingParam===r.id?"active":"")+'" href="catalog.html?ranking='+encodeURIComponent(r.id)+'">'+esc(r.label)+'</a>'
+  ).join("")+
+  '<a class="cv-ranking-chip '+(selected==="/updates-24h"?"active":"")+'" href="catalog.html?category=%2Fupdates-24h">⚡ 24h Updates</a>'+
+  '<a class="cv-ranking-chip" href="reels.html">🎬 Reels</a>';
+ }
  function renderNav(){
+  renderRankingsBar();
   const cats=allApiCategories.length?allApiCategories:(Array.isArray(data?.categories)?data.categories:[]);
   const seen=new Set(),items=[];
   cats.forEach(c=>{
@@ -460,17 +522,40 @@
   });
   const topQuick=items.filter(c=>c.group!=="Genres");
   const quickList=topQuick.length?topQuick:items;
-  nav.innerHTML='<a class="catalog-chip '+(!selected?"active":"")+'" href="catalog.html">ALL A–Z</a>'+quickList.map(c=>'<a class="catalog-chip '+(norm(c.value)===norm(selected)?"active":"")+'" href="catalog.html?category='+encodeURIComponent(c.value)+'">'+esc(c.label)+'</a>').join("");
+  nav.innerHTML='<a class="catalog-chip '+(!selected&&!rankingParam&&!filterMode?"active":"")+'" href="catalog.html">ALL A–Z</a>'+quickList.map(c=>'<a class="catalog-chip '+(norm(c.value)===norm(selected)?"active":"")+'" href="catalog.html?category='+encodeURIComponent(c.value)+'">'+esc(c.label)+'</a>').join("");
   renderAllCatsPanel(cats);
   const letters="ABCDEFGHIJKLMNOPQRSTUVWXYZ#".split("");
   az.innerHTML=letters.map(l=>'<a class="catalog-letter '+(letter===l?"active":"")+'" href="'+esc(link({letter:l,page:1}))+'">'+l+'</a>').join("");
  }
  function applyFilterOptions(d){
   if(!d||d.ok!==true)return;
-  const fill=(id,values)=>{const el=$(id);if(!el)return;const current=el.value;el.length=1;[...new Set((Array.isArray(values)?values:[]).map(v=>typeof v==="string"?v:(v.label||v.name||v.value||v.title||"")).filter(Boolean))].forEach(v=>{const o=document.createElement("option");o.value=v;o.textContent=v;el.appendChild(o);});el.value=current;};
+  const fill=(id,values,fallbackVal="")=>{
+   const el=$(id);if(!el)return;
+   const current=el.value||fallbackVal;
+   el.length=1;
+   const seen=new Set();
+   (Array.isArray(values)?values:[]).forEach(v=>{
+    const val=typeof v==="string"?v:String(v?.value??v?.id??v?.code??v?.label??v?.name??v?.title??"");
+    const lbl=typeof v==="string"?v:String(v?.label??v?.name??v?.title??v?.value??val);
+    if(!val||seen.has(val))return;
+    seen.add(val);
+    const o=document.createElement("option");
+    o.value=val;o.textContent=lbl;
+    el.appendChild(o);
+   });
+   if(current)el.value=current;
+  };
   fill("#catalogLanguageFilter",d.languages||d.language||d.audioLanguages);
-  fill("#catalogTypeFilter",d.types||d.type||d.mediaTypes);
-  fill("#catalogGenreFilter",d.genres||d.genre);
+  fill("#catalogTypeFilter",d.types||d.type||d.mediaTypes,catFilterParam);
+  fill("#catalogGenreFilter",d.genres||d.genre,genreFilterParam);
+  fill("#catalogYearFilter",d.years||d.year,yearParam);
+  fill("#catalogCountryFilter",d.countries||d.country,countryParam);
+  if(Array.isArray(d.sortOptions)&&d.sortOptions.length){
+   fill("#catalogSortFilter",d.sortOptions,sortParam);
+  }else if(sortParam&&$("#catalogSortFilter")){
+   $("#catalogSortFilter").value=sortParam;
+  }
+  if(sourceParam&&$("#catalogSourceFilter"))$("#catalogSourceFilter").value=sourceParam;
  }
  async function loadFilterOptions(){
   const cached=readLocal(OPTS_CACHE_KEY,OPTS_TTL);
@@ -506,11 +591,13 @@
   });
   return [...unique.values()].filter(item=>!isNigerian(item)).map(item=>isHindi?({...item,_hindiCatalog:true}):item);
  };
- async function load(){
+  async function load(){
   const q=params.get("q")||"";
   if(search)search.value=q;
   apiCatalogMode=false;
   apiMeta=null;
+  const lang=getApiLang();
+  const langQs=lang&&lang!=="en"?"&lang="+encodeURIComponent(lang):"";
   try{
    const catsPromise=ensureCategories();
    if(q){
@@ -521,7 +608,7 @@
     try {
       if (localStorage.getItem("cv_family_safe_v1") === "1") safeQs = "&safe=1";
     } catch {}
-    const reqUrl="/api/movie-api/search?q="+encodeURIComponent(q)+"&page="+page+safeQs;
+    const reqUrl="/api/movie-api/search?q="+encodeURIComponent(q)+"&page="+page+safeQs+langQs;
     const pre=window.__cvCatalogPreload;
     let response,payload;
     if(pre&&pre.url===reqUrl&&pre.promise){
@@ -540,6 +627,40 @@
     all=[...unique.values()];
     apiSearchQuery=norm(q);
     if(!all.length)status.textContent="No matching movies or dramas found.";
+   }else if(rankingParam){
+    status.textContent="Loading "+rankingParam.toUpperCase()+" ranking…";
+    const reqUrl="/api/movie-api/ranking?list="+encodeURIComponent(rankingParam)+"&page="+Math.max(1,Math.min(1000,page))+(sourceParam?"&source="+encodeURIComponent(sourceParam):"")+langQs;
+    const pre=window.__cvCatalogPreload;
+    const rankPromise=(pre&&pre.url===reqUrl&&pre.promise)
+     ? pre.promise.then(d=>{window.__cvCatalogPreload=null;return {res:{ok:Boolean(d&&d.ok===true),status:200},data:d};})
+     : fetchJsonSafe(reqUrl,{headers:{Accept:"application/json"},cache:"default"});
+    const [{res:rr,data:rankPayload},cats]=await Promise.all([rankPromise,catsPromise]);
+    if(!rr.ok||rankPayload.ok!==true)throw new Error(rankPayload.error||"Ranking API unavailable");
+    data={categories:cats};
+    all=dedupeCatalogItems(rankPayload.items,false);
+    apiCatalogMode=true;
+    apiMeta=rankPayload;
+   }else if(filterMode){
+    status.textContent="Applying server filters…";
+    const fq=new URLSearchParams({page:String(Math.max(1,Math.min(1000,page)))});
+    if(sourceParam)fq.set("source",sourceParam);
+    if(catFilterParam)fq.set("cat",catFilterParam);
+    if(genreFilterParam)fq.set("genre",genreFilterParam);
+    if(yearParam)fq.set("year",yearParam);
+    if(countryParam)fq.set("country",countryParam);
+    if(sortParam)fq.set("sort",sortParam);
+    if(lang&&lang!=="en")fq.set("lang",lang);
+    const reqUrl="/api/movie-api/filter?"+fq.toString();
+    const pre=window.__cvCatalogPreload;
+    const filterPromise=(pre&&pre.url===reqUrl&&pre.promise)
+     ? pre.promise.then(d=>{window.__cvCatalogPreload=null;return {res:{ok:Boolean(d&&d.ok===true),status:200},data:d};})
+     : fetchJsonSafe(reqUrl,{headers:{Accept:"application/json"},cache:"default"});
+    const [{res:fr,data:filterPayload},cats]=await Promise.all([filterPromise,catsPromise]);
+    if(!fr.ok||filterPayload.ok!==true)throw new Error(filterPayload.error||"Filter API unavailable");
+    data={categories:cats};
+    all=dedupeCatalogItems(filterPayload.items,false);
+    apiCatalogMode=true;
+    apiMeta=filterPayload;
    }else{
     const customPaths={
      "cv:movie":"/type/movies",
@@ -554,7 +675,7 @@
     const directApiPath=!selected?"/all":(customPaths[selected]||(selected.startsWith("/")?selected:""));
     if(directApiPath){
      const safePageNum=Math.max(1,Math.min(1000,page));
-     const cacheKey=`${directApiPath.toLowerCase()}:${safePageNum}`;
+     const cacheKey=`${directApiPath.toLowerCase()}:${safePageNum}:${lang}`;
      const cachedPage=readCatalogCache(cacheKey);
      const cachedCats=allApiCategories.length?allApiCategories:(readLocal(CATS_CACHE_KEY,CATS_TTL)||[]);
      let paintedCached=false;
@@ -570,7 +691,7 @@
      }else{
       status.textContent="Loading "+(stripCatBrand(customLabels[selected]||selected)||"All Movies & Dramas")+" · Page "+page+"…";
      }
-     const reqUrl="/api/movie-api/catalog?category="+encodeURIComponent(directApiPath)+"&page="+safePageNum;
+     const reqUrl="/api/movie-api/catalog?category="+encodeURIComponent(directApiPath)+"&page="+safePageNum+langQs;
      const pre=window.__cvCatalogPreload;
      const catalogFetchPromise=(pre&&pre.url===reqUrl&&pre.promise)
       ? pre.promise.then(d=>{window.__cvCatalogPreload=null;return {res:{ok:Boolean(d&&d.ok===true),status:200},data:d};})
@@ -586,7 +707,7 @@
     }else{
      status.textContent="Loading Movie API catalog…";
      const [{res:response,data:payload},cats]=await Promise.all([
-      fetchJsonSafe("/api/movie-api/home",{headers:{Accept:"application/json"},cache:"default"}),
+      fetchJsonSafe("/api/movie-api/home"+(lang&&lang!=="en"?"?lang="+encodeURIComponent(lang):""),{headers:{Accept:"application/json"},cache:"default"}),
       catsPromise
      ]);
      if(!response.ok||payload.ok!==true)throw new Error(payload.error||"Movie API unavailable");
@@ -596,7 +717,7 @@
      const category=(data.categories||[]).find(x=>[x.path,x.slug,x.label,x.name,x.title].some(v=>norm(v)===norm(selected)));
      const apiPath=text(category?.path)||"/all";
      if(apiPath&&(apiPath!=="/"||selected==="/")){
-      const {res:cr,data:pagePayload}=await fetchJsonSafe("/api/movie-api/catalog?category="+encodeURIComponent(apiPath)+"&page="+Math.max(1,Math.min(1000,page)),{headers:{Accept:"application/json"},cache:"default"});
+      const {res:cr,data:pagePayload}=await fetchJsonSafe("/api/movie-api/catalog?category="+encodeURIComponent(apiPath)+"&page="+Math.max(1,Math.min(1000,page))+langQs,{headers:{Accept:"application/json"},cache:"default"});
       if(!cr.ok||pagePayload.ok!==true)throw new Error(pagePayload.error||"Movie Catalog API unavailable");
       all=dedupeCatalogItems(pagePayload.items,apiPath==="/language/hindi-dubbed");
       apiCatalogMode=true;
@@ -648,6 +769,25 @@
   });
   window.addEventListener("cv:search-history-change",renderCatalogHistory);
   if(params.get("q"))saveSearchHistory(params.get("q"));
+  const applyServerFilter=()=>{
+   const p=new URLSearchParams({filter:"1",page:"1"});
+   const src=$("#catalogSourceFilter")?.value||"";
+   const typ=$("#catalogTypeFilter")?.value||"";
+   const gen=$("#catalogGenreFilter")?.value||"";
+   const yr=$("#catalogYearFilter")?.value||"";
+   const ctry=$("#catalogCountryFilter")?.value||"";
+   const srt=$("#catalogSortFilter")?.value||"";
+   if(src)p.set("source",src);
+   if(typ)p.set("cat",typ);
+   if(gen)p.set("genre",gen);
+   if(yr)p.set("year",yr);
+   if(ctry)p.set("country",ctry);
+   if(srt)p.set("sort",srt);
+   location.href="catalog.html?"+p.toString();
+  };
+  $("#catalogServerFilterBtn")?.addEventListener("click",applyServerFilter);
+  ["#catalogSourceFilter","#catalogYearFilter","#catalogCountryFilter","#catalogSortFilter"].forEach(id=>$(id)?.addEventListener("change",applyServerFilter));
+  window.addEventListener("cv:lang-change",load);
   search?.addEventListener("keydown",e=>{if(e.key==="Enter"){saveSearchHistory(search.value);location.href=link({page:1});}});
   $("#catalogSearchButton")?.addEventListener("click",()=>{saveSearchHistory(search?.value);location.href=link({page:1});});
   allCatsToggle?.addEventListener("click",()=>{const isOpen=allCatsToggle.getAttribute("aria-expanded")==="true";setAllCatsOpen(!isOpen);});

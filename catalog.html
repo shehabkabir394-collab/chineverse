@@ -20,12 +20,20 @@
   <script>
     (function(){
       try{
-        var p=new URLSearchParams(location.search),q=p.get("q")||"",sel=p.get("category")||"",pg=Math.max(1,Math.min(1000,Number(p.get("page"))||1)),url="";
-        if(q){url="/api/movie-api/search?q="+encodeURIComponent(q)+"&page="+pg+(localStorage.getItem("cv_family_safe_v1")==="1"?"&safe=1":"");}
-        else{
+        var p=new URLSearchParams(location.search),q=p.get("q")||"",sel=p.get("category")||"",ranking=p.get("ranking")||"",pg=Math.max(1,Math.min(1000,Number(p.get("page"))||1)),url="";
+        var lang="en";try{lang=localStorage.getItem("cv_api_lang_v1")||"en";}catch(e){}
+        var langQs=lang&&lang!=="en"?"&lang="+encodeURIComponent(lang):"";
+        if(q){url="/api/movie-api/search?q="+encodeURIComponent(q)+"&page="+pg+(localStorage.getItem("cv_family_safe_v1")==="1"?"&safe=1":"")+langQs;}
+        else if(ranking){url="/api/movie-api/ranking?list="+encodeURIComponent(ranking)+"&page="+pg+(p.get("source")?"&source="+encodeURIComponent(p.get("source")):"")+langQs;}
+        else if(p.get("filter")==="1"||p.get("year")||p.get("country")||p.get("source")||p.get("sort")){
+          var fq=new URLSearchParams({page:String(pg)});
+          ["source","cat","genre","year","country","sort"].forEach(function(k){if(p.get(k))fq.set(k,p.get(k));});
+          if(lang&&lang!=="en")fq.set("lang",lang);
+          url="/api/movie-api/filter?"+fq.toString();
+        }else{
           var m={"cv:movie":"/type/movies","cv:anime":"/anime","cv:drama":"/drama","cv:kdrama":"/language/korean","cv:cdrama":"/language/chinese","cv:south":"/southIndian","cv:bollywood":"/bollywood","cv:hollywood":"/language/english"};
           var cat=!sel?"/all":(m[sel]||(sel.charAt(0)==="/"?sel:""));
-          if(cat)url="/api/movie-api/catalog?category="+encodeURIComponent(cat)+"&page="+pg;
+          if(cat)url="/api/movie-api/catalog?category="+encodeURIComponent(cat)+"&page="+pg+langQs;
         }
         if(url)window.__cvCatalogPreload={url:url,promise:fetch(url,{headers:{Accept:"application/json"}}).then(function(r){return r.json();}).catch(function(){return null;})};
       }catch(e){}
@@ -36,11 +44,11 @@
   <link rel="stylesheet" href="css/movie-api-catalog.css?v=20261124-90hz-4">
   <link rel="stylesheet" href="css/cineverse-app-redesign.css?v=20261128-speed-1">
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
-  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261129-live-6">
+  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261130-cp-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
-  <script defer src="js/movie-api-catalog.js?v=20261129-live-6"></script>
+  <script defer src="js/movie-api-catalog.js?v=20261130-cp-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261128-speed-1"></script>
-  <script defer src="js/movie-api-account.js?v=20261125-ui-3"></script>
+  <script defer src="js/movie-api-account.js?v=20261130-cp-1"></script>
   <script>
     window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VK18GBQVWP');
     window.addEventListener('load',function(){setTimeout(function(){var s=document.createElement('script');s.async=true;s.src='https://www.googletagmanager.com/gtag/js?id=G-VK18GBQVWP';document.head.appendChild(s);},1200);},{once:true});
@@ -92,14 +100,29 @@
         <button id="catalogAllCatsToggle" class="cv-all-cats-toggle" type="button" aria-expanded="false" aria-controls="catalogAllCatsPanel">All Categories ▾</button>
       </div>
       <div id="catalogAllCatsPanel" class="cv-all-cats-panel" hidden></div>
+      <div id="catalogRankingsBar" class="cv-ranking-strip" aria-label="Rankings and Quick Feeds"></div>
       <nav id="catalogCategories" class="catalog-category-nav" aria-label="Movie categories"><a class="catalog-chip active" href="catalog.html">ALL A–Z</a></nav>
       <div class="catalog-nav-title">BROWSE A–Z</div>
       <nav id="catalogAZ" class="catalog-az-nav" aria-label="Browse titles alphabetically"></nav>
       <div class="movie-api-tools" style="display:flex;flex-wrap:wrap;gap:10px;margin:14px 0">
+        <select id="catalogSourceFilter" class="cv-select" aria-label="Filter source">
+          <option value="">All Sources</option>
+          <option value="moviebox">MovieBox</option>
+          <option value="movielinkbd">MovieLinkBD</option>
+        </select>
         <select id="catalogLanguageFilter" class="cv-select" aria-label="Filter language"><option value="">All languages</option></select>
         <select id="catalogTypeFilter" class="cv-select" aria-label="Filter type"><option value="">All types</option></select>
         <select id="catalogGenreFilter" class="cv-select" aria-label="Filter genre"><option value="">All genres</option></select>
+        <select id="catalogYearFilter" class="cv-select" aria-label="Filter year"><option value="">All years</option></select>
+        <select id="catalogCountryFilter" class="cv-select" aria-label="Filter country"><option value="">All countries</option></select>
+        <select id="catalogSortFilter" class="cv-select" aria-label="Sort order">
+          <option value="">Default Sort</option>
+          <option value="latest">Latest</option>
+          <option value="popular">Most Popular</option>
+          <option value="rating">Top Rated</option>
+        </select>
         <input id="catalogSearch" type="search" placeholder="Filter current catalog…" aria-label="Filter titles" style="flex:1 1 200px;min-height:44px;padding:0 14px;border-radius:10px;border:1px solid var(--cv-border-strong);background:var(--cv-surface);color:#fff">
+        <button id="catalogServerFilterBtn" class="cv-action-btn" type="button">Apply Server Filter</button>
         <button id="catalogSearchButton" class="cv-action-btn" type="button" style="background:var(--cv-accent-grad);border-color:rgba(252,165,165,.45)">Filter</button>
       </div>
       <div id="catalogSearchHistory" class="cv-catalog-history-bar" hidden></div>

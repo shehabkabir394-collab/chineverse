@@ -18,11 +18,9 @@
   <script>
     (function(){
       try{
-        var p=new URLSearchParams(location.search),name=(p.get("name")||"").trim(),pg=Math.max(1,Number(p.get("page"))||1);
-        if(name){
-          var url="/api/movie-api/platform?name="+encodeURIComponent(name)+"&page="+pg;
-          window.__cvPlatformPreload={url:url,promise:fetch(url,{headers:{Accept:"application/json"}}).then(function(r){return r.json();}).catch(function(){return null;})};
-        }
+        var p=new URLSearchParams(location.search),name=(p.get("name")||"Netflix").trim(),pg=Math.max(1,Number(p.get("page"))||1);
+        var url="/api/movie-api/platform?name="+encodeURIComponent(name)+"&page="+pg;
+        window.__cvPlatformPreload={url:url,promise:fetch(url,{headers:{Accept:"application/json"}}).then(function(r){return r.json();}).catch(function(){return null;})};
       }catch(e){}
     })();
   </script>
@@ -32,11 +30,11 @@
   <link rel="stylesheet" href="css/platform-explorer.css?v=20261124-90hz-3">
   <link rel="stylesheet" href="css/cineverse-app-redesign.css?v=20261128-speed-1">
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
-  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261127-fast-2">
+  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261130-cp-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
-  <script defer src="js/movie-api-platform.js?v=20261127-fast-2"></script>
+  <script defer src="js/movie-api-platform.js?v=20261130-cp-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261128-speed-1"></script>
-  <script defer src="js/movie-api-account.js?v=20261125-ui-3"></script>
+  <script defer src="js/movie-api-account.js?v=20261130-cp-1"></script>
   <script>
     window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VK18GBQVWP');
     window.addEventListener('load',function(){setTimeout(function(){var s=document.createElement('script');s.async=true;s.src='https://www.googletagmanager.com/gtag/js?id=G-VK18GBQVWP';document.head.appendChild(s);},1200);},{once:true});
@@ -95,6 +93,7 @@
           </div>
           <a class="cv-action-btn" href="./">← Home</a>
         </div>
+        <div id="platformQuickBar" class="cv-platform-quick-bar" aria-label="Streaming platforms"></div>
         <div id="platformStatus" class="cv-status-banner" aria-live="polite">Loading titles…</div>
         <div id="platformGrid" class="grid"></div>
         <nav id="platformPager" class="catalog-pagination" aria-label="Platform pages"></nav>

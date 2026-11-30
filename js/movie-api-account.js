@@ -12,6 +12,23 @@
   const FAMILY_SAFE_KEY = "cv_family_safe_v1";
   const PLAYBACK_MODE_KEY = "cv_playback_quality_mode_v1";
   const SCROLL_PROGRESS_KEY = "cv_scroll_progress_v1";
+  const API_LANG_KEY = "cv_api_lang_v1";
+  const LANG_LABELS = { en: "English", bn: "বাংলা", hi: "हिन्दी", ar: "العربية", fr: "Français", id: "Indonesia", ur: "اردو" };
+
+  function getApiLang() {
+    try {
+      const v = String(localStorage.getItem(API_LANG_KEY) || "en").trim().toLowerCase();
+      return LANG_LABELS[v] ? v : "en";
+    } catch {
+      return "en";
+    }
+  }
+  function setApiLang(lang) {
+    const clean = LANG_LABELS[String(lang || "").toLowerCase()] ? String(lang).toLowerCase() : "en";
+    try { localStorage.setItem(API_LANG_KEY, clean); } catch {}
+    window.dispatchEvent(new CustomEvent("cv:lang-change", { detail: { lang: clean } }));
+    return clean;
+  }
 
   const SCROLL_PROGRESS_THEMES = {
     crimson: {
@@ -368,6 +385,7 @@
 
     if (meViewMode === "settings") {
       const cfg = loadScrollProgressConfig();
+      const curLang = getApiLang();
       content.innerHTML = `
         <div class="cv-me-subhead">
           <button type="button" class="cv-me-back-btn" data-me-view="hub">‹ Settings</button>
@@ -377,7 +395,13 @@
             <span class="cv-me-row-left">
               <span>App Language</span>
             </span>
-            <span class="cv-me-row-right"><span>English</span></span>
+            <span class="cv-me-row-right">
+              <select id="cvMeLangSelect" class="cv-lang-select" aria-label="App Content Language">
+                ${Object.entries(LANG_LABELS)
+                  .map(([code, lbl]) => `<option value="${code}" ${curLang === code ? "selected" : ""}>${esc(lbl)} (${code.toUpperCase()})</option>`)
+                  .join("")}
+              </select>
+            </span>
           </div>
           <div class="cv-me-hub-row cv-me-switch-row" style="flex-direction:column;align-items:stretch;gap:10px;padding:14px 16px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
@@ -535,14 +559,22 @@
           </div>
         </div>
       `;
-      fetch("/api/movie-api/status")
-        .then(r => r.json())
-        .then(d => {
+      Promise.allSettled([
+        fetch("/api/movie-api/status").then(r => r.json()),
+        fetch("/api/movie-api/app-info").then(r => r.json())
+      ])
+        .then(([statusRes, infoRes]) => {
           const box = $("#cvUpdateStatusBox");
-          if (box) {
-            box.innerHTML = `<b>MovieStream BD v1.0 · Up to date ✓</b>
-              <p>MovieStreamBD &amp; MovieBox upstreams active (${esc(d?.provider || "Live Cinema Network")}).</p>`;
-          }
+          if (!box) return;
+          const d = statusRes.status === "fulfilled" ? statusRes.value : {};
+          const info = infoRes.status === "fulfilled" ? infoRes.value?.data || infoRes.value : {};
+          const ver = info?.versionName || info?.version || info?.latestVersion || "v1.0";
+          const dlUrl = info?.downloadUrl || info?.apkUrl || info?.url || "";
+          const safeDl = /^https?:\/\//i.test(String(dlUrl || "")) ? dlUrl : "";
+          const cpActive = d?.cinepulseConfigured ? "CinePulse Active" : "Standard";
+          box.innerHTML = `<b>MovieStream BD ${esc(String(ver))} · Up to date ✓</b>
+            <p>${esc(cpActive)} · ${esc(d?.provider || "Live Cinema Network")}${d?.activeMlbdMirror ? ` · Mirror active` : ""}.</p>
+            ${safeDl ? `<p style="margin-top:6px"><a class="cv-util-pill" href="${esc(safeDl)}" target="_blank" rel="noopener">Download Companion APK ›</a></p>` : ""}`;
         })
         .catch(() => {
           const box = $("#cvUpdateStatusBox");
@@ -617,7 +649,7 @@
             ${gearSvg}
             <span>Settings</span>
           </span>
-          <span class="cv-me-row-right"><span>English</span><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span>${esc(LANG_LABELS[getApiLang()] || "English")}</span><span class="cv-me-chevron">›</span></span>
         </button>
 
         <div class="cv-me-hub-row cv-me-switch-row">
@@ -797,6 +829,14 @@
             await deferredPrompt.userChoice;
           } catch {}
           deferredPrompt = null;
+          renderMeContent();
+        }
+      });
+
+      modal.addEventListener("change", e => {
+        if (e.target?.id === "cvMeLangSelect") {
+          const next = setApiLang(e.target.value);
+          showToast(`Content language: ${LANG_LABELS[next] || next.toUpperCase()}`);
           renderMeContent();
         }
       });

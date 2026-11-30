@@ -22,12 +22,12 @@
   <link rel="stylesheet" href="css/cineverse-app-redesign.css?v=20261128-speed-1">
   <link rel="stylesheet" href="css/live-sports.css?v=20261124-90hz-4">
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
-  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261127-fast-2">
+  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261130-cp-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
   <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js"></script>
-  <script defer src="js/live-sports.js?v=20261128-speed-1"></script>
+  <script defer src="js/live-sports.js?v=20261130-cp-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261128-speed-1"></script>
-  <script defer src="js/movie-api-account.js?v=20261125-ui-3"></script>
+  <script defer src="js/movie-api-account.js?v=20261130-cp-1"></script>
   <script>
     window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VK18GBQVWP');
     window.addEventListener('load',function(){setTimeout(function(){var s=document.createElement('script');s.async=true;s.src='https://www.googletagmanager.com/gtag/js?id=G-VK18GBQVWP';document.head.appendChild(s);},1200);},{once:true});
@@ -72,6 +72,7 @@
     <a class="cv-nav-tab" href="catalog.html?category=%2Ftype%2Fseries">TV Show</a>
     <a class="cv-nav-tab" href="catalog.html?category=%2Fanime">Anime</a>
     <a class="cv-nav-tab" href="catalog.html?category=%2Flanguage%2Fkorean">K-Drama</a>
+    <a class="cv-nav-tab" href="reels.html">Reels</a>
     <a class="cv-nav-tab active" href="sports.html" aria-current="page">Live Sports</a>
   </nav>
 
@@ -84,10 +85,13 @@
       <button id="sportsRefresh" class="cv-action-btn" type="button">↻ Refresh</button>
     </div>
 
+    <div id="sportsLeaguesBar" class="cv-sports-leagues-bar" aria-label="Sports leagues filter"></div>
+
     <div id="sportsStatus" class="sports-status" role="status">Loading…</div>
 
     <section id="sportsPlayerBox" class="sports-player-box" hidden>
       <div id="sportsPlayerTitle" class="sports-player-title"></div>
+      <div id="sportsChannelBar" class="cv-sports-channel-bar" hidden></div>
       <video id="sportsVideo" controls playsinline preload="none"></video>
     </section>
 

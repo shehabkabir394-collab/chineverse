@@ -35,15 +35,15 @@
   <link rel="preconnect" href="https://img.movielinkapp.com" crossorigin>
   <script id="cvHomeBootstrap"></script>
   <script>
-    window.__cvHomePreload=(function(){try{if(window.__CV_INITIAL_HOME__)return Promise.resolve(window.__CV_INITIAL_HOME__);return fetch("/api/movie-api/home",{headers:{Accept:"application/json"},cache:"no-store"}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
+    window.__cvHomePreload=(function(){try{if(window.__CV_INITIAL_HOME__)return Promise.resolve(window.__CV_INITIAL_HOME__);var l="";try{l=localStorage.getItem("cv_api_lang_v1")||"";}catch(e){}var qs=(l&&l!=="en")?("?lang="+encodeURIComponent(l)):"";return fetch("/api/movie-api/home"+qs,{headers:{Accept:"application/json"},cache:"no-store"}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
   </script>
   <link rel="stylesheet" href="css/cineverse-app-redesign.css?v=20261128-speed-1">
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
-  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261129-live-6">
+  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261130-cp-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
-  <script defer src="js/movie-api-home.js?v=20261129-live-9"></script>
+  <script defer src="js/movie-api-home.js?v=20261130-cp-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261128-speed-1"></script>
-  <script defer src="js/movie-api-account.js?v=20261125-ui-3"></script>
+  <script defer src="js/movie-api-account.js?v=20261130-cp-1"></script>
   <script>
     window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VK18GBQVWP');
     window.addEventListener('load',function(){setTimeout(function(){var s=document.createElement('script');s.async=true;s.src='https://www.googletagmanager.com/gtag/js?id=G-VK18GBQVWP';document.head.appendChild(s);},1200);},{once:true});
@@ -78,6 +78,8 @@
         <button type="button" class="cv-nav-tab" data-home-tab="/southIndian">SOUTH INDIAN</button>
         <span class="cv-nav-sep" aria-hidden="true"></span>
         <button type="button" class="cv-nav-tab" data-home-tab="/anime">ANIME</button>
+        <span class="cv-nav-sep" aria-hidden="true"></span>
+        <a class="cv-nav-tab" href="reels.html">REELS</a>
         <span class="cv-nav-sep" aria-hidden="true"></span>
         <button type="button" class="cv-nav-tab cv-more-trigger" data-more-trigger aria-expanded="false" aria-haspopup="menu" aria-controls="cvMoreDropdown">
           <span>MORE</span>
@@ -116,6 +118,7 @@
     <button type="button" class="cv-nav-tab" data-home-tab="/language/korean">K-DRAMA</button>
     <button type="button" class="cv-nav-tab" data-home-tab="/southIndian">SOUTH INDIAN</button>
     <button type="button" class="cv-nav-tab" data-home-tab="/anime">ANIME</button>
+    <a class="cv-nav-tab" href="reels.html">REELS</a>
     <button type="button" class="cv-nav-tab cv-more-trigger" data-more-trigger aria-expanded="false" aria-haspopup="menu" aria-controls="cvMoreDropdown">
       <span>MORE</span>
       <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 10l5 5 5-5z"/></svg>
@@ -123,7 +126,18 @@
   </nav>
 
   <div id="cvMoreDropdown" class="cv-more-dropdown" role="menu" aria-label="More categories" hidden>
-    <div class="cv-more-dropdown-head">All Collections, Languages &amp; Genres</div>
+    <div class="cv-more-dropdown-head" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <span>All Collections, Languages &amp; Genres</span>
+      <select id="cvHomeLangSelect" class="cv-lang-select" aria-label="Content Language">
+        <option value="en">Lang: EN</option>
+        <option value="bn">বাংলা (BN)</option>
+        <option value="hi">हिन्दी (HI)</option>
+        <option value="ar">العربية (AR)</option>
+        <option value="fr">FR</option>
+        <option value="id">ID</option>
+        <option value="ur">UR</option>
+      </select>
+    </div>
     <div id="cvMoreDropdownBody">
       <div class="cv-more-dropdown-grid">
         <a class="cv-more-item" role="menuitem" href="catalog.html?category=%2Flanguage%2Fbangla">Bangla</a>
@@ -151,6 +165,9 @@
       </div>
     </div>
     <div class="cv-more-dropdown-foot">
+      <a class="cv-more-foot-link" role="menuitem" href="reels.html">🎬 Reels &amp; ShortTV</a>
+      <a class="cv-more-foot-link" role="menuitem" href="catalog.html?category=%2Fupdates-24h">⚡ 24h Updates</a>
+      <a class="cv-more-foot-link" role="menuitem" href="catalog.html?ranking=top">🏆 Rankings</a>
       <a class="cv-more-foot-link" role="menuitem" href="sports.html">Live Sports</a>
       <a class="cv-more-foot-link" role="menuitem" href="saved.html">My List</a>
       <button type="button" class="cv-more-foot-link" data-open-request-modal role="menuitem" style="background:none;border:0;cursor:pointer">Request Movie</button>
@@ -166,6 +183,10 @@
     <section id="cvPlatformsSection" class="cv-section cv-platforms-strip-section" aria-label="Streaming platforms" hidden></section>
 
     <section id="cvLiveSportsSection" class="cv-section cv-live-sports-section" aria-label="Live Sports" hidden></section>
+
+    <section id="cvReelsSection" class="cv-section cv-reels-strip-section" aria-label="Trailer Reels &amp; ShortTV" hidden></section>
+
+    <section id="cvUpdates24hSection" class="cv-section" aria-label="Last 24h Updates" hidden></section>
 
     <section id="cvCategorySection" class="cv-section cv-explorer-section" aria-label="Explore Categories">
       <div class="cv-section-header">
@@ -191,6 +212,9 @@
   <footer class="cv-footer">
     <span>MovieStream BD · Discover movies, dramas &amp; live sports.</span>
     <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+      <a href="reels.html">Reels</a>
+      <a href="catalog.html?ranking=top">Rankings</a>
+      <a href="catalog.html?category=%2Fupdates-24h">24h Updates</a>
       <a href="catalog.html">Catalog</a>
       <a href="sports.html">Live Sports</a>
       <a href="saved.html">My List</a>
