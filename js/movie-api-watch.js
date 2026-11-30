@@ -1654,7 +1654,7 @@
       return;
     }
 
-    if (!/^\/(?:mb|mlbd|movie|series|drama|anime)\/[a-zA-Z0-9_./-]{1,300}$/i.test(path)) {
+    if (!/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[a-zA-Z0-9_./-]{1,300}$/i.test(path)) {
       statusEl.textContent = "Invalid title URL. Returning to home or select another title.";
       return;
     }

@@ -31,6 +31,7 @@ import {
   getMlbdCategories,
   getMlbdComHomeFeed,
   getMlbdDetails,
+  getMlbdFilteredCatalog,
   getMlbdHomeFeed,
   getMlbdServerHealth,
   getMlbdStream,
@@ -2026,25 +2027,43 @@ app.all("/api/movie-api/*", async (req, res) => {
       const reqLang = String(query.get("lang") || "").trim().toLowerCase();
       const reqSource = String(query.get("source") || "").trim().toLowerCase();
       if ((reqLang && reqLang !== "en") || (reqSource && reqSource !== "all")) {
+        let cpPayload = null;
         if (isCinePulseConfigured()) {
           const cpOut = await getSwrJsonCached(
             `api:cp-home:${reqSource || "all"}:${reqLang || "en"}`,
-            { freshMs: 60000, staleMs: 300000, isCacheable: d => Boolean(d?.ok) },
+            {
+              freshMs: 60000,
+              staleMs: 300000,
+              isCacheable: d => Boolean(
+                d?.ok &&
+                (reqSource === "movielinkbd"
+                  ? (d.mlbdSections?.length || d.mlbdLatest?.length)
+                  : reqSource === "moviebox"
+                    ? (d.sections?.length || d.trending?.length)
+                    : (d.sections?.length || d.mlbdSections?.length))
+              )
+            },
             async () => {
               const cpRes = await fetchCinePulseApi("home", query, { timeoutMs: 14000 });
               if (cpRes.ok && cpRes.data) {
                 const norm = normalizeCinePulsePayload("home", cpRes.data);
                 const mb = norm.moviebox || {};
                 const ml = norm.movielinkbd || {};
-                const sections = [
-                  ...(mb.sections || []),
-                  ...(mb.shelves || []),
-                  ...(norm.sections || [])
-                ].filter(s => Array.isArray(s?.items) && s.items.length > 0);
-                const mlbdSections = (ml.sections || []).filter(s => Array.isArray(s?.items) && s.items.length > 0);
+                const sections = reqSource === "movielinkbd"
+                  ? []
+                  : [
+                      ...(mb.sections || []),
+                      ...(mb.shelves || []),
+                      ...(norm.sections || [])
+                    ].filter(s => Array.isArray(s?.items) && s.items.length > 0 && (reqSource !== "moviebox" || s.source !== "movielinkbd"));
+                const mlbdSections = reqSource === "moviebox"
+                  ? []
+                  : (ml.sections || norm.mlbdSections || []).filter(s => Array.isArray(s?.items) && s.items.length > 0);
                 const banners = [...(mb.heroSlideshow || []), ...(norm.banners || [])];
-                const mlLatest = [...(ml.latestUploads || []), ...(ml.items || [])];
-                const trending = [...(mb.trending || []), ...(norm.trending || [])];
+                const mlLatest = reqSource === "moviebox" ? [] : [...(ml.latestUploads || []), ...(ml.items || [])];
+                const trending = reqSource === "movielinkbd"
+                  ? [...(ml.trending || []), ...(norm.trending || []).filter(x => x?.source === "movielinkbd")]
+                  : [...(mb.trending || []), ...(norm.trending || [])];
                 return {
                   ...norm,
                   ok: true,
@@ -2053,16 +2072,64 @@ app.all("/api/movie-api/*", async (req, res) => {
                   mlbdSections,
                   trending,
                   mlbdLatest: mlLatest,
-                  mlbdBangla: Array.isArray(ml.bangla) ? ml.bangla : [],
-                  recentlyUploaded: [...mlLatest, ...trending, ...(sections[0]?.items || [])].slice(0, 20)
+                  mlbdBangla: reqSource === "moviebox" ? [] : (Array.isArray(ml.bangla) ? ml.bangla : []),
+                  recentlyUploaded: [...mlLatest, ...trending, ...(sections[0]?.items || []), ...(mlbdSections[0]?.items || [])].slice(0, 20)
                 };
               }
               return null;
             }
           ).catch(() => null);
-          if (cpOut?.payload?.ok) {
-            return sendPreGzipped(req, res, cpOut, "public, max-age=30, s-maxage=0, must-revalidate");
+          cpPayload = cpOut?.payload?.ok ? cpOut.payload : null;
+        }
+
+        const needsMlbdHydration = reqSource !== "moviebox" && (!cpPayload || (!cpPayload.mlbdSections?.length && !cpPayload.mlbdLatest?.length));
+        if (needsMlbdHydration) {
+          if (reqSource === "movielinkbd") {
+            const [mlFeedRes, mlBanglaRes] = await Promise.allSettled([
+              getMlbdHomeFeed(),
+              getMlbdCatalog({ path: "/language/bangla", page: 1 })
+            ]);
+            const mlFeed = mlFeedRes.status === "fulfilled" && mlFeedRes.value?.ok ? mlFeedRes.value : null;
+            const mlBangla = mlBanglaRes.status === "fulfilled" && Array.isArray(mlBanglaRes.value?.items) ? mlBanglaRes.value.items : [];
+            if (mlFeed) {
+              const mlOut = {
+                ok: true,
+                source: "movielinkbd",
+                mlbdDirectAvailable: isMlbdDirectPlaybackAvailable(),
+                mlbdContentSource: mlFeed.isArchiveFallback ? "archive" : (mlFeed.contentSource || "live"),
+                activeMlbdMirror: mlFeed.activeMirror,
+                banners: (mlFeed.banners || []).slice(0, 10).map(compactHomeCard),
+                sections: [],
+                mlbdSections: (mlFeed.sections || []).map(s => ({ ...s, items: (s.items || []).slice(0, 20).map(compactHomeCard) })),
+                mlbdLatest: (mlFeed.latest || []).slice(0, 28).map(compactCatalogCard),
+                mlbdTrending: (mlFeed.trending || []).slice(0, 18).map(compactCatalogCard),
+                trending: (mlFeed.trending || []).slice(0, 18).map(compactHomeCard),
+                mlbdBangla: mlBangla.slice(0, 18).map(compactHomeCard),
+                mlbdCategories: mlFeed.categories || [],
+                categories: mlFeed.categories || [],
+                recentlyUploaded: (mlFeed.latest || mlFeed.trending || []).slice(0, 20).map(compactHomeCard)
+              };
+              const payloadStr = JSON.stringify(mlOut);
+              return sendPreGzipped(req, res, { payload: mlOut, jsonStr: payloadStr, gzipBuf: null }, "public, max-age=30, s-maxage=0, must-revalidate");
+            }
+          } else {
+            const mergedFallback = await getMergedHomePayloadCached(new URLSearchParams()).catch(() => null);
+            if (cpPayload && mergedFallback?.payload) {
+              const hydrated = {
+                ...cpPayload,
+                mlbdDirectAvailable: mergedFallback.payload.mlbdDirectAvailable,
+                mlbdContentSource: mergedFallback.payload.mlbdContentSource,
+                mlbdSections: mergedFallback.payload.mlbdSections || [],
+                mlbdLatest: mergedFallback.payload.mlbdLatest || [],
+                mlbdTrending: mergedFallback.payload.mlbdTrending || [],
+                mlbdBangla: mergedFallback.payload.mlbdBangla || []
+              };
+              return sendPreGzipped(req, res, { payload: hydrated, jsonStr: JSON.stringify(hydrated), gzipBuf: null }, "public, max-age=30, s-maxage=0, must-revalidate");
+            }
           }
+        }
+        if (cpPayload) {
+          return sendPreGzipped(req, res, { payload: cpPayload, jsonStr: JSON.stringify(cpPayload), gzipBuf: null }, "public, max-age=30, s-maxage=0, must-revalidate");
         }
       }
       const homeOut = await getMergedHomePayloadCached(query);
@@ -2118,8 +2185,13 @@ app.all("/api/movie-api/*", async (req, res) => {
               mlItems = Array.isArray(norm.movielinkbd?.items) ? norm.movielinkbd.items : [];
             }
           }
-          if (!mlItems.length && uSource !== "moviebox" && Array.isArray(mergedHomeCache?.payload?.mlbdLatest)) {
-            mlItems = mergedHomeCache.payload.mlbdLatest;
+          if (!mlItems.length && uSource !== "moviebox") {
+            const liveNew = await getMlbdCatalog({ path: "/new", page: 1 }).catch(() => null);
+            if (Array.isArray(liveNew?.items) && liveNew.items.length) {
+              mlItems = liveNew.items;
+            } else if (Array.isArray(mergedHomeCache?.payload?.mlbdLatest)) {
+              mlItems = mergedHomeCache.payload.mlbdLatest;
+            }
           }
           const combined = dedupeCatalogItems([...mlItems, ...mbItems])
             .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x))
@@ -2142,6 +2214,18 @@ app.all("/api/movie-api/*", async (req, res) => {
       const rList = String(query.get("list") || "top").trim().toLowerCase();
       const rSource = String(query.get("source") || "all").trim().toLowerCase();
       const rLang = String(query.get("lang") || "en").trim().toLowerCase();
+      const catMap = {
+        top: "/mostwatch/7d",
+        trending: "/mostwatch/7d",
+        movies: "/type/movies",
+        hollywood: "/language/english",
+        action: "/genre/action",
+        series: "/type/series",
+        anime: "/anime",
+        animation: "/genre/animation",
+        kdrama: "/language/korean",
+        bollywood: "/bollywood"
+      };
       const out = await getSwrJsonCached(
         `api:ranking:${rList}:${rSource}:${rLang}`,
         {
@@ -2154,26 +2238,43 @@ app.all("/api/movie-api/*", async (req, res) => {
             const cpRes = await fetchCinePulseApi("ranking", new URLSearchParams({ list: rList, source: rSource, lang: rLang }), { timeoutMs: 14000 });
             if (cpRes.ok && cpRes.data) {
               const norm = normalizeCinePulsePayload("ranking", cpRes.data);
-              if (Array.isArray(norm.items) && norm.items.length) {
-                norm.items = norm.items.filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x)).map(compactCatalogCard);
+              const cpItems = (Array.isArray(norm.items) ? norm.items : [])
+                .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x))
+                .map(compactCatalogCard);
+              const hasRequestedSource = rSource !== "movielinkbd" || cpItems.some(x => x.source === "movielinkbd");
+              if (cpItems.length && hasRequestedSource) {
+                norm.items = cpItems;
                 return norm;
               }
             }
           }
-          const mbRank = await handleMovieBoxRoute("ranking", query).catch(() => null);
-          if (mbRank?.ok) return mbRank;
-          const catMap = {
-            top: "/top10",
-            trending: "/mostwatch/7d",
-            movies: "/type/movies",
-            hollywood: "/language/english",
-            action: "/genre/action",
-            series: "/type/series",
-            anime: "/anime",
-            animation: "/genre/animation",
-            kdrama: "/language/korean",
-            bollywood: "/bollywood"
-          };
+          if (rSource === "movielinkbd") {
+            const mlRes = await getMlbdCatalog({ path: catMap[rList] || "/mostwatch/7d", page: 1 }).catch(() => null);
+            const mlItems = (Array.isArray(mlRes?.items) ? mlRes.items : [])
+              .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x))
+              .map(compactCatalogCard);
+            if (mlItems.length) {
+              return { ok: true, list: rList, source: "movielinkbd", total: mlItems.length, items: mlItems };
+            }
+          }
+          const [mbRank, mlRank] = await Promise.allSettled([
+            rSource === "movielinkbd" ? Promise.resolve(null) : handleMovieBoxRoute("ranking", query),
+            rSource === "moviebox" ? Promise.resolve(null) : getMlbdCatalog({ path: catMap[rList] || "/mostwatch/7d", page: 1 })
+          ]);
+          const mbItems = mbRank.status === "fulfilled" && Array.isArray(mbRank.value?.items) ? mbRank.value.items : [];
+          const mlItems = mlRank.status === "fulfilled" && Array.isArray(mlRank.value?.items) ? mlRank.value.items : [];
+          const interleaved = [];
+          const maxLen = Math.max(mlItems.length, mbItems.length);
+          for (let i = 0; i < maxLen; i++) {
+            if (mlItems[i]) interleaved.push(mlItems[i]);
+            if (mbItems[i]) interleaved.push(mbItems[i]);
+          }
+          const combined = dedupeCatalogItems(interleaved)
+            .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x))
+            .map(compactCatalogCard);
+          if (combined.length) {
+            return { ok: true, list: rList, source: rSource, total: combined.length, items: combined };
+          }
           return await buildUnifiedCatalogPayload(catMap[rList] || "/mostwatch/7d", 1, query);
         }
       );
@@ -2211,20 +2312,56 @@ app.all("/api/movie-api/*", async (req, res) => {
               const items = (Array.isArray(norm.items) ? norm.items : [])
                 .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x))
                 .map(compactCatalogCard);
-              return {
-                ok: true,
-                source: fSource,
-                page: fPage,
-                perPage: norm.perPage || items.length || 24,
-                totalCount: norm.totalCount || items.length,
-                totalPages: norm.hasMore ? Math.max(fPage + 1, 10) : fPage,
-                hasMore: Boolean(norm.hasMore),
-                items
-              };
+              const hasRequested = fSource !== "movielinkbd" || items.some(x => x.source === "movielinkbd");
+              if (items.length && hasRequested) {
+                return {
+                  ok: true,
+                  source: fSource,
+                  page: fPage,
+                  perPage: norm.perPage || items.length || 24,
+                  totalCount: norm.totalCount || items.length,
+                  totalPages: norm.hasMore ? Math.max(fPage + 1, 10) : fPage,
+                  hasMore: Boolean(norm.hasMore),
+                  items
+                };
+              }
             }
           }
+          if (fSource === "movielinkbd") {
+            const mlFiltered = await getMlbdFilteredCatalog({
+              cat: fCat,
+              genre: fGenre,
+              country: fCountry,
+              year: fYear,
+              sort: fSort,
+              page: fPage
+            });
+            const items = (mlFiltered.items || []).filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x)).map(compactCatalogCard);
+            return { ...mlFiltered, items };
+          }
           const catFallback = fGenre ? `/genre/${fGenre.toLowerCase()}` : fCat === "series" ? "/type/series" : fCat === "anime" ? "/anime" : "/type/movies";
-          return await buildUnifiedCatalogPayload(catFallback, fPage, query);
+          if (fSource === "moviebox") {
+            return await buildUnifiedCatalogPayload(catFallback, fPage, query);
+          }
+          const [unifiedRes, mlRes] = await Promise.allSettled([
+            buildUnifiedCatalogPayload(catFallback, fPage, query),
+            getMlbdFilteredCatalog({ cat: fCat, genre: fGenre, country: fCountry, year: fYear, sort: fSort, page: fPage })
+          ]);
+          const uItems = unifiedRes.status === "fulfilled" && Array.isArray(unifiedRes.value?.items) ? unifiedRes.value.items : [];
+          const mlItems = mlRes.status === "fulfilled" && Array.isArray(mlRes.value?.items) ? mlRes.value.items : [];
+          const combined = dedupeCatalogItems([...mlItems, ...uItems])
+            .filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x))
+            .map(compactCatalogCard);
+          return {
+            ok: true,
+            source: fSource,
+            page: fPage,
+            perPage: CATALOG_PAGE_SIZE,
+            totalCount: combined.length,
+            totalPages: Math.max(Number(unifiedRes.value?.totalPages || 1), Number(mlRes.value?.totalPages || 1)),
+            hasMore: Boolean(unifiedRes.value?.hasMore || mlRes.value?.hasMore),
+            items: combined.slice(0, CATALOG_PAGE_SIZE)
+          };
         }
       );
       return sendPreGzipped(req, res, out, out?.payload?.items?.length ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
@@ -2598,16 +2735,20 @@ app.all("/api/movie-api/*", async (req, res) => {
     if (legacy === "catalog") {
       const category = String(query.get("category") || "/");
       const page = Math.max(1, Number(query.get("page")) || 1);
+      const reqSource = String(query.get("source") || "all").trim().toLowerCase() || "all";
       if (/^\/updates-24h\/?$/i.test(category)) {
-        const cpRes = isCinePulseConfigured()
-          ? await fetchCinePulseApi("updates-24h", new URLSearchParams({ source: query.get("source") || "all", lang: query.get("lang") || "en" }), { timeoutMs: 14000 })
-          : null;
+        const [cpRes, mlLiveNew] = await Promise.all([
+          isCinePulseConfigured()
+            ? fetchCinePulseApi("updates-24h", new URLSearchParams({ source: reqSource, lang: query.get("lang") || "en" }), { timeoutMs: 14000 }).catch(() => null)
+            : Promise.resolve(null),
+          reqSource !== "moviebox" ? getMlbdCatalog({ path: "/new", page: 1 }).catch(() => null) : Promise.resolve(null)
+        ]);
         const norm = cpRes?.ok && cpRes?.data ? normalizeCinePulsePayload("updates-24h", cpRes.data) : null;
-        const raw = [
-          ...(Array.isArray(norm?.movielinkbd?.items) ? norm.movielinkbd.items : []),
-          ...(Array.isArray(norm?.moviebox?.items) ? norm.moviebox.items : []),
-          ...(Array.isArray(mergedHomeCache?.payload?.mlbdLatest) ? mergedHomeCache.payload.mlbdLatest : [])
-        ];
+        const mlItems = (Array.isArray(norm?.movielinkbd?.items) && norm.movielinkbd.items.length)
+          ? norm.movielinkbd.items
+          : (Array.isArray(mlLiveNew?.items) && mlLiveNew.items.length ? mlLiveNew.items : (Array.isArray(mergedHomeCache?.payload?.mlbdLatest) ? mergedHomeCache.payload.mlbdLatest : []));
+        const mbItems = reqSource === "movielinkbd" ? [] : (Array.isArray(norm?.moviebox?.items) ? norm.moviebox.items : []);
+        const raw = [...mlItems, ...mbItems];
         const items = dedupeCatalogItems(raw).filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x)).map(compactCatalogCard);
         const paged = paginateCatalogItems(items, page, CATALOG_PAGE_SIZE);
         setApiNoEdgeCache(res, paged.items.length ? 30 : 0);
@@ -2615,10 +2756,10 @@ app.all("/api/movie-api/*", async (req, res) => {
       }
       if (/^\/(?:ott|web)\//i.test(category) && isCinePulseConfigured()) {
         const cpOut = await getSwrJsonCached(
-          `api:cp-catalog:${category.toLowerCase()}:${page}`,
+          `api:cp-catalog:${category.toLowerCase()}:${reqSource}:${page}`,
           { freshMs: 90000, staleMs: 420000, isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0) },
           async () => {
-            const cpRes = await fetchCinePulseApi("catalog", new URLSearchParams({ category, page: String(page), source: query.get("source") || "all" }), { timeoutMs: 14000 });
+            const cpRes = await fetchCinePulseApi("catalog", new URLSearchParams({ category, page: String(page), source: reqSource }), { timeoutMs: 14000 });
             if (cpRes.ok && cpRes.data) {
               const norm = normalizeCinePulsePayload("catalog", cpRes.data);
               const items = dedupeCatalogItems(norm.items || []).filter(x => x && !isNigerianContent(x) && !isMusicOrClipSubject(x)).map(compactCatalogCard);
@@ -2633,7 +2774,7 @@ app.all("/api/movie-api/*", async (req, res) => {
       }
       const extraQuery = ["channelId", "genre", "country", "year", "sort", "classify"].some(k => query.has(k));
       const normCat = category.toLowerCase().replace(/\/+$/, "") || "/";
-      const cacheKey = `api:catalog:${normCat}:${page}`;
+      const cacheKey = `api:catalog:${normCat}:${reqSource}:${page}`;
       const out = await getSwrJsonCached(
         cacheKey,
         {
@@ -2645,7 +2786,7 @@ app.all("/api/movie-api/*", async (req, res) => {
         async () => {
           const unified = await buildUnifiedCatalogPayload(category, page, query);
           if ((!unified?.items || !unified.items.length) && isCinePulseConfigured()) {
-            const cpRes = await fetchCinePulseApi("catalog", new URLSearchParams({ category, page: String(page), source: "all" }), { timeoutMs: 12000 });
+            const cpRes = await fetchCinePulseApi("catalog", new URLSearchParams({ category, page: String(page), source: reqSource }), { timeoutMs: 12000 });
             if (cpRes.ok && cpRes.data) {
               const norm = normalizeCinePulsePayload("catalog", cpRes.data);
               if (Array.isArray(norm.items) && norm.items.length) {
@@ -3149,6 +3290,7 @@ function compactHomeCard(item) {
     isSeries: item.isSeries,
     isMovie: item.isMovie,
     isAnime: item.isAnime,
+    isAdult: item.isAdult === true ? true : undefined,
     isUpcoming: item.isUpcoming,
     year: item.year,
     rating: item.rating,
@@ -3194,7 +3336,7 @@ function matchesCatalogRecentCategory(item, categoryPath = "/") {
 
 function getRecentUploadsPoolForCategory(categoryPath = "/") {
   const norm = String(categoryPath || "/").toLowerCase().replace(/\/+$/, "") || "/";
-  if (/^\/(?:new|latest|top-rated|upcoming|popular|mostwatch(?:\/.*)?|adult18plus|midnight|genre\/(?:adult|erotic|hot))$/.test(norm)) {
+  if (/^\/(?:new|latest|bollywood|top-rated|upcoming|popular|mostwatch(?:\/.*)?|adult18plus|midnight|genre\/(?:adult|erotic|hot))$/.test(norm)) {
     return [];
   }
   const home = mergedHomeCache?.payload;
@@ -3221,7 +3363,7 @@ const unifiedCatalogPools = new Map();
 
 function buildUnifiedCatalogPoolKey(normCat, query) {
   const extraPairs = [];
-  for (const k of ["channelId", "genre", "country", "year", "sort", "classify"]) {
+  for (const k of ["source", "channelId", "genre", "country", "year", "sort", "classify"]) {
     const v = query?.get?.(k);
     if (v != null && String(v).trim() !== "") {
       extraPairs.push(`${k}=${String(v).trim().toLowerCase()}`);
@@ -3278,7 +3420,14 @@ async function fetchUnifiedCatalogUpstreamBatch({ category, norm, upstreamPage, 
   if (upstreamPage === 1 && !mergedHomeCache?.payload && mergedHomeInFlight) {
     await Promise.race([mergedHomeInFlight.catch(() => null), new Promise(r => setTimeout(r, 2500))]);
   }
-  const recentInjected = upstreamPage === 1 ? getRecentUploadsPoolForCategory(norm) : [];
+  const reqSource = String(query?.get?.("source") || "all").trim().toLowerCase();
+  const recentInjected = upstreamPage === 1
+    ? getRecentUploadsPoolForCategory(norm).filter(x => {
+        if (reqSource === "movielinkbd") return x?.source === "movielinkbd";
+        if (reqSource === "moviebox") return x?.source !== "movielinkbd";
+        return true;
+      })
+    : [];
   const upQuery = new URLSearchParams(query);
   upQuery.set("page", String(upstreamPage));
 
@@ -3302,7 +3451,7 @@ async function fetchUnifiedCatalogUpstreamBatch({ category, norm, upstreamPage, 
 
     const isTrendingRequest = norm === "/mostwatch/7d" || norm === "/mostwatch" || norm === "/popular";
     const isLatestRequest = norm === "/new" || norm === "/latest";
-    if (!isTrendingRequest && !isLatestRequest && mlbdPlayable.length < 6 && upstreamPage <= 2) {
+    if (reqSource !== "movielinkbd" && !isTrendingRequest && !isLatestRequest && mlbdPlayable.length < 6 && upstreamPage <= 2) {
       try {
         let mbItems = [];
         if (!/^(?:\/collection\/|\/category\/)/i.test(category)) {
@@ -3406,9 +3555,12 @@ function mergeBatchIntoUnifiedPool(pool, rawItems, { preserveOrder = false, allo
 async function buildUnifiedCatalogPayload(category, page, query) {
   const safePage = Math.max(1, Math.floor(Number(page) || 1));
   const norm = String(category || "/").toLowerCase().replace(/\/+$/, "") || "/";
+  const reqSource = String(query?.get?.("source") || "all").trim().toLowerCase();
+  const wantsMbOnly = reqSource === "moviebox";
+  const wantsMlbdOnly = reqSource === "movielinkbd";
   const isLatestCat = norm === "/new" || norm === "/latest";
   const isTrendingCat = norm === "/mostwatch/7d" || norm === "/mostwatch" || norm === "/popular";
-  const isMlbdOnlyCategory = isLatestCat || isTrendingCat || /^\/(?:language\/(?:dual-audio|gujrati|kannada|marathi|malaysian|vietnamese|german|italian|portuguese|others)|genre\/(?:biographical|historical|musical|sports|superhero|survival|suspense)|category\/|collection\/|collections)/i.test(category);
+  const isMlbdOnlyCategory = !wantsMbOnly && (wantsMlbdOnly || isLatestCat || isTrendingCat || /^\/(?:language\/(?:dual-audio|gujrati|kannada|marathi|malaysian|vietnamese|german|italian|portuguese|others)|genre\/(?:biographical|historical|musical|sports|superhero|survival|suspense)|category\/|collection\/|collections|adult18plus)/i.test(category));
   const preserveOrder = isTrendingCat || norm === "/top-rated" || norm === "/upcoming" || norm === "/top10";
   const poolKey = buildUnifiedCatalogPoolKey(norm, query);
   const pool = getOrCreateUnifiedCatalogPool(poolKey);
@@ -3443,8 +3595,8 @@ async function buildUnifiedCatalogPayload(category, page, query) {
         upstreamPage: nextUpPage,
         query,
         isMlbdOnlyCategory,
-        fetchMb: nextUpPage === 1 || !pool.mbExhausted,
-        fetchMlbd: nextUpPage === 1 || !pool.mlbdExhausted
+        fetchMb: !wantsMlbdOnly && (nextUpPage === 1 || !pool.mbExhausted),
+        fetchMlbd: !wantsMbOnly && (nextUpPage === 1 || !pool.mlbdExhausted)
       });
       pool.fetchedUpstreamPage = nextUpPage;
       pool.updatedAt = Date.now();
@@ -3480,8 +3632,8 @@ async function buildUnifiedCatalogPayload(category, page, query) {
         upstreamPage: safePage,
         query,
         isMlbdOnlyCategory,
-        fetchMb: !pool.mbExhausted,
-        fetchMlbd: !pool.mlbdExhausted
+        fetchMb: !wantsMlbdOnly && !pool.mbExhausted,
+        fetchMlbd: !wantsMbOnly && !pool.mlbdExhausted
       });
       const deduped = dedupeCatalogItems(batch.rawItems).filter(it => {
         const k = normalizeCatalogDedupeKey(it);
@@ -3634,7 +3786,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
         const postered = validItems.filter(hasCardPoster);
         const isMostWatchSec = /^\/mostwatch/i.test(String(s?.categoryPath || ""));
         const sorter = isMostWatchSec ? rankTrendingItems : rankHomeItems;
-        const curatedItems = (postered.length >= 4 ? sorter(postered) : sorter(validItems)).slice(0, 18).map(compactHomeCard);
+        const curatedItems = (postered.length >= 4 ? sorter(postered) : sorter(validItems)).slice(0, 20).map(compactHomeCard);
         return { ...s, items: curatedItems };
       })
       .filter(s => s.items.length > 0);
@@ -3643,7 +3795,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     const liveMlbdLatest = Array.isArray(mlbd.latest) && mlbd.latest.length
       ? mlbd.latest.filter(x => x && x.fromArchive !== true && isCleanHomeItem(x) && hasPlayableStream(x))
       : (explicitLatestSec?.items || []).filter(x => x && x.fromArchive !== true && isCleanHomeItem(x));
-    mlbdFreshNewItems = liveMlbdLatest.slice(0, 18).map(compactCatalogCard);
+    mlbdFreshNewItems = liveMlbdLatest.slice(0, 28).map(compactCatalogCard);
     payload.mlbdSections = cleanMlbdSecs;
     payload.mlbdLatest = mlbdFreshNewItems;
     payload.mlbdTrending = rankTrendingItems((mlbd.trending || []).filter(x => x && x.fromArchive !== true && isCleanHomeItem(x) && hasPlayableStream(x))).slice(0, 18).map(compactCatalogCard);
@@ -4097,7 +4249,7 @@ const configureServer = srv => {
 const warmCatalogRoute = cat => {
   const norm = cat.toLowerCase().replace(/\/+$/, "") || "/";
   return getSwrJsonCached(
-    `api:catalog:${norm}:1`,
+    `api:catalog:${norm}:all:1`,
     {
       freshMs: 90000,
       staleMs: 600000,

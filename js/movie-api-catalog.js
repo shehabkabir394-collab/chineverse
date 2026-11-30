@@ -150,8 +150,8 @@
  };
  const badge=item=>isHindiDubbed(item)?"HINDI DUBBED":"";
  const pathOf=item=>{
-  if(typeof item.path==="string"&&/^\/(?:mb|mlbd|movie|series|drama|anime)\//i.test(item.path))return item.path;
-  try{const u=new URL(item.detailsEndpoint,location.origin);const p=u.searchParams.get("path");return p&&/^\/(?:mb|mlbd|movie|series|drama|anime)\//i.test(p)?p:"";}catch{return "";}
+  if(typeof item.path==="string"&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\//i.test(item.path))return item.path;
+  try{const u=new URL(item.detailsEndpoint,location.origin);const p=u.searchParams.get("path");return p&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\//i.test(p)?p:"";}catch{return "";}
  };
  async function fetchJsonSafe(url,init){
   const res=await fetch(url,init);

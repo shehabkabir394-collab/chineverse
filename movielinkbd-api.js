@@ -617,7 +617,7 @@ export function normalizeUpstreamPath(rawPath) {
 
 export function isMlbdPath(rawPath) {
   const s = String(rawPath || "").trim();
-  return /^\/(?:mlbd\/|movie\/|series\/|drama\/|anime\/)/i.test(s);
+  return /^\/(?:mlbd\/|movie\/|series\/|drama\/|anime\/|download18plus\/)/i.test(s);
 }
 
 export function decodeHtmlEntities(str) {
@@ -806,7 +806,7 @@ function ensureTrailingSlashPath(pathWithQuery) {
   const qIdx = raw.indexOf("?");
   const p = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
   const q = qIdx >= 0 ? raw.slice(qIdx) : "";
-  if (!p || p === "/" || p === "/new" || p === "/mostwatch/7d" || /^\/(?:movie|series|drama|anime|p|updates)\//i.test(p)) {
+  if (!p || p === "/" || p === "/new" || p === "/mostwatch/7d" || /^\/(?:movie|series|drama|anime|download18plus|p|updates)\//i.test(p)) {
     return raw;
   }
   return (p.endsWith("/") ? p : p + "/") + q;
@@ -1446,7 +1446,7 @@ function normalizeMlbdItemPath(rawHref) {
     if (!s) return "";
     const u = /^https?:\/\//i.test(s) ? new URL(s) : new URL(s, "https://5njsa5.movielinkbd.de");
     const p = u.pathname;
-    if (/^\/(?:movie|series|drama|anime)\/[^/]+/i.test(p)) return p;
+    if (/^\/(?:movie|series|drama|anime|download18plus)\/[^/]+/i.test(p)) return p;
     return "";
   } catch {
     return "";
@@ -1460,7 +1460,7 @@ export function extractCardsFromHtml(html, baseOrigin = activeResolvedOrigin, op
 
   for (let i = 1; i < blocks.length; i++) {
     const chunk = blocks[i].slice(0, 2600);
-    const hrefMatch = chunk.match(/href="([^"]*\/(?:movie|series|drama|anime)\/[^"]+)"/i);
+    const hrefMatch = chunk.match(/href="([^"]*\/(?:movie|series|drama|anime|download18plus)\/[^"]+)"/i);
     const itemPath = normalizeMlbdItemPath(hrefMatch?.[1]);
     if (!itemPath || seen.has(itemPath)) continue;
     seen.add(itemPath);
@@ -1492,7 +1492,7 @@ export function extractCardsFromHtml(html, baseOrigin = activeResolvedOrigin, op
       ? r2EpochMs
       : (parsedTimeMs || r2EpochMs || 0);
     const isPinned = chunk.includes("pin-badge") || chunk.includes('data-pin="1"');
-    const isAdult = chunk.includes('data-18="1"') || itemPath.includes("18plus") || epBadge.toUpperCase().includes("18+");
+    const isAdult = chunk.includes('data-18="1"') || /download18plus|18plus/i.test(itemPath) || epBadge.toUpperCase().includes("18+");
     const yr = extractPlausibleYear(title, "", itemPath);
     const isSeries = /^\/(?:series|drama|anime)\//i.test(itemPath) || /series|drama|episode|s\d+/i.test(`${typeText} ${epBadge}`);
     const isAnime = /^\/anime\//i.test(itemPath) || /anime/i.test(`${typeText} ${title}`);
@@ -1544,12 +1544,12 @@ export function extractCardsFromHtml(html, baseOrigin = activeResolvedOrigin, op
 export function extractCategoriesFromHtml(html) {
   const found = [];
   const seen = new Set();
-  const re = /<a[^>]+href="(\/(?:language|genre|type|category|collection|southIndian|anime|collections|new|popular|mostwatch)[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const re = /<a[^>]+href="(\/(?:language|genre|type|category|collection|southIndian|anime|collections|new|popular|mostwatch|adult18plus|ongoing|bollywood|drama|fifa)[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
   let m;
   while ((m = re.exec(String(html || "")))) {
     const rawPath = decodeHtmlEntities(m[1]).split("#")[0].trim();
     if (!rawPath || rawPath.includes("'") || rawPath.includes("{") || rawPath.length > 80) continue;
-    if (/^\/(?:anime|movie|series|drama|mlbd)\/[^/]+/i.test(rawPath)) continue;
+    if (/^\/(?:anime|movie|series|drama|download18plus|mlbd)\/[^/]+/i.test(rawPath)) continue;
     const rawLabel = stripTags(m[2]);
     if (!rawLabel || rawLabel.length > 42 || /show all/i.test(rawLabel)) continue;
     if (seen.has(rawPath)) continue;
@@ -1583,16 +1583,19 @@ export function extractCategoriesFromHtml(html) {
 }
 
 function guessMlbdSectionPath(title, secHtml) {
-  const hrefMatch = String(secHtml || "").match(/<a[^>]+href="(\/(?:language|genre|type|category|collection|southIndian|anime|new|mostwatch)[^"]*)"[^>]*>[\s\S]*?(?:view all|see all|more|›)?[\s\S]*?<\/a>/i);
-  if (hrefMatch?.[1] && !/^\/(?:anime|movie|series)\/[^/]+/i.test(hrefMatch[1])) {
+  const hrefMatch = String(secHtml || "").match(/<a[^>]+href="(\/(?:language|genre|type|category|collection|southIndian|anime|new|mostwatch|adult18plus|ongoing|bollywood|drama|fifa)[^"]*)"[^>]*>[\s\S]*?(?:view all|see all|more|›)?[\s\S]*?<\/a>/i);
+  if (hrefMatch?.[1] && !/^\/(?:anime|movie|series|drama|download18plus)\/[^/]+/i.test(hrefMatch[1])) {
     return decodeHtmlEntities(hrefMatch[1]).split("#")[0].trim();
   }
   const t = String(title || "").toLowerCase();
+  if (/adult|18\+|midnight/i.test(t)) return "/adult18plus";
   if (/top\s*10/i.test(t)) return "/top10";
   if (/most\s*watch|trending/i.test(t)) return "/mostwatch/7d";
   if (/latest\s*release|recently\s*added|latest\s*upload/i.test(t)) return "/new";
   if (/k\/j\/c\s*drama|k-?drama|c-?drama|j-?drama|\bdrama\b/i.test(t)) return "/drama";
-  if (/ongoing|series|tv\s*shows/i.test(t)) return "/type/series";
+  if (/ongoing/i.test(t)) return "/ongoing";
+  if (/series|tv\s*shows/i.test(t)) return "/type/series";
+  if (/bollywood/i.test(t)) return "/bollywood";
   if (/south\s*indian/i.test(t)) return "/southIndian";
   if (/anime/i.test(t)) return "/anime";
   if (/animation/i.test(t)) return "/genre/animation";
@@ -2689,7 +2692,20 @@ export function matchesMlbdCategoryItem(item, categoryPath = "/") {
   if (p === "/ongoing") return Boolean(item?.isSeries) && (/ongoing|added|ep\s*\d+|s\d+/i.test(`${title} ${item?.episodePill || ""} ${item?.uploadTime || ""}`) || true);
   if (p === "/language/hindi-dubbed-series") return Boolean(item?.isSeries) && Boolean(item?.isHindiDubbed || /hindi|dual/i.test(hay));
   if (p === "/language/hindi-dubbed") return Boolean(item?.isHindiDubbed || /hindi\s*dub|dual\s*\[?hindi|\[hindi|in\s*hindi/i.test(hay));
-  if (p === "/language/hindi" || p === "/bollywood") return Boolean(item?.isHindiDubbed || /hindi|dual|bollywood/i.test(hay));
+  if (p === "/language/hindi") {
+    return Boolean(!item?.isAnime && (/\b(?:hindi|bollywood)\b/i.test(`${item?.language || ""} ${title}`) || item?.isHindiDubbed));
+  }
+  if (p === "/bollywood") {
+    const isForeignNonIndian = Boolean(item?.isAnime) || /\b(?:korean|k-?drama|japanese|anime|chinese|c-?drama|turkish|thai|indonesian|spanish|french|filipino|tagalog|russian)\b/i.test(hay);
+    const isSouthRegional = /\b(?:tamil|telugu|malayalam|kannada|south\s*indian)\b/i.test(hay) && !/\b(?:bollywood|hindi\s*org|hindi\s*original)\b/i.test(hay);
+    if (isForeignNonIndian || isSouthRegional) return false;
+    const explicitDub = /\b(?:hindi\s*dub(?:bed)?|dual\s*(?:audio)?\s*[\[(]?hindi)\b/i.test(hay);
+    if (explicitDub && !/\b(?:bollywood|india|indian|mumbai|yash\s*raj|dharma|t-?series|red\s*chillies|zee5|hotstar|jio|sonyliv)\b/i.test(hay)) {
+      return false;
+    }
+    return /\b(?:bollywood|indian|india|hindi\s*org|hindi\s*original|hindi\s*movie|mumbai|zee5|hotstar|jiocinema|sonyliv)\b/i.test(hay) ||
+      (/\bhindi\b/i.test(String(item?.language || "")) && !item?.isHindiDubbed);
+  }
   if (p === "/language/dual-audio") return /dual|multi\s*audio|\[hindi/i.test(hay);
   if (p === "/indian-series") {
     return Boolean(item?.isSeries) &&
@@ -3151,6 +3167,16 @@ export function resolveMlbdUpstreamCatalogPath({ path = "/", q = "", page = 1 } 
     return pageNum > 1 ? `/new/page/${pageNum}/` : "/new";
   }
   const cleanBase = basePath.replace(/\/page\/\d+\/?$/i, "").replace(/\/+$/, "") || "/";
+  const lowerClean = cleanBase.toLowerCase();
+  if (lowerClean === "/midnight" || lowerClean === "/genre/adult" || lowerClean === "/genre/erotic" || lowerClean === "/genre/hot" || lowerClean === "/adult18plus") {
+    return pageNum > 1 ? `/adult18plus/page/${pageNum}/` : "/adult18plus/";
+  }
+  if (lowerClean === "/recently-updated") {
+    return pageNum > 1 ? `/new/page/${pageNum}/` : "/new";
+  }
+  if (lowerClean === "/top10" || lowerClean === "/top-rated") {
+    return pageNum > 1 ? `/mostwatch/7d/page/${pageNum}/` : "/mostwatch/7d";
+  }
   return pageNum > 1 ? `${cleanBase}/page/${pageNum}/` : `${cleanBase}/`;
 }
 
@@ -3182,9 +3208,18 @@ export async function getMlbdCatalog({ path = "/", q = "", page = 1 } = {}) {
 
   try {
     const pageData = await mlbdFetchPage(upstreamPath, { ttlMs: 90000 });
-    const rawLiveItems = extractCardsFromHtml(pageData.html, pageData.origin)
+    let rawLiveItems = extractCardsFromHtml(pageData.html, pageData.origin)
       .filter(item => item && item.fromArchive !== true)
       .map(item => ({ ...item, fromArchive: false }));
+
+    if (normBase === "/language/hindi-dubbed-series" && rawLiveItems.length === 0 && pageNum === 1) {
+      const hdPage = await mlbdFetchPage("/language/hindi-dubbed/", { ttlMs: 90000 }).catch(() => null);
+      if (hdPage?.html) {
+        rawLiveItems = extractCardsFromHtml(hdPage.html, hdPage.origin)
+          .filter(item => item && item.fromArchive !== true && item.isSeries)
+          .map(item => ({ ...item, fromArchive: false }));
+      }
+    }
 
     if ((isTrendingRoute || isLatestRoute) && rawLiveItems.length === 0) {
       throw new Error(`Live ${upstreamPath} returned zero items`);
@@ -3401,7 +3436,7 @@ async function resolveMlbdTitleViaMovieBox(rawPath, hintTitle = "", extraQuery =
   const cleanPath = String(rawPath || "").trim();
   const regItem = mlbdItemRegistry.get(cleanPath) || mlbdItemRegistry.get(normalizeUpstreamPath(cleanPath));
   const rawSlugTitle = cleanPath
-    .replace(/^\/(?:mlbd\/)?(?:movie|series|drama|anime)\//i, "")
+    .replace(/^\/(?:mlbd\/)?(?:movie|series|drama|anime|download18plus)\//i, "")
     .replace(/\/+$/g, "")
     .replace(/[-_]+/g, " ")
     .replace(/\b(?:19|20)\d{2}(?:\s+\d+)?$/, "")
@@ -3516,7 +3551,7 @@ async function fetchPlayerFrameData(frameSrc, page) {
 async function resolveLiveMlbdPathBySearch(hintTitle = "", cleanPath = "", yearHint = "") {
   try {
     const rawSlugTitle = String(cleanPath || "")
-      .replace(/^\/(?:mlbd\/)?(?:movie|series|drama|anime)\//i, "")
+      .replace(/^\/(?:mlbd\/)?(?:movie|series|drama|anime|download18plus)\//i, "")
       .replace(/\/+$/g, "")
       .replace(/[-_]+/g, " ")
       .trim();
@@ -3610,7 +3645,7 @@ export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
     );
     const regItem = regHit || regItemPre;
     const fallbackSlugTitle = cleanPath
-      .replace(/^\/(?:mlbd\/)?(?:movie|series|drama|anime)\//i, "")
+      .replace(/^\/(?:mlbd\/)?(?:movie|series|drama|anime|download18plus)\//i, "")
       .replace(/\/+$/g, "")
       .replace(/[-_]+/g, " ")
       .replace(/\s+/g, " ")
@@ -4437,6 +4472,147 @@ export function rewriteMlbdHlsPlaylist(rawText, playlistUrl) {
       }
     })
     .join("\n");
+}
+
+export async function getMlbdFilteredCatalog({ cat = "", genre = "", country = "", year = "", sort = "", page = 1 } = {}) {
+  await ensureMlbdArchiveLoaded();
+  const pageNum = Math.max(1, Number(page) || 1);
+  const fCat = String(cat || "").trim().toLowerCase();
+  const fGenre = String(genre || "").trim().toLowerCase();
+  const fCountry = String(country || "").trim().toLowerCase();
+  const fYear = String(year || "").trim();
+  const fSort = String(sort || "").trim().toLowerCase();
+
+  let targetPath = "/new";
+  if (fGenre) {
+    targetPath = `/genre/${fGenre.replace(/\s+/g, "-")}`;
+  } else if (fCountry) {
+    if (/india\b/.test(fCountry)) targetPath = "/bollywood";
+    else if (/bangladesh/.test(fCountry)) targetPath = "/language/bangla";
+    else if (/korea/.test(fCountry)) targetPath = "/language/korean";
+    else if (/japan/.test(fCountry)) targetPath = "/language/japanese";
+    else if (/china/.test(fCountry)) targetPath = "/language/chinese";
+    else if (/turkey/.test(fCountry)) targetPath = "/language/turkish";
+    else if (/indonesia/.test(fCountry)) targetPath = "/language/indonesian";
+    else if (/spain/.test(fCountry)) targetPath = "/language/spanish";
+    else if (/france/.test(fCountry)) targetPath = "/language/french";
+    else if (/united states|uk|united kingdom|english/.test(fCountry)) targetPath = "/language/english";
+  } else if (fCat === "series" || fCat === "tv" || fCat === "drama") {
+    targetPath = fCat === "drama" ? "/drama" : "/type/series";
+  } else if (fCat === "anime") {
+    targetPath = "/anime";
+  } else if (fCat === "movies" || fCat === "movie") {
+    targetPath = "/type/movies";
+  } else if (fSort === "popular" || fSort === "rating") {
+    targetPath = "/mostwatch/7d";
+  }
+
+  const matchesAllFilters = item => {
+    if (!item || isNigerianContent(item) || item.hasResource === false) return false;
+    if (fCat === "movies" || fCat === "movie") {
+      if (item.isSeries || item.isAnime) return false;
+    } else if (fCat === "series" || fCat === "tv") {
+      if (!item.isSeries) return false;
+    } else if (fCat === "anime") {
+      if (!item.isAnime && !/anime/i.test(`${item.title || ""} ${item.genre || ""}`)) return false;
+    } else if (fCat === "drama") {
+      if (!item.isSeries && !/drama/i.test(`${item.path || ""} ${item.genre || ""} ${item.typeBadge || ""}`)) return false;
+    }
+    if (fYear && String(item.year || "") !== fYear) {
+      const m = String(item.title || "").match(/\b(19\d\d|20\d\d)\b/);
+      if (!m || m[1] !== fYear) return false;
+    }
+    if (fGenre && !matchesMlbdCategoryItem(item, `/genre/${fGenre.replace(/\s+/g, "-")}`)) {
+      const hay = `${item.title || ""} ${item.genre || ""} ${item.typeBadge || ""}`.toLowerCase();
+      if (!hay.includes(fGenre)) return false;
+    }
+    if (fCountry) {
+      const countryCatMap = {
+        india: "/bollywood",
+        bangladesh: "/language/bangla",
+        "south korea": "/language/korean",
+        korea: "/language/korean",
+        japan: "/language/japanese",
+        china: "/language/chinese",
+        turkey: "/language/turkish",
+        indonesia: "/language/indonesian",
+        spain: "/language/spanish",
+        france: "/language/french",
+        "united states": "/language/english",
+        "united kingdom": "/language/english"
+      };
+      const mapped = countryCatMap[fCountry];
+      if (mapped) {
+        if (!matchesMlbdCategoryItem(item, mapped)) {
+          const hay = `${item.title || ""} ${item.language || ""} ${item.country || ""}`.toLowerCase();
+          if (!hay.includes(fCountry)) return false;
+        }
+      } else {
+        const hay = `${item.title || ""} ${item.language || ""} ${item.country || ""}`.toLowerCase();
+        if (!hay.includes(fCountry)) return false;
+      }
+    }
+    return true;
+  };
+
+  const liveBatches = [];
+  const pagesToFetch = (fYear || (fCat && fGenre) || (fCat && fCountry)) && pageNum === 1 ? [1, 2] : [pageNum];
+  const liveSettled = await Promise.allSettled(
+    pagesToFetch.map(p => getMlbdCatalog({ path: targetPath, page: p }))
+  );
+  let mlbdHasMore = false;
+  for (const r of liveSettled) {
+    if (r.status !== "fulfilled" || !r.value) continue;
+    if (r.value.hasMore) mlbdHasMore = true;
+    if (Array.isArray(r.value.items)) {
+      liveBatches.push(...r.value.items);
+    }
+  }
+  const filteredLive = liveBatches.filter(matchesAllFilters);
+
+  let pool = filteredLive;
+  if (filteredLive.length < 18) {
+    const archivePool = queryMlbdArchive({
+      category: targetPath,
+      includeAdult: fGenre === "adult" || fGenre === "erotic" || fGenre === "hot",
+      sort: fSort || "latest",
+      offset: 0,
+      limit: 600
+    }).items.filter(matchesAllFilters);
+    const seen = new Set(pool.map(x => x.path || x.title));
+    for (const a of archivePool) {
+      const k = a.path || a.title;
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        pool.push(a);
+      }
+    }
+  }
+
+  if (fSort === "popular") {
+    pool = orderMlbdTrendingItems(pool);
+  } else if (fSort === "rating") {
+    pool = [...pool].sort((a, b) => (Number(b.rating || 0) - Number(a.rating || 0)) || (Number(b.views || 0) - Number(a.views || 0)));
+  } else {
+    pool = sortMlbdNewestFirst(pool);
+  }
+
+  const perPage = 30;
+  const startIdx = (pagesToFetch.length > 1 ? 0 : (pageNum - 1) * perPage);
+  const sliced = (liveBatches.length && pagesToFetch.length === 1 && filteredLive.length === liveBatches.length)
+    ? pool.slice(0, perPage)
+    : pool.slice(startIdx, startIdx + perPage);
+
+  return {
+    ok: true,
+    source: "movielinkbd",
+    page: pageNum,
+    perPage,
+    totalCount: Math.max(pool.length, sliced.length),
+    totalPages: mlbdHasMore ? Math.max(pageNum + 1, 5) : Math.max(1, Math.ceil(pool.length / perPage)),
+    hasMore: mlbdHasMore || startIdx + sliced.length < pool.length,
+    items: sliced
+  };
 }
 
 export function getActiveMlbdReferer() {

@@ -255,12 +255,13 @@ export async function onRequest({ request, env, params }) {
     }
 
     if (legacy === "home") {
+      const reqSource = String(query.get("source") || "all").trim().toLowerCase();
       const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
-        handleMovieBoxRoute("home", query),
-        getMlbdHomeFeed(),
-        getMlbdCatalog({ path: "/language/bangla", page: 1 })
+        reqSource === "movielinkbd" ? Promise.resolve(null) : handleMovieBoxRoute("home", query),
+        reqSource === "moviebox" ? Promise.resolve(null) : getMlbdHomeFeed(),
+        reqSource === "moviebox" ? Promise.resolve(null) : getMlbdCatalog({ path: "/language/bangla", page: 1 })
       ]);
-      const payload = mbRes.status === "fulfilled"
+      const payload = mbRes.status === "fulfilled" && mbRes.value
         ? mbRes.value
         : { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} };
       let mlbdFreshItems = [];
@@ -268,6 +269,7 @@ export async function onRequest({ request, env, params }) {
       if (mlbdRes.status === "fulfilled" && mlbdRes.value?.ok) {
         const mlbd = mlbdRes.value;
         payload.mlbdSections = mlbd.sections || [];
+        payload.mlbdLatest = mlbd.latest || [];
         payload.mlbdTrending = mlbd.trending || [];
         payload.mlbdCategories = mlbd.categories || [];
         const existingCats = new Set((payload.categories || []).map(c => c?.path));
@@ -275,10 +277,12 @@ export async function onRequest({ request, env, params }) {
           ...(payload.categories || []),
           ...(mlbd.categories || []).filter(c => c?.path && !existingCats.has(c.path))
         ];
-        payload.sections = [...(mlbd.sections || []), ...(payload.sections || [])];
+        payload.sections = reqSource === "movielinkbd"
+          ? [...(mlbd.sections || [])]
+          : [...(mlbd.sections || []), ...(payload.sections || [])];
         payload.activeMlbdMirror = mlbd.activeMirror;
         const freshSec = (mlbd.sections || []).find(s => /latest\s*release|new|\b\/new\b/i.test(`${s?.title || ""} ${s?.categoryPath || ""}`));
-        mlbdFreshItems = Array.isArray(freshSec?.items) ? freshSec.items : (mlbd.sections?.[0]?.items || []);
+        mlbdFreshItems = (Array.isArray(mlbd.latest) && mlbd.latest.length) ? mlbd.latest : (Array.isArray(freshSec?.items) ? freshSec.items : (mlbd.sections?.[0]?.items || []));
         mlbdBanners = Array.isArray(mlbd.banners) ? mlbd.banners : [];
       }
       if (mlbdBanglaRes.status === "fulfilled" && Array.isArray(mlbdBanglaRes.value?.items)) {
@@ -414,6 +418,7 @@ export async function onRequest({ request, env, params }) {
     if (legacy === "catalog") {
       const catPath = String(query.get("category") || query.get("path") || "/");
       const page = Math.max(1, Number(query.get("page")) || 1);
+      const reqSource = String(query.get("source") || "all").trim().toLowerCase();
       const normCatPath = catPath.toLowerCase().replace(/\/page\/\d+\/?$/i, "").replace(/\/+$/, "") || "/";
       const isTrendingCat = normCatPath === "/mostwatch/7d" || normCatPath === "/mostwatch" || normCatPath === "/popular";
       const isLatestCat = normCatPath === "/new" || normCatPath === "/latest";
@@ -421,7 +426,7 @@ export async function onRequest({ request, env, params }) {
         const mlbdRouteRes = await getMlbdCatalog({ path: catPath, page });
         return json({ ...mlbdRouteRes, ok: true }, 200, mlbdRouteRes?.items?.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
       }
-      const isMlbdOnlyCategory = /^\/(?:language\/(?:dual-audio|gujrati|kannada|marathi|malaysian|vietnamese|german|italian|portuguese|others)|genre\/(?:biographical|historical|musical|sports|superhero|survival|suspense)|category\/|collection\/|collections)/i.test(catPath);
+      const isMlbdOnlyCategory = reqSource !== "moviebox" && (reqSource === "movielinkbd" || /^\/(?:language\/(?:dual-audio|gujrati|kannada|marathi|malaysian|vietnamese|german|italian|portuguese|others)|genre\/(?:biographical|historical|musical|sports|superhero|survival|suspense)|category\/|collection\/|collections|adult18plus)/i.test(catPath));
       if (isMlbdOnlyCategory) {
         try {
           const mlbdCat = await getMlbdCatalog({ path: catPath, page });
@@ -429,17 +434,19 @@ export async function onRequest({ request, env, params }) {
             return json({ ...mlbdCat, items: sortByReleaseNewest(mlbdCat.items) }, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
           }
         } catch {}
-        try {
-          const mbFallback = await handleMovieBoxRoute("catalog", query);
-          if (mbFallback?.ok && Array.isArray(mbFallback.items)) {
-            return json({ ...mbFallback, items: sortByReleaseNewest(mbFallback.items) }, 200, mbFallback.items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
-          }
-        } catch {}
+        if (reqSource !== "movielinkbd") {
+          try {
+            const mbFallback = await handleMovieBoxRoute("catalog", query);
+            if (mbFallback?.ok && Array.isArray(mbFallback.items)) {
+              return json({ ...mbFallback, items: sortByReleaseNewest(mbFallback.items) }, 200, mbFallback.items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+            }
+          } catch {}
+        }
         return json({ ok: true, items: [], maxPage: 1, page }, 200, "no-store");
       }
       const [mbRes, mlbdRes] = await Promise.allSettled([
-        handleMovieBoxRoute("catalog", query),
-        getMlbdCatalog({ path: catPath, page })
+        reqSource === "movielinkbd" ? Promise.resolve({ ok: true, items: [] }) : handleMovieBoxRoute("catalog", query),
+        reqSource === "moviebox" ? Promise.resolve({ ok: true, items: [] }) : getMlbdCatalog({ path: catPath, page })
       ]);
       const mbPayload = mbRes.status === "fulfilled" && mbRes.value?.ok ? mbRes.value : { ok: true, items: [] };
       const mbItems = Array.isArray(mbPayload?.items) ? mbPayload.items : [];

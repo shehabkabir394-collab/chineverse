@@ -19,7 +19,7 @@
     (function(){
       try{
         var p=new URLSearchParams(location.search),path=p.get("path")||"",title=p.get("title")||"";
-        if(/^\/(?:mb|mlbd|movie|series|drama|anime)\/[a-zA-Z0-9_./-]{1,300}$/i.test(path)){
+        if(/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[a-zA-Z0-9_./-]{1,300}$/i.test(path)){
           var url="/api/movie-api/details?path="+encodeURIComponent(path)+"&title="+encodeURIComponent(title);
           window.__cvDownloadDetailPreload={url:url,promise:fetch(url,{cache:"default"}).then(function(r){return r.json();}).catch(function(){return null;})};
         }
@@ -72,8 +72,8 @@
   </style>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <script defer src="js/offline-downloads.js?v=20261125-offline-1"></script>
-  <script defer src="js/movie-api-download.js?v=20261127-fast-2"></script>
-  <script defer src="js/movie-api-discovery.js?v=20261128-speed-1"></script>
+  <script defer src="js/movie-api-download.js?v=20261130-cp-2"></script>
+  <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261125-ui-3"></script>
   <script>
     window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VK18GBQVWP');

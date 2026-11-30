@@ -718,7 +718,7 @@
       if (u.pathname.endsWith("/watch.html") || u.pathname === "/watch.html") {
         const p = u.searchParams.get("path") || "";
         const t = u.searchParams.get("title") || "";
-        if (!/^\/(?:mb|mlbd|movie|series|drama|anime)\//i.test(p)) return;
+        if (!/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\//i.test(p)) return;
         const cacheKey = `watch:${p}`;
         if (prefetched.has(cacheKey)) return;
         prefetched.add(cacheKey);

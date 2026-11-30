@@ -1247,12 +1247,19 @@
     return seasonTag ? `${s}:${seasonTag}` : s;
   }
 
+  const isSafeMode = () => {
+    try { return localStorage.getItem("cv_family_safe_v1") === "1"; } catch { return false; }
+  };
+  const isAdultItem = x => Boolean(x?.isAdult || /^\/download18plus\//i.test(String(x?.path || "")));
+
   function dedupeList(list) {
     const seen = new Set();
     const seenTitles = new Set();
     const out = [];
+    const safeMode = isSafeMode();
     for (const item of Array.isArray(list) ? list : []) {
       if (!item || isNigerian(item) || isFilipinoOrPinoy(item)) continue;
+      if (safeMode && isAdultItem(item)) continue;
       if (item.subjectType === 6 && !/anime|animation/i.test(String(item.genre || item.typeBadge || item.title || ""))) continue;
       if (/\b(?:official\s+video|video\s+song|lyrical(?:\s+video)?|full\s+song|audio\s+song)\b/i.test(String(item.title || ""))) continue;
       const key = item.path || item.subjectId || item.title;
@@ -1263,6 +1270,18 @@
       seen.add(key);
       if (titleYearKey) seenTitles.add(titleYearKey);
       out.push(item);
+    }
+    return out;
+  }
+
+  function interleaveLists(...lists) {
+    const clean = lists.map(l => (Array.isArray(l) ? l : []));
+    const out = [];
+    const maxLen = Math.max(0, ...clean.map(l => l.length));
+    for (let i = 0; i < maxLen; i++) {
+      for (const l of clean) {
+        if (l[i]) out.push(l[i]);
+      }
     }
     return out;
   }
@@ -1320,11 +1339,14 @@
       ...(Array.isArray(homeData.banners) ? homeData.banners : []).filter(x => isBdOrIndia(x) || trendingKeys.has(x?.path || x?.subjectId || x?.title))
     ];
     const bannerSorted = sortFeaturedBdIndiaTrending(
-      dedupeList(bannersRaw).filter(item => safeImg(posterOf(item)) && item.hasResource !== false && !isUpcomingUnreleased(item))
+      dedupeList(bannersRaw).filter(item => !isAdultItem(item) && safeImg(posterOf(item)) && item.hasResource !== false && !isUpcomingUnreleased(item))
     );
     const bannerUniq = bannerSorted.slice(0, 8);
     renderSpotlight(bannerUniq);
-    const sectionsPool = (Array.isArray(homeData.sections) ? homeData.sections : []).flatMap(s => s.items || []);
+    const sectionsPool = [
+      ...(Array.isArray(homeData.sections) ? homeData.sections : []),
+      ...mlbdSections
+    ].flatMap(s => s.items || []);
     const allPool = dedupeList([
       ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : []),
       ...mlbdLatestList,
@@ -1355,7 +1377,7 @@
     const hasLang = (x, re) => re.test([x.language, x.audioLanguage, x.country, x.title, x.genre].filter(Boolean).join(" "));
 
     const curatedPoolsForCat = {
-      "/new": [...(homeData.recentlyUploaded || []), ...(curated.recentlyAdded || []), ...(curated.trending || [])],
+      "/new": [...mlbdLatestList, ...(homeData.recentlyUploaded || []), ...(curated.recentlyAdded || []), ...(curated.trending || [])],
       "/type/movies": curated.latestMovies || [],
       "/type/series": curated.recentlyUpdated || [],
       "/language/hindi": [...(curated.hindiMovies || []), ...(curated.hindiSeries || [])],
@@ -1394,7 +1416,7 @@
         ...(curated.trending || []),
         ...(curated.top10 || []),
         ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : [])
-      ]).filter(x => safeImg(posterOf(x)) && !isUpcomingUnreleased(x))
+      ]).filter(x => !isAdultItem(x) && safeImg(posterOf(x)) && !isUpcomingUnreleased(x))
     );
 
     const findMlbdSecItems = re =>
@@ -1423,6 +1445,16 @@
       })
       .filter(Boolean);
 
+    const latestReleasesItems = prioritizePostered(
+      dedupeList(
+        interleaveLists(
+          mlbdLatestList,
+          curated.recentlyAdded || [],
+          homeData.recentlyUploaded || []
+        )
+      ).filter(x => !isAdultItem(x) && !isUpcomingUnreleased(x))
+    );
+
     const orderedShelves = [
       ...(recentlyUploadedItems.length
         ? [{
@@ -1431,25 +1463,38 @@
             moreHref: "catalog.html?category=%2Fmostwatch%2F7d"
           }]
         : []),
+      ...(latestReleasesItems.length
+        ? [{
+            title: "🆕 Latest Releases",
+            items: latestReleasesItems,
+            moreHref: "catalog.html?category=%2Fnew"
+          }]
+        : []),
       {
         title: "🎬 Latest Movies",
         items: prioritizePostered(
-          dedupeList([
-            ...(curated.latestMovies || []),
-            ...findMlbdSecItems(/\bmovies?\b|^\/type\/movies|^\/movie/i),
-            ...matchAny(x => x.type === "movie" || x.isMovie)
-          ])
+          dedupeList(
+            interleaveLists(
+              findMlbdSecItems(/\bmovies?\b|^\/type\/movies|^\/movie/i),
+              mlbdLatestList.filter(x => !x.isSeries && !x.isAnime),
+              curated.latestMovies || [],
+              matchAny(x => (x.type === "movie" || x.isMovie) && !isAdultItem(x))
+            )
+          ).filter(x => !isAdultItem(x))
         ),
         moreHref: "catalog.html?category=%2Ftype%2Fmovies"
       },
       {
         title: "🔄 Latest Web Series & Dramas",
         items: prioritizePostered(
-          dedupeList([
-            ...(curated.recentlyUpdated || []),
-            ...findMlbdSecItems(/series|tv\s*shows?|^\/type\/series|^\/series/i),
-            ...matchAny(x => x.isSeries || x.type === "series")
-          ])
+          dedupeList(
+            interleaveLists(
+              findMlbdSecItems(/ongoing|series|tv\s*shows?|^\/type\/series|^\/series|^\/ongoing/i),
+              mlbdLatestList.filter(x => x.isSeries),
+              curated.recentlyUpdated || [],
+              matchAny(x => x.isSeries || x.type === "series")
+            )
+          ).filter(x => !isAdultItem(x))
         ),
         moreHref: "catalog.html?category=%2Frecently-updated"
       },
@@ -1457,11 +1502,13 @@
         title: "🇧🇩 Bangla & Bengali",
         items: prioritizePostered(
           sortNewestFirst(
-            dedupeList([
-              ...mlbdItems,
-              ...(curated.bengali || []),
-              ...matchAny(x => hasLang(x, /bengali|bangla|bangladesh/i))
-            ])
+            dedupeList(
+              interleaveLists(
+                mlbdItems,
+                curated.bengali || [],
+                matchAny(x => hasLang(x, /bengali|bangla|bangladesh/i))
+              )
+            )
           )
         ),
         moreHref: "catalog.html?category=%2Flanguage%2Fbangla"
@@ -1469,62 +1516,99 @@
       {
         title: "🔥 Trending Now",
         items: (Array.isArray(homeData.mlbdTrending) && homeData.mlbdTrending.length)
-          ? dedupeList([...homeData.mlbdTrending, ...(curated.trending || []), ...(homeData.trending || [])])
+          ? dedupeList(interleaveLists(homeData.mlbdTrending, curated.trending || [], homeData.trending || []))
           : sortNewestFirst(dedupeList(curated.trending?.length ? curated.trending : homeData.trending)),
         moreHref: "catalog.html?category=%2Fmostwatch%2F7d"
       },
       {
         title: "🏆 Top 10 This Week",
         top10: true,
-        items: sortNewestFirst(dedupeList(curated.top10?.length ? curated.top10 : allPool)).slice(0, 10),
+        items: dedupeList(
+          interleaveLists(
+            mlbdTop10Sec?.items || [],
+            curated.top10 || [],
+            homeData.mlbdTrending || []
+          )
+        ).slice(0, 10),
         moreHref: "catalog.html?category=%2Ftop10"
       },
       {
         title: "🇮🇳 Hindi Dubbed Movies",
-        items: sortNewestFirst(dedupeList([...(curated.hindiMovies || []), ...matchAny(x => (x._hindiCatalog || hasLang(x, /hindi/i)) && !x.isSeries)])),
+        items: sortNewestFirst(
+          dedupeList(
+            interleaveLists(
+              findMlbdSecItems(/hindi/i).filter(x => !x.isSeries),
+              curated.hindiMovies || [],
+              matchAny(x => (x._hindiCatalog || x.isHindiDubbed || hasLang(x, /hindi/i)) && !x.isSeries)
+            )
+          )
+        ),
         moreHref: "catalog.html?category=%2Flanguage%2Fhindi-dubbed"
       },
       {
         title: "📺 Hindi Dubbed Web Series",
         items: sortNewestFirst(
-          dedupeList([
-            ...(curated.hindiSeries || []),
-            ...matchAny(x => (x._hindiCatalog || hasLang(x, /hindi/i)) && (x.isSeries || x.type === "series"))
-          ])
+          dedupeList(
+            interleaveLists(
+              findMlbdSecItems(/hindi/i).filter(x => x.isSeries),
+              curated.hindiSeries || [],
+              matchAny(x => (x._hindiCatalog || x.isHindiDubbed || hasLang(x, /hindi/i)) && (x.isSeries || x.type === "series"))
+            )
+          )
         ),
         moreHref: "catalog.html?category=%2Flanguage%2Fhindi-dubbed-series"
       },
       ...mlbdSectionShelves,
       {
         title: "🇰🇷 Popular K-Dramas",
-        items: sortNewestFirst(dedupeList([...(curated.kDramas || []), ...matchAny(x => hasLang(x, /korea/i))])),
+        items: sortNewestFirst(
+          dedupeList(
+            interleaveLists(
+              findMlbdSecItems(/drama|korean/i).filter(x => /korea|k-?drama/i.test(`${x.title || ""} ${x.language || ""} ${x.genre || ""}`)),
+              curated.kDramas || [],
+              matchAny(x => hasLang(x, /korea/i))
+            )
+          )
+        ),
         moreHref: "catalog.html?category=%2Flanguage%2Fkorean"
       },
       {
         title: "🌏 South Indian Movies",
         items: sortNewestFirst(
-          dedupeList([
-            ...(curated.southIndian || []),
-            ...findMlbdSecItems(/south\s*indian/i),
-            ...matchAny(x => hasLang(x, /india|tamil|telugu|malayalam/i))
-          ])
+          dedupeList(
+            interleaveLists(
+              findMlbdSecItems(/south\s*indian/i),
+              curated.southIndian || [],
+              matchAny(x => hasLang(x, /india|tamil|telugu|malayalam/i))
+            )
+          )
         ),
         moreHref: "catalog.html?category=%2FsouthIndian"
       },
       {
         title: "🍥 Anime Collection",
         items: sortNewestFirst(
-          dedupeList([
-            ...(curated.anime || []),
-            ...findMlbdSecItems(/\banime\b/i),
-            ...matchAny(x => x.isAnime || x.type === "anime" || /anime/i.test(x.genre || ""))
-          ])
+          dedupeList(
+            interleaveLists(
+              findMlbdSecItems(/\banime\b/i),
+              curated.anime || [],
+              matchAny(x => x.isAnime || x.type === "anime" || /anime/i.test(x.genre || ""))
+            )
+          )
         ),
         moreHref: "catalog.html?category=%2Fanime"
       },
       {
         title: "🌍 Hollywood Movies",
-        items: sortNewestFirst(dedupeList([...(curated.hollywood || []), ...matchAny(x => hasLang(x, /united states|english|usa/i) && !x.isSeries)])),
+        items: sortNewestFirst(
+          dedupeList(
+            interleaveLists(
+              matchAny(x => x.source === "movielinkbd" && !x.isSeries && !isAdultItem(x) && hasLang(x, /english|dual|usa/i)),
+              curated.hollywood || [],
+              matchAny(x => !isAdultItem(x) && hasLang(x, /united states|english|usa/i) && !x.isSeries)
+            )
+          )
+        ),
         moreHref: "catalog.html?category=%2Flanguage%2Fenglish"
       },
       {
