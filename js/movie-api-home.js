@@ -289,11 +289,119 @@
   let spotlightSlides = [];
   let spotlightTimer = 0;
   let resumeSpotlightFn = null;
+  let lastRenderedHeroSlot = -1;
   let detailsModalSeq = 0;
   let isHomeView = true;
   let deferredShelfRaf = 0;
   let shelfObserver = null;
   let shelfAppendTimer = 0;
+
+  const HERO_ROTATION_INTERVAL_MS = 8 * 60 * 60 * 1000;
+  const getHeroRotationSlot = (nowMs = Date.now()) => {
+    const bdOffsetMs = 6 * 3600 * 1000;
+    return Math.floor((nowMs + bdOffsetMs) / HERO_ROTATION_INTERVAL_MS);
+  };
+  const heroItemIdentityKey = item => {
+    if (!item || typeof item !== "object") return "";
+    const p = String(item.path || "").trim();
+    if (p) return p;
+    const sid = String(item.subjectId || item.id || "").trim();
+    if (sid) return `id:${sid}`;
+    return String(item.title || "").trim().toLowerCase().replace(/\s*\[[^\]]*\]/g, "").replace(/\s+/g, " ");
+  };
+  const interleaveHeroPools = (buckets = [], maxPool = 48) => {
+    const safeBuckets = buckets.map(b => (Array.isArray(b) ? b : []));
+    const cursors = safeBuckets.map(() => 0);
+    const seen = new Set();
+    const out = [];
+    while (out.length < maxPool) {
+      let added = false;
+      for (let i = 0; i < safeBuckets.length && out.length < maxPool; i++) {
+        const bucket = safeBuckets[i];
+        while (cursors[i] < bucket.length) {
+          const item = bucket[cursors[i]++];
+          const k = heroItemIdentityKey(item);
+          if (!k || seen.has(k)) continue;
+          seen.add(k);
+          out.push(item);
+          added = true;
+          break;
+        }
+      }
+      if (!added) break;
+    }
+    return out;
+  };
+  const seededShuffleHero = (arr, seed) => {
+    const copy = [...arr];
+    let state = (Number(seed) >>> 0) || 1;
+    const nextRand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(nextRand() * (i + 1));
+      const tmp = copy[i];
+      copy[i] = copy[j];
+      copy[j] = tmp;
+    }
+    return copy;
+  };
+  const selectHeroBannersForSlot = (candidates = [], slot = getHeroRotationSlot(), count = 8) => {
+    const safeCount = Math.max(1, Math.floor(Number(count) || 8));
+    const safeSlot = Math.max(0, Math.floor(Number(slot) || 0));
+    const seen = new Set();
+    const pool = [];
+    for (const item of Array.isArray(candidates) ? candidates : []) {
+      const k = heroItemIdentityKey(item);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      pool.push(item);
+      if (pool.length >= 64) break;
+    }
+    if (!pool.length) return [];
+    if (pool.length <= safeCount) {
+      const shift = safeSlot % pool.length;
+      return [...pool.slice(shift), ...pool.slice(0, shift)];
+    }
+    const batchCount = Math.max(1, Math.floor(pool.length / safeCount));
+    const cycle = Math.floor(safeSlot / batchCount);
+    const batchIdx = safeSlot % batchCount;
+    if (batchCount < 2) {
+      const start = (safeSlot * safeCount) % pool.length;
+      return [...pool.slice(start), ...pool.slice(0, start)].slice(0, safeCount);
+    }
+    if (batchCount === 2) {
+      let prevKeys = new Set();
+      let b0 = [];
+      let b1 = [];
+      for (let c = Math.max(0, cycle - 2); c <= cycle; c++) {
+        const s = seededShuffleHero(pool, (c + 1) * 2654435761);
+        b0 = s.filter(x => !prevKeys.has(heroItemIdentityKey(x))).slice(0, safeCount);
+        const b0Keys = new Set(b0.map(heroItemIdentityKey));
+        b1 = s.filter(x => !b0Keys.has(heroItemIdentityKey(x))).slice(0, safeCount);
+        prevKeys = new Set(b1.map(heroItemIdentityKey));
+      }
+      return batchIdx === 0 ? b0 : b1;
+    }
+    const shuffled = seededShuffleHero(pool, (cycle + 1) * 2654435761);
+    const restCount = (batchCount - 1) * safeCount;
+    const lastBatch = shuffled.slice(restCount, restCount + safeCount);
+    if (batchIdx === batchCount - 1) return lastBatch;
+    const rest = shuffled.slice(0, restCount);
+    if (cycle === 0) return rest.slice(batchIdx * safeCount, batchIdx * safeCount + safeCount);
+    const prevShuffled = seededShuffleHero(pool, cycle * 2654435761);
+    const prevLastKeys = new Set(prevShuffled.slice(restCount, restCount + safeCount).map(heroItemIdentityKey));
+    const head = [];
+    const tail = [];
+    for (const item of rest) {
+      if (prevLastKeys.has(heroItemIdentityKey(item))) tail.push(item);
+      else head.push(item);
+    }
+    return [...head, ...tail].slice(batchIdx * safeCount, batchIdx * safeCount + safeCount);
+  };
 
   function showToast(msg) {
     document.querySelector(".cv-toast")?.remove();
@@ -1327,21 +1435,32 @@
         return releaseTime(b) - releaseTime(a);
       });
 
-    const bannersRaw = [
-      ...(curated.indiaBangladeshTrending || []),
-      ...(Array.isArray(homeData.mlbdBangla) ? homeData.mlbdBangla : []),
-      ...(Array.isArray(homeData.mlbdTrending) ? homeData.mlbdTrending : []),
-      ...(Array.isArray(homeData.trending) ? homeData.trending : []),
-      ...(curated.hindiMovies || []).slice(0, 8),
-      ...(curated.southIndian || []).slice(0, 8),
-      ...mlbdLatestList.filter(isBdOrIndia),
-      ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : []).filter(x => isBdOrIndia(x) || trendingKeys.has(x?.path || x?.subjectId || x?.title)),
-      ...(Array.isArray(homeData.banners) ? homeData.banners : []).filter(x => isBdOrIndia(x) || trendingKeys.has(x?.path || x?.subjectId || x?.title))
-    ];
-    const bannerSorted = sortFeaturedBdIndiaTrending(
-      dedupeList(bannersRaw).filter(item => !isAdultItem(item) && safeImg(posterOf(item)) && isPlayableCard(item) && !isUpcomingUnreleased(item))
+    const isHeroEligible = item => Boolean(
+      item &&
+      !isAdultItem(item) &&
+      !isRealityTvShow(item) &&
+      safeImg(posterOf(item)) &&
+      isPlayableCard(item) &&
+      !isUpcomingUnreleased(item)
     );
-    const bannerUniq = bannerSorted.slice(0, 8);
+    const serverHeroPool = (Array.isArray(homeData.heroPool) ? homeData.heroPool : []).filter(isHeroEligible);
+    const localHeroPool = interleaveHeroPools(
+      [
+        (curated.indiaBangladeshTrending || []).filter(isHeroEligible),
+        (curated.hindiMovies || []).filter(isHeroEligible),
+        (curated.southIndian || []).filter(isHeroEligible),
+        [...(Array.isArray(homeData.mlbdTrending) ? homeData.mlbdTrending : []), ...(Array.isArray(homeData.trending) ? homeData.trending : []), ...(curated.trending || []), ...(curated.top10 || [])].filter(isHeroEligible),
+        (curated.hollywood || []).filter(isHeroEligible),
+        [...(curated.kDramas || []), ...(curated.hindiSeries || [])].filter(isHeroEligible),
+        [...(Array.isArray(homeData.mlbdBangla) ? homeData.mlbdBangla : []), ...(curated.bengali || [])].filter(isHeroEligible),
+        [...(curated.imdbTopRated || []), ...(curated.latestMovies || []), ...(Array.isArray(homeData.recentlyUploaded) ? homeData.recentlyUploaded : []), ...mlbdLatestList, ...(Array.isArray(homeData.banners) ? homeData.banners : [])].filter(isHeroEligible)
+      ],
+      48
+    );
+    const heroCandidates = serverHeroPool.length >= 16 ? serverHeroPool : dedupeList([...serverHeroPool, ...localHeroPool]);
+    const currentHeroSlot = getHeroRotationSlot();
+    lastRenderedHeroSlot = currentHeroSlot;
+    const bannerUniq = selectHeroBannersForSlot(heroCandidates, currentHeroSlot, 8);
     renderSpotlight(bannerUniq);
     const sectionsPool = [
       ...(Array.isArray(homeData.sections) ? homeData.sections : []),
@@ -2188,6 +2307,8 @@
         ok: true,
         mlbdDirectAvailable: payload.mlbdDirectAvailable !== false,
         mlbdContentSource: payload.mlbdContentSource || "live",
+        heroSlot: payload.heroSlot || getHeroRotationSlot(),
+        heroPool: trimList(payload.heroPool, 48),
         banners: trimList(payload.banners, 8),
         recentlyUploaded: trimList(payload.recentlyUploaded, 20),
         mlbdLatest: trimList(payload.mlbdLatest, 18),
@@ -2750,6 +2871,23 @@
     connectLiveEvents();
     if (!homeData) init({ forceFresh: true });
   });
+
+  const checkHeroSlotRotation = () => {
+    if (!isHomeView || !homeData) return;
+    const nextSlot = getHeroRotationSlot();
+    if (lastRenderedHeroSlot >= 0 && nextSlot !== lastRenderedHeroSlot) {
+      const prevY = window.scrollY;
+      renderHomeView();
+      if (prevY > 0) window.scrollTo(0, prevY);
+      if (navigator.onLine !== false) {
+        init({ forceFresh: true });
+      }
+    }
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") checkHeroSlotRotation();
+  });
+  setInterval(checkHeroSlotRotation, 60 * 1000);
 
   init();
   setTimeout(() => {

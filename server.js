@@ -46,6 +46,10 @@ import {
 import { buildPosterSvg, handleMockMovieApi } from "./mock-catalog.js";
 import {
   CATALOG_PAGE_SIZE,
+  HERO_ROTATION_INTERVAL_MS,
+  getHeroRotationSlot,
+  interleaveHeroPools,
+  selectHeroBannersForSlot,
   isNigerianContent,
   isBdOrIndiaContent,
   isFilipinoOrPinoyContent,
@@ -4182,18 +4186,25 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
   const mlbdBanners = (resolvedMlbd?.ok && Array.isArray(resolvedMlbd?.banners) ? resolvedMlbd.banners : [])
     .filter(x => isEligibleFeatured(x) && (isBdOrIndiaContent(x) || trendingIds.has(x?.path || x?.subjectId || x?.title)))
     .map(compactHomeCard);
-  payload.banners = dedupeCatalogItems([
-    ...(payload.curated?.indiaBangladeshTrending || []).slice(0, 6),
-    ...(payload.mlbdBangla || []).slice(0, 6),
-    ...(payload.mlbdTrending || []).slice(0, 6),
-    ...(payload.trending || []).slice(0, 6),
-    ...payload.recentlyUploaded.slice(0, 8),
-    ...mbBanners,
-    ...mlbdBanners
-  ])
-    .filter(isEligibleFeatured)
-    .sort(sortFeaturedBdIndiaTrending)
-    .slice(0, 8);
+  const isHeroCandidate = x => isEligibleFeatured(x) && !isRealityTvShow(x);
+  const heroPool = interleaveHeroPools(
+    [
+      (payload.curated?.indiaBangladeshTrending || []).filter(isHeroCandidate),
+      (payload.curated?.hindiMovies || []).filter(isHeroCandidate),
+      (payload.curated?.southIndian || []).filter(isHeroCandidate),
+      [...(payload.mlbdTrending || []), ...(payload.trending || []), ...(payload.curated?.trending || []), ...(payload.curated?.top10 || [])].filter(isHeroCandidate),
+      (payload.curated?.hollywood || []).filter(isHeroCandidate),
+      [...(payload.curated?.kDramas || []), ...(payload.curated?.hindiSeries || [])].filter(isHeroCandidate),
+      [...(payload.mlbdBangla || []), ...(payload.curated?.bengali || [])].filter(isHeroCandidate),
+      [...(payload.curated?.imdbTopRated || []), ...(payload.curated?.latestMovies || []), ...payload.recentlyUploaded, ...mbBanners, ...mlbdBanners].filter(isHeroCandidate)
+    ],
+    48
+  ).map(compactHomeCard);
+  const heroSlot = getHeroRotationSlot();
+  payload.heroRotationIntervalMs = HERO_ROTATION_INTERVAL_MS;
+  payload.heroSlot = heroSlot;
+  payload.heroPool = heroPool;
+  payload.banners = selectHeroBannersForSlot(heroPool.length ? heroPool : payload.recentlyUploaded, heroSlot, 8);
 
   // Preserve healthy provider data from previous cache if a refresh timed out on only one provider
   const prevPayload = !query.toString() && mergedHomeCache?.payload && !mergedHomeCache.payload.isMockFallback
@@ -4226,6 +4237,10 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     }
     if (payload.recentlyUploaded.length < 8 && Array.isArray(prevPayload.recentlyUploaded) && prevPayload.recentlyUploaded.length > payload.recentlyUploaded.length) {
       payload.recentlyUploaded = dedupeCatalogItems([...payload.recentlyUploaded, ...prevPayload.recentlyUploaded]).filter(isEligibleFeatured).slice(0, 20);
+    }
+    if (payload.heroPool.length < 16 && Array.isArray(prevPayload.heroPool) && prevPayload.heroPool.length > payload.heroPool.length) {
+      payload.heroPool = dedupeCatalogItems([...payload.heroPool, ...prevPayload.heroPool]).filter(isHeroCandidate).slice(0, 48).map(compactHomeCard);
+      payload.banners = selectHeroBannersForSlot(payload.heroPool, heroSlot, 8);
     }
   }
 
@@ -4308,6 +4323,19 @@ function isUsableHomePayload(p) {
   return hasMbHomeContent(p) || hasMlbdHomeContent(p);
 }
 
+function syncMergedHomeCacheHeroSlot(entry) {
+  if (!entry || !entry.payload) return entry;
+  const currentSlot = getHeroRotationSlot();
+  if (entry.payload.heroSlot !== currentSlot && Array.isArray(entry.payload.heroPool) && entry.payload.heroPool.length) {
+    entry.payload.heroSlot = currentSlot;
+    entry.payload.heroRotationIntervalMs = HERO_ROTATION_INTERVAL_MS;
+    entry.payload.banners = selectHeroBannersForSlot(entry.payload.heroPool, currentSlot, 8);
+    entry.jsonStr = JSON.stringify(entry.payload);
+    entry.gzipBuf = null;
+  }
+  return entry;
+}
+
 async function getMergedHomePayloadCached(query = new URLSearchParams()) {
   const qs = query.toString();
   if (qs) {
@@ -4315,6 +4343,9 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
   }
   const now = Date.now();
   const hasContent = hasCachedHomeContent(mergedHomeCache);
+  if (hasContent) {
+    syncMergedHomeCacheHeroSlot(mergedHomeCache);
+  }
   const isComplete = isCompleteHomePayload(mergedHomeCache?.payload);
   const isUsable = isUsableHomePayload(mergedHomeCache?.payload);
   const effectiveFreshMs = isComplete ? HOME_FRESH_MS : (isUsable ? 15000 : 3000);
@@ -4384,6 +4415,7 @@ app.get(["/", "/index.html"], async (req, res, next) => {
       getMergedHomePayloadCached().catch(() => {});
       return next();
     }
+    syncMergedHomeCacheHeroSlot(mergedHomeCache);
     if (Date.now() - mergedHomeCache.builtAt >= HOME_FRESH_MS) {
       getMergedHomePayloadCached().catch(() => {});
     }
