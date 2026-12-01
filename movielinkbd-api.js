@@ -34,15 +34,16 @@ import {
 import { resolvePlatformSpec } from "./lib/platform-rules.js";
 
 export const MLBD_MIRRORS = [
-  { id: "mirror-live", name: "Live Mirror (.de)", baseUrl: "https://f7dpra.movielinkbd.de", priority: 1 },
-  { id: "mirror2", name: "Mirror 2 (.de)", baseUrl: "https://74wyzj.movielinkbd.de", priority: 2 },
-  { id: "primary", name: "Primary (.de)", baseUrl: "https://rnztvk.movielinkbd.de", priority: 3 },
-  { id: "mirror1", name: "Mirror 1 (.de)", baseUrl: "https://5njsa5.movielinkbd.de", priority: 4 },
-  { id: "mirror3", name: "Mirror 3 (.de)", baseUrl: "https://xuysbd.movielinkbd.de", priority: 5 },
-  { id: "portal", name: "Portal", baseUrl: "https://movielinkbd.com", priority: 6 },
-  { id: "alt-tv", name: "MovieLinkBD .tv", baseUrl: "https://movielinkbd.tv", priority: 7 },
-  { id: "alt-one", name: "Alt .one", baseUrl: "https://movielinkbd.one", priority: 8 },
-  { id: "alt-shop", name: "Alt .shop", baseUrl: "https://movielinkbd.shop", priority: 9 }
+  { id: "mirror-cgtkna", name: "Live Mirror (.de)", baseUrl: "https://cgtkna.movielinkbd.de", priority: 1 },
+  { id: "mirror-live", name: "Mirror Live (.de)", baseUrl: "https://f7dpra.movielinkbd.de", priority: 2 },
+  { id: "mirror2", name: "Mirror 2 (.de)", baseUrl: "https://74wyzj.movielinkbd.de", priority: 3 },
+  { id: "primary", name: "Primary (.de)", baseUrl: "https://rnztvk.movielinkbd.de", priority: 4 },
+  { id: "mirror1", name: "Mirror 1 (.de)", baseUrl: "https://5njsa5.movielinkbd.de", priority: 5 },
+  { id: "mirror3", name: "Mirror 3 (.de)", baseUrl: "https://xuysbd.movielinkbd.de", priority: 6 },
+  { id: "portal", name: "Portal", baseUrl: "https://movielinkbd.com", priority: 7 },
+  { id: "alt-tv", name: "MovieLinkBD .tv", baseUrl: "https://movielinkbd.tv", priority: 8 },
+  { id: "alt-one", name: "Alt .one", baseUrl: "https://movielinkbd.one", priority: 9 },
+  { id: "alt-shop", name: "Alt .shop", baseUrl: "https://movielinkbd.shop", priority: 10 }
 ];
 
 const DEFAULT_FALLBACK_CATEGORIES = [
@@ -133,7 +134,7 @@ const mlbdArchiveByNormTitle = new Map();
 let mlbdArchiveRecords = [];
 let mlbdArchiveLoaded = false;
 let mlbdArchiveLoadPromise = null;
-let activeResolvedOrigin = "https://f7dpra.movielinkbd.de";
+let activeResolvedOrigin = "https://cgtkna.movielinkbd.de";
 let hasConfirmedLiveMirror = false;
 let mirrorsBlockedUntil = 0;
 let mlbdDirectMirrorsBlocked = false;
@@ -1084,6 +1085,21 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
               lastErr = new Error(`Portal landing or challenge page from ${base}`);
               break;
             }
+            if (cleanPath === "/") {
+              const homeCards = extractCardsFromHtml(out.text, out.finalOrigin || base, {
+                skipArchiveUpsert: true,
+                skipRegistry: true
+              });
+              if (homeCards.length === 0) {
+                for (const discovered of extractMirrorOriginsFromPortal(out.text)) {
+                  if (!tried.has(discovered) && !candidateBases.includes(discovered)) {
+                    candidateBases.splice(i + 1, 0, discovered);
+                  }
+                }
+                lastErr = new Error(`Home page returned 0 movie cards from ${base}`);
+                break;
+              }
+            }
             sawLiveMirrorHostResponse = true;
             if (cleanPath !== "/") {
               let finalPathNorm = "/";
@@ -1137,17 +1153,12 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       if (!portalChecked) {
         portalChecked = true;
         const discovered = await discoverLiveMirrorOrigin(3000, true);
-        let addedNew = false;
         for (const d of discovered) {
           if (!tried.has(d) && !candidateBases.includes(d)) {
             candidateBases.splice(i + 1, 0, d);
-            addedNew = true;
           }
         }
-        if (deForbiddenCount >= 1 && !addedNew && isCinePulseConfigured()) {
-          break;
-        }
-      } else if (deForbiddenCount >= 4) {
+      } else if (deForbiddenCount >= 5) {
         break;
       }
     }
@@ -1159,7 +1170,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     }
 
     if (!sawDeTemporary && isAuthOrForbiddenError(lastErr)) {
-      mirrorsBlockedUntil = Date.now() + 4000;
+      mirrorsBlockedUntil = Date.now() + (deForbiddenCount >= 3 ? 30000 : 4000);
       mlbdDirectMirrorsBlocked = true;
       deleteStaleCached(cacheKey);
       throw lastErr;
