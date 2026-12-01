@@ -1039,6 +1039,13 @@
     let modal = $("#cvAppInstallModal");
     const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent || "");
     const isInAppWebView = /\b(?:fban|fbav|fb_iab|instagram|line|wv)\b/i.test(navigator.userAgent || "");
+    const isInIframe = (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
     const standalone = isRunningStandalone();
 
     if (!modal) {
@@ -1083,7 +1090,7 @@
         if (installBtn) {
           const ok = await triggerOneTapInstall(installBtn);
           if (!ok && !deferredPrompt) {
-            showToast("নিচের নির্দেশনা দেখে Install App / Add to Home screen চাপুন");
+            showToast("Chrome মেনু (⋮) → Install app / Add to Home screen চাপুন");
           }
           return;
         }
@@ -1103,9 +1110,16 @@
     if (actionsEl) {
       if (standalone) {
         actionsEl.innerHTML = `<div class="cv-app-installed-pill">✓ MovieStream BD App ইতিমধ্যে ইনস্টল করা আছে (Live Sync Active)</div>`;
+      } else if (isInIframe) {
+        actionsEl.innerHTML = `
+          <a class="cv-app-install-cta" href="${esc(location.href)}" target="_blank" rel="noopener noreferrer">
+            <span>↗ Open in Browser to Install App</span>
+          </a>
+          <div id="cvAppApkSlot"></div>
+        `;
       } else {
         actionsEl.innerHTML = `
-          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta" ${deferredPrompt ? "" : "hidden"}>
+          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta">
             <span>⬇ Download &amp; Install App</span>
           </button>
           <div id="cvAppApkSlot"></div>
@@ -1116,6 +1130,11 @@
     if (guideEl) {
       if (standalone) {
         guideEl.innerHTML = `<p>আপনি সরাসরি অফিশিয়াল অ্যাপ থেকে ব্যবহার করছেন। ওয়েবসাইটে নতুন কিছু এলে অ্যাপে সাথে সাথে আপডেট পাবেন এবং Offline tab-এ সেভ করা ভিডিও ইন্টারনেট ছাড়াই চালাতে পারবেন।</p>`;
+      } else if (isInIframe) {
+        guideEl.innerHTML = `
+          <b>Preview Window থেকে ইনস্টল করতে:</b>
+          <p>১. উপরের <b>Open in Browser to Install App</b> বাটনে চাপ দিয়ে সরাসরি Chrome/ব্রাউজারে ওপেন করুন।<br>২. তারপর <b>Download &amp; Install App</b> চাপলেই ফোনে অ্যাপ ইনস্টল হয়ে যাবে।</p>
+        `;
       } else if (isInAppWebView) {
         guideEl.innerHTML = `
           <b>Facebook / In-App Browser ব্যবহার করছেন:</b>

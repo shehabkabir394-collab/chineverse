@@ -73,8 +73,8 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261201";
-const API_CACHE = "moviestreambd-api-v20261201";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261201-2";
+const API_CACHE = "moviestreambd-api-v20261201-2";
 const PRECACHE_URLS = [
   "/",
   "/index.html",
@@ -117,7 +117,7 @@ async function precacheAppShell() {
       PRECACHE_URLS.map(async url => {
         try {
           const res = await fetch(url, { cache: "no-cache" });
-          if (res && res.ok) {
+          if (res && res.ok && !res.redirected && new URL(res.url).origin === self.location.origin) {
             await cache.put(url, res);
           }
         } catch {}
@@ -1335,7 +1335,31 @@ async function buildSwExportResponse(requestUrl) {
   return new Response(stream, { status: 200, headers });
 }
 
+function unwrapRedirectedResponse(res) {
+  if (!res || !res.redirected) return res;
+  try {
+    return new Response(res.body, {
+      status: res.status || 200,
+      statusText: res.statusText || "OK",
+      headers: new Headers(res.headers)
+    });
+  } catch {
+    return res;
+  }
+}
+
 async function fetchWithTimeout(request, ms = 5000) {
+  if (request && typeof request === "object" && request.mode === "navigate") {
+    let timer = null;
+    try {
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Navigation fetch timeout")), ms);
+      });
+      return await Promise.race([fetch(request), timeoutPromise]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
   try {
@@ -1349,35 +1373,55 @@ async function handleAppShellNavigation(request, reqUrl) {
   const cache = await caches.open(APP_SHELL_CACHE);
   const pathKey = reqUrl.pathname === "/" ? "/index.html" : reqUrl.pathname;
   try {
-    const netRes = await fetchWithTimeout(request, 6500);
-    if (netRes && netRes.ok) {
-      cache.put(pathKey, netRes.clone()).catch(() => {});
-      if (reqUrl.pathname === "/") {
-        cache.put("/", netRes.clone()).catch(() => {});
+    const netRes = await fetchWithTimeout(request, 8000);
+    if (netRes) {
+      if (netRes.type === "opaqueredirect" || (netRes.status >= 300 && netRes.status < 400)) {
+        return netRes;
       }
-      return netRes;
+      if (netRes.ok) {
+        const ct = String(netRes.headers.get("content-type") || "").toLowerCase();
+        if (!netRes.redirected && ct.includes("text/html")) {
+          cache.put(pathKey, netRes.clone()).catch(() => {});
+          if (reqUrl.pathname === "/") {
+            cache.put("/", netRes.clone()).catch(() => {});
+          }
+        }
+        return netRes;
+      }
     }
   } catch {}
-  return (
+  const cached =
     (await cache.match(request, { ignoreSearch: true })) ||
     (await cache.match(pathKey, { ignoreSearch: true })) ||
     (await cache.match("/index.html")) ||
-    (await cache.match("/saved.html")) ||
-    new Response("Offline — open Downloads to watch saved videos.", {
-      status: 503,
-      headers: { "Content-Type": "text/plain; charset=utf-8" }
-    })
-  );
+    (await cache.match("/saved.html"));
+  if (cached) return unwrapRedirectedResponse(cached);
+  return new Response("Offline — open Downloads to watch saved videos.", {
+    status: 503,
+    headers: { "Content-Type": "text/plain; charset=utf-8" }
+  });
 }
 
 async function handleLiveSyncedAsset(request, reqUrl) {
   const cache = await caches.open(APP_SHELL_CACHE);
   try {
-    const netRes = await fetchWithTimeout(request, 4500);
-    if (netRes && netRes.ok) {
-      cache.put(request, netRes.clone()).catch(() => {});
-      cache.put(reqUrl.pathname, netRes.clone()).catch(() => {});
-      return netRes;
+    const netRes = await fetchWithTimeout(request, 5000);
+    if (netRes) {
+      if (netRes.type === "opaqueredirect" || (netRes.status >= 300 && netRes.status < 400)) {
+        return netRes;
+      }
+      if (netRes.ok) {
+        const ct = String(netRes.headers.get("content-type") || "").toLowerCase();
+        let sameOrigin = false;
+        try {
+          sameOrigin = !netRes.url || new URL(netRes.url).origin === self.location.origin;
+        } catch {}
+        if (!netRes.redirected && sameOrigin && !ct.includes("text/html")) {
+          cache.put(request, netRes.clone()).catch(() => {});
+          cache.put(reqUrl.pathname, netRes.clone()).catch(() => {});
+        }
+        return netRes;
+      }
     }
   } catch {}
   return (
@@ -1393,8 +1437,11 @@ async function handleStaleWhileRevalidateAsset(request, reqUrl) {
   const cached = (await cache.match(request)) || (await cache.match(reqUrl.pathname, { ignoreSearch: true }));
   const netPromise = fetch(request)
     .then(netRes => {
-      if (netRes && netRes.ok) {
-        cache.put(request, netRes.clone()).catch(() => {});
+      if (netRes && netRes.ok && !netRes.redirected) {
+        const ct = String(netRes.headers.get("content-type") || "").toLowerCase();
+        if (!ct.includes("text/html")) {
+          cache.put(request, netRes.clone()).catch(() => {});
+        }
       }
       return netRes;
     })

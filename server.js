@@ -4388,10 +4388,13 @@ app.get(["/", "/index.html"], async (req, res, next) => {
       getMergedHomePayloadCached().catch(() => {});
     }
     const html = await getIndexHtmlTemplate();
-    const safeJson = mergedHomeCache.jsonStr.replace(/</g, "\\u003c");
+    const safeJson = mergedHomeCache.jsonStr
+      .replace(/</g, "\\u003c")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
     const hydrated = html.replace(
       '<script id="cvHomeBootstrap"></script>',
-      `<script>window.__CV_INITIAL_HOME__=${safeJson};</script>`
+      () => `<script>window.__CV_INITIAL_HOME__=${safeJson};</script>`
     );
     const outBuf = Buffer.from(hydrated, "utf8");
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
