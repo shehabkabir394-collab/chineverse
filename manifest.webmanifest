@@ -1,0 +1,74 @@
+{
+  "id": "/",
+  "name": "MovieStream BD",
+  "short_name": "MovieStream",
+  "description": "Watch and download movies, web series, anime, K-Dramas and live sports offline on MovieStream BD.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#050711",
+  "background_color": "#050711",
+  "categories": ["entertainment", "video"],
+  "icons": [
+    {
+      "src": "/images/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/images/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/images/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Offline Videos",
+      "short_name": "Offline",
+      "description": "Watch downloaded movies and episodes without internet",
+      "url": "/saved.html?tab=offline",
+      "icons": [
+        {
+          "src": "/images/pwa-192x192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Trending",
+      "short_name": "Trending",
+      "description": "Browse trending movies and dramas",
+      "url": "/catalog.html?category=%2Fmostwatch%2F7d",
+      "icons": [
+        {
+          "src": "/images/pwa-192x192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Live Sports",
+      "short_name": "Sports",
+      "description": "Watch live cricket and football channels",
+      "url": "/sports.html",
+      "icons": [
+        {
+          "src": "/images/pwa-192x192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
+}

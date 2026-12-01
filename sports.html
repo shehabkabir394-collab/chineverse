@@ -4,6 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#050711">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="MovieStream BD">
   <meta name="description" content="Watch Live Sports cricket and football matches in HD on MovieStream BD.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="MovieStream BD">
@@ -15,6 +19,8 @@
   <meta name="twitter:image" content="https://moviestreambd.fun/images/og-cover.jpg">
   <title>Live Sports — MovieStream BD</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="apple-touch-icon" href="/images/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <script>
     window.__cvSportsPreload=(function(){try{return fetch("/api/movie-api/sports",{headers:{Accept:"application/json"}}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
@@ -22,12 +28,12 @@
   <link rel="stylesheet" href="css/cineverse-app-redesign.css?v=20261128-speed-1">
   <link rel="stylesheet" href="css/live-sports.css?v=20261124-90hz-4">
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
-  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261130-fb-2">
+  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261201-app-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
   <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js"></script>
   <script defer src="js/live-sports.js?v=20261130-cp-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261128-speed-1"></script>
-  <script defer src="js/movie-api-account.js?v=20261130-fb-2"></script>
+  <script defer src="js/movie-api-account.js?v=20261201-app-1"></script>
   <script>
     window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VK18GBQVWP');
     window.addEventListener('load',function(){setTimeout(function(){var s=document.createElement('script');s.async=true;s.src='https://www.googletagmanager.com/gtag/js?id=G-VK18GBQVWP';document.head.appendChild(s);},1200);},{once:true});
@@ -59,6 +65,10 @@
       </form>
 
       <div class="cv-header-actions">
+        <button type="button" class="cv-app-header-btn" data-open-app-install title="Download Android App">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Get App</span>
+        </button>
         <a class="cv-header-action-link cv-desktop-only" href="./">Home</a>
         <a class="cv-header-action-link cv-desktop-only" href="saved.html">My List</a>
       </div>
@@ -100,10 +110,11 @@
 
   <footer class="cv-footer">
     <span>MovieStream BD · Live Sports HLS Streaming</span>
-    <div style="display:flex;gap:16px">
+    <div style="display:flex;gap:16px;flex-wrap:wrap">
       <a href="./">Home</a>
       <a href="catalog.html">Catalog</a>
       <a href="saved.html">My List</a>
+      <button type="button" data-open-app-install style="background:none;border:0;color:#6ee7b7;font:inherit;font-weight:700;cursor:pointer;padding:0">Download App</button>
       <a href="privacy.html">Privacy</a>
     </div>
   </footer>

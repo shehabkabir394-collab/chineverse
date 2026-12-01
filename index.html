@@ -7,7 +7,12 @@
   <meta name="theme-color" content="#050711">
   <meta name="description" content="MovieStream BD — Discover and watch movies, series, anime, K-Dramas and live sports in one place.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <link rel="apple-touch-icon" href="images/moviestreambd-logo.svg">
+  <link rel="apple-touch-icon" href="/images/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="MovieStream BD">
   <link rel="canonical" href="https://moviestreambd.fun/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="MovieStream BD">
@@ -39,11 +44,11 @@
   </script>
   <link rel="stylesheet" href="css/cineverse-app-redesign.css?v=20261128-speed-1">
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
-  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261130-fb-2">
+  <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261201-app-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
-  <script defer src="js/movie-api-home.js?v=20261130-cp-3"></script>
+  <script defer src="js/movie-api-home.js?v=20261201-app-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
-  <script defer src="js/movie-api-account.js?v=20261130-fb-2"></script>
+  <script defer src="js/movie-api-account.js?v=20261201-app-1"></script>
   <script>
     window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VK18GBQVWP');
     window.addEventListener('load',function(){setTimeout(function(){var s=document.createElement('script');s.async=true;s.src='https://www.googletagmanager.com/gtag/js?id=G-VK18GBQVWP';document.head.appendChild(s);},1200);},{once:true});
@@ -98,6 +103,10 @@
       </form>
 
       <div class="cv-topbar-actions">
+        <button type="button" id="cvInstallAppBtn" class="cv-app-header-btn" data-open-app-install title="Download Android App">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Get App</span>
+        </button>
         <button type="button" id="cvNotifBtn" class="cv-bell-btn" aria-label="Notifications" aria-expanded="false" aria-haspopup="true" title="Notifications">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
           <span id="cvNotifBadge" class="cv-bell-badge" hidden>0</span>
@@ -171,6 +180,7 @@
       <a class="cv-more-foot-link" role="menuitem" href="sports.html">Live Sports</a>
       <a class="cv-more-foot-link" role="menuitem" href="saved.html">My List</a>
       <button type="button" class="cv-more-foot-link" data-open-request-modal role="menuitem" style="background:none;border:0;cursor:pointer">Request Movie</button>
+      <button type="button" class="cv-more-foot-link" data-open-app-install role="menuitem" style="background:none;border:0;cursor:pointer">📱 Download App</button>
       <a class="cv-more-foot-link" role="menuitem" href="catalog.html?view=categories">All Categories ›</a>
     </div>
   </div>
@@ -219,6 +229,7 @@
       <a href="sports.html">Live Sports</a>
       <a href="saved.html">My List</a>
       <button type="button" data-open-request-modal style="background:none;border:0;color:#fca5a5;font:inherit;font-weight:700;cursor:pointer;padding:0">Request Movie</button>
+      <button type="button" data-open-app-install style="background:none;border:0;color:#6ee7b7;font:inherit;font-weight:700;cursor:pointer;padding:0">Download App</button>
       <a href="privacy.html">Privacy</a>
     </div>
   </footer>

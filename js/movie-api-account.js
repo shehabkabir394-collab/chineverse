@@ -240,9 +240,64 @@
     scheduleScrollProgressUpdate();
   }
 
+  function isRunningStandalone() {
+    try {
+      return (
+        window.matchMedia?.("(display-mode: standalone)")?.matches ||
+        window.navigator.standalone === true
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function syncAppInstallButtons() {
+    const standalone = isRunningStandalone();
+    document.querySelectorAll("[data-open-app-install], #cvInstallAppBtn").forEach(el => {
+      if (el.dataset.keepVisibleInApp === "1") return;
+      el.hidden = standalone;
+    });
+  }
+
+  function registerAppServiceWorker() {
+    if (!("serviceWorker" in navigator)) return;
+    const registerNow = () => {
+      navigator.serviceWorker
+        .register("/service-worker.js", { scope: "/", updateViaCache: "none" })
+        .then(reg => {
+          reg.update().catch(() => {});
+          document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible" && navigator.onLine !== false) {
+              reg.update().catch(() => {});
+            }
+          });
+        })
+        .catch(() => {});
+    };
+    if (document.readyState === "complete") {
+      registerNow();
+    } else {
+      window.addEventListener("load", registerNow, { once: true });
+    }
+  }
+
+  registerAppServiceWorker();
+
   window.addEventListener("beforeinstallprompt", e => {
     e.preventDefault();
     deferredPrompt = e;
+    syncAppInstallButtons();
+    const modalBtn = $("#cvAppModalInstallBtn");
+    if (modalBtn) {
+      modalBtn.hidden = false;
+    }
+  });
+
+  window.addEventListener("appinstalled", () => {
+    deferredPrompt = null;
+    syncAppInstallButtons();
+    showToast("MovieStream BD App installed!");
+    closeAppDownloadModal();
   });
 
   function loadJsonList(key) {
@@ -535,53 +590,49 @@
     }
 
     if (meViewMode === "install") {
+      const standalone = isRunningStandalone();
       content.innerHTML = `
         <div class="cv-me-subhead">
-          <button type="button" class="cv-me-back-btn" data-me-view="hub">‹ Updates &amp; App Setup (v1.0)</button>
+          <button type="button" class="cv-me-back-btn" data-me-view="hub">‹ Android App &amp; Updates</button>
         </div>
         <div class="cv-me-install-box">
           <div id="cvUpdateStatusBox" class="cv-me-install-step">
-            <b>MovieStream BD v1.0</b>
-            <p>Checking live server status…</p>
+            <b>MovieStream BD App · Live Sync</b>
+            <p>${standalone ? "Running as installed app · Auto-syncs with website ✓" : "Install on Android for full-screen playback, auto-updates & offline saved videos."}</p>
           </div>
-          ${deferredPrompt ? `<button type="button" id="cvTriggerPwaInstall" class="cv-discover-cta" style="width:100%;margin:4px 0">Install MovieStream BD App</button>` : ""}
+          ${!standalone ? `<button type="button" id="cvMeOpenAppInstaller" class="cv-discover-cta" style="width:100%;margin:4px 0">⬇ Download / Install Android App</button>` : ""}
+          <a class="cv-util-pill" href="saved.html?tab=offline" style="justify-content:center;width:100%">📥 Open Offline Downloaded Videos</a>
           <div class="cv-me-install-step">
             <b>Android / Chrome</b>
-            <p>Tap browser menu (⋮) → <b>Add to Home screen</b> or <b>Install app</b> for full-screen playback.</p>
+            <p>Tap <b>Install App</b> or Chrome menu (⋮) → <b>Install app</b> / <b>Add to Home screen</b>. Updates automatically whenever the website updates.</p>
           </div>
           <div class="cv-me-install-step">
             <b>iPhone / iPad Safari</b>
             <p>Tap Share icon → scroll down → <b>Add to Home Screen</b>.</p>
           </div>
-          <div class="cv-me-install-step">
-            <b>Smart TV / Android TV / Chromecast</b>
-            <p>Open <b>${esc(location.origin)}</b> in TV Browser or use Chrome <b>Cast…</b> / Screen Mirroring.</p>
-          </div>
         </div>
       `;
+      $("#cvMeOpenAppInstaller")?.addEventListener("click", () => {
+        const meModal = $("#cvMePanel");
+        if (meModal) meModal.hidden = true;
+        openAppDownloadModal();
+      });
       Promise.allSettled([
-        fetch("/api/movie-api/status").then(r => r.json()),
-        fetch("/api/movie-api/app-info").then(r => r.json())
+        fetch("/api/app-download-config").then(r => r.json()),
+        fetch("/api/movie-api/status").then(r => r.json())
       ])
-        .then(([statusRes, infoRes]) => {
+        .then(([cfgRes, statusRes]) => {
           const box = $("#cvUpdateStatusBox");
           if (!box) return;
+          const cfg = cfgRes.status === "fulfilled" ? cfgRes.value : {};
           const d = statusRes.status === "fulfilled" ? statusRes.value : {};
-          const info = infoRes.status === "fulfilled" ? infoRes.value?.data || infoRes.value : {};
-          const ver = info?.versionName || info?.version || info?.latestVersion || "v1.0";
-          const dlUrl = info?.downloadUrl || info?.apkUrl || info?.url || "";
-          const safeDl = /^https?:\/\//i.test(String(dlUrl || "")) ? dlUrl : "";
-          const cpActive = d?.cinepulseConfigured ? "CinePulse Active" : "Standard";
-          box.innerHTML = `<b>MovieStream BD ${esc(String(ver))} · Up to date ✓</b>
-            <p>${esc(cpActive)} · ${esc(d?.provider || "Live Cinema Network")}${d?.activeMlbdMirror ? ` · Mirror active` : ""}.</p>
-            ${safeDl ? `<p style="margin-top:6px"><a class="cv-util-pill" href="${esc(safeDl)}" target="_blank" rel="noopener">Download Companion APK ›</a></p>` : ""}`;
+          const safeDl = /^https?:\/\//i.test(String(cfg?.apkUrl || "")) ? cfg.apkUrl : "";
+          const cpActive = d?.cinepulseConfigured ? "CinePulse Active" : "Live Network";
+          box.innerHTML = `<b>MovieStream BD · ${standalone ? "App Installed ✓" : "Up to date ✓"}</b>
+            <p>${esc(cpActive)} · Auto-syncs live with website &amp; supports offline video playback.</p>
+            ${safeDl ? `<p style="margin-top:8px"><a class="cv-util-pill" href="${esc(safeDl)}" target="_blank" rel="noopener">⬇ Download Android APK ›</a></p>` : ""}`;
         })
-        .catch(() => {
-          const box = $("#cvUpdateStatusBox");
-          if (box) {
-            box.innerHTML = `<b>MovieStream BD v1.0 · Latest Version</b><p>You are running the latest version.</p>`;
-          }
-        });
+        .catch(() => {});
       return;
     }
 
@@ -678,9 +729,9 @@
         <button type="button" class="cv-me-hub-row" data-me-view="install">
           <span class="cv-me-row-left">
             ${updateSvg}
-            <span>Check for Updates</span>
+            <span>Android App &amp; Updates</span>
           </span>
-          <span class="cv-me-row-right"><span>v1.0</span><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span>${isRunningStandalone() ? "Installed" : "Get App"}</span><span class="cv-me-chevron">›</span></span>
         </button>
 
         <button type="button" id="cvMeShareAppBtn" class="cv-me-hub-row">
@@ -862,15 +913,12 @@
   }
 
   const FB_PAGE_URL = "https://www.facebook.com/moviestreamBd";
-  const FB_DISMISSED_NAV_KEY = "cv_fb_dismissed_nav_v2";
+  const FB_SESSION_ENTERED_KEY = "cv_fb_entered_session_v3";
 
-  function closeFacebookFollowPopup(markDismissed = true) {
+  function closeFacebookFollowPopup() {
     const popup = $("#cvFbFollowModal");
     if (!popup || popup.hidden) return;
     popup.hidden = true;
-    if (markDismissed) {
-      try { sessionStorage.setItem(FB_DISMISSED_NAV_KEY, "1"); } catch {}
-    }
   }
 
   function showFacebookFollowPopup() {
@@ -907,12 +955,11 @@
 
       popup.addEventListener("click", e => {
         if (e.target === popup || e.target.closest(".cv-fb-close") || e.target.closest(".cv-fb-later-btn")) {
-          closeFacebookFollowPopup(true);
+          closeFacebookFollowPopup();
           return;
         }
         if (e.target.closest("[data-fb-follow-link]")) {
-          try { sessionStorage.setItem(FB_DISMISSED_NAV_KEY, "1"); } catch {}
-          closeFacebookFollowPopup(false);
+          closeFacebookFollowPopup();
           showToast("Thanks for following MovieStream BD!");
         }
       });
@@ -924,33 +971,217 @@
     const pathName = String(window.location.pathname || "/").toLowerCase();
     if (/\/(?:admin|community-admin|upload)\.html$/i.test(pathName)) return;
 
-    const isHomePage = pathName === "/" || pathName.endsWith("/index.html");
+    const isMovieFlowPage = /\/(?:watch|download)\.html$/i.test(pathName);
+    if (isMovieFlowPage) {
+      // Entering a movie must never show the popup, and exiting back out of it must not trigger it either.
+      try { sessionStorage.setItem(FB_SESSION_ENTERED_KEY, "1"); } catch {}
+      return;
+    }
+
     let navType = "";
     try {
       navType = performance.getEntriesByType?.("navigation")?.[0]?.type || "";
     } catch {}
     const isInternalNav = Boolean(document.referrer && document.referrer.startsWith(window.location.origin));
-
+    let alreadyEnteredSession = false;
     try {
-      localStorage.removeItem("cv_fb_followed_v1");
-      sessionStorage.removeItem("cv_fb_follow_dismissed_v1");
-      // Show on every fresh visit, page reload, or homepage load; only skip if user already dismissed in this session and clicked into a subpage internally
-      if (!isHomePage && isInternalNav && navType !== "reload" && sessionStorage.getItem(FB_DISMISSED_NAV_KEY) === "1") {
+      alreadyEnteredSession = sessionStorage.getItem(FB_SESSION_ENTERED_KEY) === "1";
+    } catch {}
+
+    // Show ONLY when freshly entering the website OR reloading the page.
+    // Never show on back_forward (exiting a movie) or internal navigation between pages.
+    if (navType !== "reload") {
+      if (navType === "back_forward" || isInternalNav || alreadyEnteredSession) {
         return;
       }
-    } catch {}
+    }
+
+    try { sessionStorage.setItem(FB_SESSION_ENTERED_KEY, "1"); } catch {}
 
     setTimeout(() => {
       const meOpen = $("#cvMePanel") && !$("#cvMePanel").hidden;
       const searchOpen = $("#cvSearchOverlay") && !$("#cvSearchOverlay").hidden;
-      if (meOpen || searchOpen) return;
+      const appOpen = $("#cvAppInstallModal") && !$("#cvAppInstallModal").hidden;
+      if (meOpen || searchOpen || appOpen) return;
       showFacebookFollowPopup();
     }, 650);
+  }
+
+  function closeAppDownloadModal() {
+    const modal = $("#cvAppInstallModal");
+    if (!modal) return;
+    modal.hidden = true;
+  }
+
+  async function triggerOneTapInstall(btnEl) {
+    if (!deferredPrompt) return false;
+    if (btnEl) {
+      btnEl.disabled = true;
+    }
+    try {
+      await deferredPrompt.prompt();
+      const choice = await deferredPrompt.userChoice.catch(() => ({ outcome: "dismissed" }));
+      if (choice?.outcome === "accepted") {
+        deferredPrompt = null;
+        syncAppInstallButtons();
+        closeAppDownloadModal();
+        showToast("Installing MovieStream BD Android App…");
+        return true;
+      }
+    } catch {}
+    if (btnEl) {
+      btnEl.disabled = false;
+    }
+    return false;
+  }
+
+  function openAppDownloadModal() {
+    let modal = $("#cvAppInstallModal");
+    const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent || "");
+    const isInAppWebView = /\b(?:fban|fbav|fb_iab|instagram|line|wv)\b/i.test(navigator.userAgent || "");
+    const standalone = isRunningStandalone();
+
+    if (!modal) {
+      modal = document.createElement("div");
+      modal.id = "cvAppInstallModal";
+      modal.className = "cv-app-modal-backdrop";
+      modal.hidden = true;
+      modal.innerHTML = `
+        <div class="cv-app-modal-card" role="dialog" aria-modal="true" aria-labelledby="cvAppModalTitle">
+          <button type="button" class="cv-app-modal-close" aria-label="Close">×</button>
+          <div class="cv-app-modal-head">
+            <img class="cv-app-modal-icon" src="/images/pwa-192x192.png" alt="MovieStream BD App">
+            <div>
+              <span class="cv-app-modal-badge">Official Android &amp; Mobile App</span>
+              <h2 id="cvAppModalTitle" class="cv-app-modal-title">MovieStream BD App</h2>
+              <p class="cv-app-modal-sub">ওয়েবসাইটের সাথে লাইভ আপডেট · অফলাইন ভিডিও প্লেয়ার</p>
+            </div>
+          </div>
+
+          <div class="cv-app-modal-features">
+            <div class="cv-app-feat"><b>🔄 Live Auto-Update</b><span>ওয়েবসাইট আপডেট হলে অ্যাপও সাথে সাথে আপডেট হবে</span></div>
+            <div class="cv-app-feat"><b>📥 Offline Video</b><span>সেভ করা মুভি ও সিরিজ ইন্টারনেট ছাড়াই চলবে</span></div>
+            <div class="cv-app-feat"><b>⚡ Full-Screen App</b><span>ব্রাউজার বার ছাড়াই ফাস্ট অ্যান্ড্রয়েড অ্যাপ অভিজ্ঞতা</span></div>
+          </div>
+
+          <div id="cvAppModalActions" class="cv-app-modal-actions"></div>
+          <div id="cvAppModalGuide" class="cv-app-modal-guide"></div>
+
+          <div class="cv-app-modal-foot">
+            <a class="cv-app-modal-offline-link" href="saved.html?tab=offline">📥 Offline Downloads দেখুন ›</a>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+
+      modal.addEventListener("click", async e => {
+        if (e.target === modal || e.target.closest(".cv-app-modal-close")) {
+          closeAppDownloadModal();
+          return;
+        }
+        const installBtn = e.target.closest("#cvAppModalInstallBtn");
+        if (installBtn) {
+          const ok = await triggerOneTapInstall(installBtn);
+          if (!ok && !deferredPrompt) {
+            showToast("নিচের নির্দেশনা দেখে Install App / Add to Home screen চাপুন");
+          }
+          return;
+        }
+        if (e.target.closest("#cvAppCopyUrlBtn")) {
+          try {
+            await navigator.clipboard.writeText(location.origin);
+            showToast("Website link copied! Open in Chrome to install.");
+          } catch {
+            showToast(location.origin);
+          }
+        }
+      });
+    }
+
+    const actionsEl = $("#cvAppModalActions");
+    const guideEl = $("#cvAppModalGuide");
+    if (actionsEl) {
+      if (standalone) {
+        actionsEl.innerHTML = `<div class="cv-app-installed-pill">✓ MovieStream BD App ইতিমধ্যে ইনস্টল করা আছে (Live Sync Active)</div>`;
+      } else {
+        actionsEl.innerHTML = `
+          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta" ${deferredPrompt ? "" : "hidden"}>
+            <span>⬇ Download &amp; Install App</span>
+          </button>
+          <div id="cvAppApkSlot"></div>
+        `;
+      }
+    }
+
+    if (guideEl) {
+      if (standalone) {
+        guideEl.innerHTML = `<p>আপনি সরাসরি অফিশিয়াল অ্যাপ থেকে ব্যবহার করছেন। ওয়েবসাইটে নতুন কিছু এলে অ্যাপে সাথে সাথে আপডেট পাবেন এবং Offline tab-এ সেভ করা ভিডিও ইন্টারনেট ছাড়াই চালাতে পারবেন।</p>`;
+      } else if (isInAppWebView) {
+        guideEl.innerHTML = `
+          <b>Facebook / In-App Browser ব্যবহার করছেন:</b>
+          <p>১. ডান কোণার <b>⋮</b> বা <b>⋯</b> মেনু থেকে <b>Open in Chrome / Browser</b> চাপুন।<br>২. তারপর <b>Download &amp; Install App</b> চাপলেই ফোনে অ্যাপ ইনস্টল হয়ে যাবে।</p>
+          <button type="button" id="cvAppCopyUrlBtn" class="cv-app-copy-btn">📋 Copy Website Link</button>
+        `;
+      } else if (isIOS) {
+        guideEl.innerHTML = `
+          <b>iPhone / iPad Safari-তে ইনস্টল করতে:</b>
+          <p>১. নিচের <b>Share</b> আইকনে চাপুন।<br>২. <b>Add to Home Screen</b> সিলেক্ট করে <b>Add</b> চাপুন।</p>
+        `;
+      } else {
+        guideEl.innerHTML = `
+          <b>Android Chrome-এ ইনস্টল করার নিয়ম:</b>
+          <p>${deferredPrompt ? "উপরের <b>Download &amp; Install App</b> বাটনে চাপলেই ফোনে অ্যাপ ইনস্টল হয়ে যাবে।" : "ব্রাউজারের উপরের <b>⋮</b> মেনুতে চাপুন → <b>Install app</b> অথবা <b>Add to Home screen</b> সিলেক্ট করুন।"}</p>
+        `;
+      }
+    }
+
+    modal.hidden = false;
+
+    if (!standalone) {
+      fetch("/api/app-download-config", { cache: "no-store" })
+        .then(r => r.json())
+        .then(cfg => {
+          const slot = $("#cvAppApkSlot");
+          const apkUrl = /^https?:\/\//i.test(String(cfg?.apkUrl || "")) ? cfg.apkUrl : "";
+          if (slot && apkUrl) {
+            slot.innerHTML = `<a class="cv-app-apk-link" href="${esc(apkUrl)}" download rel="noopener">📦 Download Android APK</a>`;
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function ensureOfflineBanner() {
+    let banner = $("#cvOfflineBanner");
+    if (!banner && document.body) {
+      banner = document.createElement("div");
+      banner.id = "cvOfflineBanner";
+      banner.className = "cv-offline-banner";
+      banner.hidden = true;
+      banner.setAttribute("role", "status");
+      banner.innerHTML = `
+        <span class="cv-offline-dot" aria-hidden="true"></span>
+        <span class="cv-offline-text">Offline Mode · ইন্টারনেট নেই</span>
+        <a class="cv-offline-btn" href="saved.html?tab=offline">▶ Offline Videos</a>
+      `;
+      document.body.appendChild(banner);
+    }
+    return banner;
+  }
+
+  function syncOfflineBanner() {
+    const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const banner = ensureOfflineBanner();
+    if (banner) {
+      banner.hidden = !isOffline;
+    }
   }
 
   window.CineVerseAccount = {
     open: showMe,
     openFacebookPopup: showFacebookFollowPopup,
+    openAppDownloadModal,
+    isStandalone: isRunningStandalone,
     getFamilySafe,
     setFamilySafe,
     getPlaybackMode,
@@ -967,9 +1198,17 @@
     if (modal && !modal.hidden) renderMeContent();
   });
 
+  window.addEventListener("online", syncOfflineBanner);
+  window.addEventListener("offline", syncOfflineBanner);
+
+  window.addEventListener("pagehide", () => {
+    closeFacebookFollowPopup();
+  });
+
   document.addEventListener("keydown", e => {
     if (e.key === "Escape") {
-      closeFacebookFollowPopup(true);
+      closeFacebookFollowPopup();
+      closeAppDownloadModal();
     }
   });
 
@@ -977,12 +1216,23 @@
     if (e.target.closest("#cvMeOpen, [data-open-me]")) {
       e.preventDefault();
       showMe();
+      return;
+    }
+    if (e.target.closest("[data-open-app-install], #cvInstallAppBtn")) {
+      e.preventDefault();
+      openAppDownloadModal();
     }
   });
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", maybeShowFacebookEntryPopup, { once: true });
-  } else {
+  const bootAccountUi = () => {
+    syncAppInstallButtons();
+    syncOfflineBanner();
     maybeShowFacebookEntryPopup();
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootAccountUi, { once: true });
+  } else {
+    bootAccountUi();
   }
 })();

@@ -73,13 +73,83 @@ try {
   }
 } catch {}
 
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261201";
+const API_CACHE = "moviestreambd-api-v20261201";
+const PRECACHE_URLS = [
+  "/",
+  "/index.html",
+  "/saved.html",
+  "/watch.html",
+  "/catalog.html",
+  "/download.html",
+  "/sports.html",
+  "/reels.html",
+  "/platform.html",
+  "/privacy.html",
+  "/manifest.webmanifest",
+  "/favicon.svg",
+  "/images/moviestreambd-logo.svg",
+  "/images/pwa-192x192.png",
+  "/images/pwa-512x512.png",
+  "/images/pwa-maskable-512x512.png",
+  "/images/apple-touch-icon.png",
+  "/css/cineverse-app-redesign.css",
+  "/css/movie-api-account.css",
+  "/css/liquid-glass-theme.css",
+  "/css/watch-enhancements.css",
+  "/css/style.css",
+  "/css/movie-api.css",
+  "/js/movie-api-home.js",
+  "/js/movie-api-discovery.js",
+  "/js/movie-api-account.js",
+  "/js/offline-downloads.js",
+  "/js/saved.js",
+  "/js/player.js",
+  "/js/movie-api-watch.js",
+  "/js/movie-api-catalog.js",
+  "/js/movie-api-download.js"
+];
+
+async function precacheAppShell() {
+  try {
+    const cache = await caches.open(APP_SHELL_CACHE);
+    await Promise.allSettled(
+      PRECACHE_URLS.map(async url => {
+        try {
+          const res = await fetch(url, { cache: "no-cache" });
+          if (res && res.ok) {
+            await cache.put(url, res);
+          }
+        } catch {}
+      })
+    );
+  } catch {}
+}
+
+async function cleanupOldAppCaches() {
+  try {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter(k => (k.startsWith("moviestreambd-shell-") || k.startsWith("moviestreambd-api-")) && k !== APP_SHELL_CACHE && k !== API_CACHE)
+        .map(k => caches.delete(k))
+    );
+  } catch {}
+}
+
 self.addEventListener("install", event => {
-  event.waitUntil(self.skipWaiting());
+  event.waitUntil(
+    Promise.all([
+      precacheAppShell(),
+      self.skipWaiting()
+    ])
+  );
 });
 
 self.addEventListener("activate", event => {
   event.waitUntil(
     (async () => {
+      await cleanupOldAppCaches();
       await self.clients.claim();
       await ensureBootReconciled();
     })()
@@ -1265,13 +1335,138 @@ async function buildSwExportResponse(requestUrl) {
   return new Response(stream, { status: 200, headers });
 }
 
+async function fetchWithTimeout(request, ms = 5000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(request, { signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleAppShellNavigation(request, reqUrl) {
+  const cache = await caches.open(APP_SHELL_CACHE);
+  const pathKey = reqUrl.pathname === "/" ? "/index.html" : reqUrl.pathname;
+  try {
+    const netRes = await fetchWithTimeout(request, 6500);
+    if (netRes && netRes.ok) {
+      cache.put(pathKey, netRes.clone()).catch(() => {});
+      if (reqUrl.pathname === "/") {
+        cache.put("/", netRes.clone()).catch(() => {});
+      }
+      return netRes;
+    }
+  } catch {}
+  return (
+    (await cache.match(request, { ignoreSearch: true })) ||
+    (await cache.match(pathKey, { ignoreSearch: true })) ||
+    (await cache.match("/index.html")) ||
+    (await cache.match("/saved.html")) ||
+    new Response("Offline — open Downloads to watch saved videos.", {
+      status: 503,
+      headers: { "Content-Type": "text/plain; charset=utf-8" }
+    })
+  );
+}
+
+async function handleLiveSyncedAsset(request, reqUrl) {
+  const cache = await caches.open(APP_SHELL_CACHE);
+  try {
+    const netRes = await fetchWithTimeout(request, 4500);
+    if (netRes && netRes.ok) {
+      cache.put(request, netRes.clone()).catch(() => {});
+      cache.put(reqUrl.pathname, netRes.clone()).catch(() => {});
+      return netRes;
+    }
+  } catch {}
+  return (
+    (await cache.match(request)) ||
+    (await cache.match(reqUrl.pathname, { ignoreSearch: true })) ||
+    (await cache.match(request, { ignoreSearch: true })) ||
+    new Response("", { status: 504 })
+  );
+}
+
+async function handleStaleWhileRevalidateAsset(request, reqUrl) {
+  const cache = await caches.open(APP_SHELL_CACHE);
+  const cached = (await cache.match(request)) || (await cache.match(reqUrl.pathname, { ignoreSearch: true }));
+  const netPromise = fetch(request)
+    .then(netRes => {
+      if (netRes && netRes.ok) {
+        cache.put(request, netRes.clone()).catch(() => {});
+      }
+      return netRes;
+    })
+    .catch(() => null);
+  return cached || (await netPromise) || new Response("", { status: 504 });
+}
+
+async function handleNetworkFirstApi(request) {
+  const cache = await caches.open(API_CACHE);
+  try {
+    const netRes = await fetchWithTimeout(request, 7000);
+    if (netRes && netRes.ok) {
+      cache.put(request, netRes.clone()).catch(() => {});
+      return netRes;
+    }
+  } catch {}
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  return new Response(JSON.stringify({ ok: false, offline: true, error: "Offline" }), {
+    status: 503,
+    headers: { "Content-Type": "application/json; charset=utf-8" }
+  });
+}
+
 self.addEventListener("fetch", event => {
   try {
-    const reqUrl = new URL(event.request.url);
-    if (reqUrl.origin === self.location.origin && reqUrl.pathname.startsWith("/sw-download-export/")) {
+    const req = event.request;
+    if (req.method !== "GET" || req.headers.has("range")) return;
+    const reqUrl = new URL(req.url);
+    if (reqUrl.origin !== self.location.origin) return;
+
+    if (reqUrl.pathname.startsWith("/sw-download-export/")) {
       event.respondWith(
         buildSwExportResponse(reqUrl).catch(err => new Response(err?.message || "Export failed", { status: 500 }))
       );
+      return;
+    }
+
+    if (
+      reqUrl.pathname.startsWith("/api/cinepulse-media") ||
+      reqUrl.pathname.startsWith("/api/mlbd-stream") ||
+      reqUrl.pathname.startsWith("/api/mlbd-hls") ||
+      reqUrl.pathname.startsWith("/api/sports-hls") ||
+      reqUrl.pathname.startsWith("/api/v1/events") ||
+      reqUrl.pathname.startsWith("/api/ios-hls")
+    ) {
+      return;
+    }
+
+    if (
+      reqUrl.pathname === "/api/movie-api/home" ||
+      reqUrl.pathname === "/api/movie-api/categories" ||
+      reqUrl.pathname === "/api/movie-api/sports"
+    ) {
+      event.respondWith(handleNetworkFirstApi(req));
+      return;
+    }
+
+    if (reqUrl.pathname.startsWith("/api/")) return;
+
+    if (req.mode === "navigate" || req.destination === "document" || /\.html?$/i.test(reqUrl.pathname) || reqUrl.pathname === "/") {
+      event.respondWith(handleAppShellNavigation(req, reqUrl));
+      return;
+    }
+
+    if (/\.(?:css|js|webmanifest)$/i.test(reqUrl.pathname)) {
+      event.respondWith(handleLiveSyncedAsset(req, reqUrl));
+      return;
+    }
+
+    if (reqUrl.pathname.startsWith("/images/") || reqUrl.pathname === "/favicon.svg") {
+      event.respondWith(handleStaleWhileRevalidateAsset(req, reqUrl));
     }
   } catch {}
 });
@@ -1282,6 +1477,12 @@ self.addEventListener("message", event => {
   const reply = data => {
     try { port?.postMessage(data); } catch {}
   };
+
+  if (msg.type === "SKIP_WAITING") {
+    self.skipWaiting();
+    reply({ ok: true });
+    return;
+  }
 
   if (msg.type === "SW_DL_START") {
     event.waitUntil(

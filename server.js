@@ -1103,6 +1103,20 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+app.get("/api/app-download-config", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const rawApk = String(process.env.ANDROID_APK_URL || "").trim();
+  const apkUrl = /^https?:\/\//i.test(rawApk) ? rawApk : "";
+  return res.json({
+    ok: true,
+    appName: "MovieStream BD",
+    version: BUILD_VERSION,
+    apkUrl,
+    liveSync: true,
+    offlineSupported: true
+  });
+});
+
 
 app.get("/api/cinepulse-health", async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
@@ -4348,7 +4362,8 @@ const STATIC_TEXT_MIME = {
   ".svg": "image/svg+xml; charset=utf-8",
   ".xml": "application/xml; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
-  ".json": "application/json; charset=utf-8"
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8"
 };
 const staticGzipCache = new Map();
 let indexHtmlTemplateCache = null;
@@ -4438,7 +4453,7 @@ app.use(async (req, res, next) => {
       staticGzipCache.set(resolved, entry);
     }
     const hasVersionQs = Boolean(req.query && req.query.v);
-    if (ext === ".html") {
+    if (ext === ".html" || reqPath === "/service-worker.js") {
       res.setHeader("Cache-Control", "no-cache, must-revalidate");
     } else if (ext === ".css" || ext === ".js") {
       res.setHeader("Cache-Control", hasVersionQs ? "public, max-age=3600, stale-while-revalidate=86400" : "public, max-age=300, must-revalidate");
@@ -4464,7 +4479,10 @@ app.use(
   express.static(__dirname, {
     extensions: ["html"],
     setHeaders: (res, filePath, _stat) => {
-      if (/\.html$/i.test(filePath)) {
+      if (/\.html$/i.test(filePath) || /[\\/]service-worker\.js$/i.test(filePath)) {
+        res.setHeader("Cache-Control", "no-cache, must-revalidate");
+      } else if (/\.webmanifest$/i.test(filePath)) {
+        res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache, must-revalidate");
       } else if (/\.(?:js|css)$/i.test(filePath)) {
         res.setHeader("Cache-Control", "public, max-age=300, must-revalidate");

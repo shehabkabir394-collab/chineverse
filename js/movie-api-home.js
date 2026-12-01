@@ -2156,14 +2156,14 @@
     return hasMb && hasMlbd;
   }
 
-  function readCachedHomeSnapshot() {
+  function readCachedHomeSnapshot(allowExpired = false) {
     try {
       const raw = localStorage.getItem(HOME_CACHE_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.data || !parsed.savedAt) return null;
       const maxTtl = isFullHomeContent(parsed.data) ? HOME_CACHE_TTL_MS : 90 * 1000;
-      if (Date.now() - Number(parsed.savedAt) > maxTtl) return null;
+      if (!allowExpired && Date.now() - Number(parsed.savedAt) > maxTtl) return null;
       if (!isUsableHomeSnapshot(parsed.data)) {
         localStorage.removeItem(HOME_CACHE_KEY);
         return null;
@@ -2416,8 +2416,19 @@
     } catch (err) {
       loadAllCategories(false);
       if (!renderedFromCache) {
+        const offlineSnapshot = readCachedHomeSnapshot(true);
+        if (offlineSnapshot) {
+          homeData = offlineSnapshot;
+          renderHomeView();
+          renderedFromCache = true;
+        }
+      }
+      if (!renderedFromCache) {
         statusEl.hidden = false;
-        statusEl.innerHTML = `Could not load catalog (${esc(err?.message || "Network error")}). <button type="button" id="cvRetryHomeInitBtn" class="cv-btn-glass" style="margin-left:10px;padding:6px 14px;font-size:13px">Retry</button>`;
+        const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+        statusEl.innerHTML = isOffline
+          ? `আপনি এখন Offline আছেন · সেভ করা ভিডিও দেখুন: <a class="cv-btn-glass" href="saved.html?tab=offline" style="margin-left:8px;padding:6px 14px;font-size:13px;text-decoration:none">📥 Offline Videos</a> <button type="button" id="cvRetryHomeInitBtn" class="cv-btn-glass" style="margin-left:6px;padding:6px 14px;font-size:13px">Retry</button>`
+          : `Could not load catalog (${esc(err?.message || "Network error")}). <a class="cv-btn-glass" href="saved.html?tab=offline" style="margin-left:8px;padding:6px 14px;font-size:13px;text-decoration:none">📥 Offline Videos</a> <button type="button" id="cvRetryHomeInitBtn" class="cv-btn-glass" style="margin-left:6px;padding:6px 14px;font-size:13px">Retry</button>`;
         const retryInitBtn = $("#cvRetryHomeInitBtn");
         if (retryInitBtn) {
           retryInitBtn.onclick = () => {
@@ -2697,10 +2708,12 @@
   }
 
   // === Real-Time SSE Auto-Sync Listener ===
+  let liveEventSource = null;
   function connectLiveEvents() {
-    if (typeof EventSource === "undefined") return;
+    if (typeof EventSource === "undefined" || navigator.onLine === false || liveEventSource) return;
     try {
       const es = new EventSource("/api/v1/events");
+      liveEventSource = es;
       es.addEventListener("catalog_update", ev => {
         try {
           const d = JSON.parse(ev.data || "{}");
@@ -2732,6 +2745,11 @@
       });
     } catch {}
   }
+
+  window.addEventListener("online", () => {
+    connectLiveEvents();
+    if (!homeData) init({ forceFresh: true });
+  });
 
   init();
   setTimeout(() => {
