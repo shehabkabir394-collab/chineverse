@@ -7,6 +7,7 @@
   const RANGE_FETCH_SIZE = 10 * 1024 * 1024; // 10 MiB HTTP Range spans: 2.5x fewer requests, prevents CDN 429 bursts
   const READ_IDLE_TIMEOUT_MS = 28000;
   const MAX_RETRIES = 12;
+  const MAX_SOURCE_REFRESHES = 6;
 
   const activeJobs = new Map(); // id -> { abortController, promise }
   const swActiveIds = new Set();
@@ -331,8 +332,98 @@
     return 0;
   }
 
+  async function verifyStreamEofAtOffset(url, offset, signal) {
+    try {
+      const probeRes = await fetch(
+        url,
+        fetchInitForUrl(url, {
+          method: "GET",
+          headers: { Range: `bytes=${offset}-${offset}` },
+          cache: "no-store",
+          signal
+        })
+      );
+      const cr = parseTotalFromContentRange(probeRes.headers.get("content-range"));
+      const cl = Number(probeRes.headers.get("content-length") || 0);
+      try { await probeRes.body?.cancel(); } catch {}
+      if (probeRes.status === 416) {
+        if (cr?.total >= 32768) {
+          return { eof: offset === cr.total, total: cr.total };
+        }
+        return { eof: false, total: 0 };
+      }
+      if (probeRes.status === 206) {
+        return { eof: false, total: cr?.total >= 32768 ? cr.total : 0 };
+      }
+      if (probeRes.status === 200 && cl >= 32768) {
+        return { eof: offset === cl, total: cl };
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") throw err;
+    }
+    return { eof: false, total: 0 };
+  }
+
+  async function refreshExpiredSourceInPage(meta, knownExpectedBytes = 0, signal = undefined) {
+    if (!meta?.path) return null;
+    try {
+      const qs = new URLSearchParams({
+        path: String(meta.path),
+        title: String(meta.title || ""),
+        se: String(meta.se || 0),
+        ep: String(meta.ep || 1)
+      });
+      const r = await fetch(`/api/movie-api/stream?${qs.toString()}`, { cache: "no-store", signal });
+      if (!r.ok) return null;
+      const data = await r.json().catch(() => null);
+      const list = Array.isArray(data?.sources) ? data.sources : [];
+      const mp4s = list.filter(s => s?.url && !/\.m3u8(?:$|[?#])/i.test(s.url) && !/\/api\/mlbd-hls\.m3u8/i.test(s.url));
+      if (!mp4s.length) return null;
+      const expectedBytes = Number(knownExpectedBytes || meta.totalBytes || 0);
+      const decorate = raw => {
+        const u = new URL(raw, location.origin);
+        if (
+          u.origin === location.origin &&
+          (u.pathname === "/api/cinepulse-media" || u.pathname === "/api/mlbd-stream.mp4" || u.pathname === "/api/movie-api/download-file")
+        ) {
+          u.searchParams.set("download", "1");
+          return u.pathname + u.search;
+        }
+        return u.href;
+      };
+
+      let match =
+        (expectedBytes > 0 && mp4s.find(s => Number(s.size) > 0 && Math.abs(Number(s.size) - expectedBytes) <= 4096)) ||
+        null;
+
+      if (!match && expectedBytes > 0) {
+        const ordered = [
+          ...mp4s.filter(s => meta.quality && s.quality === meta.quality),
+          ...mp4s.filter(s => !meta.quality || s.quality !== meta.quality)
+        ].slice(0, 4);
+        for (const cand of ordered) {
+          const candUrl = decorate(cand.url);
+          const sz = await probeTotalLength(candUrl, signal).catch(() => 0);
+          if (sz > 0 && Math.abs(sz - expectedBytes) <= 4096) {
+            match = cand;
+            break;
+          }
+        }
+      }
+
+      if (!match) {
+        match = (meta.quality && mp4s.find(s => s.quality === meta.quality)) || mp4s[0];
+      }
+      const nextUrl = decorate(match.url);
+      const nextFb = match.proxyUrl && match.proxyUrl !== match.url ? decorate(match.proxyUrl) : "";
+      return { url: nextUrl, fallbackUrl: nextFb };
+    } catch {
+      return null;
+    }
+  }
+
   /**
-   * Streams URL from `startOffset` in bounded 4 MiB Range steps with exact-byte continuation.
+   * Streams URL from `startOffset` in bounded Range steps with exact-byte continuation and token refresh.
    * Calls `onBytes(Uint8Array, totalBytes)` sequentially as bytes arrive, so nothing is wasted on drops.
    */
   async function resumableRangeDownload({
@@ -343,16 +434,19 @@
     signal,
     onBytes,
     onProgress,
-    onUrlSwitch = null
+    onUrlSwitch = null,
+    onRefreshSource = null
   }) {
     let activeUrl = url;
+    let activeFallback = fallbackUrl;
     let switchedToFallback = false;
+    let sourceRefreshCount = 0;
     let offset = Math.max(0, Number(startOffset) || 0);
     let totalBytes = Math.max(0, Number(knownTotal) || 0);
     if (!totalBytes) {
       totalBytes = await probeTotalLength(activeUrl, signal);
-      if (!totalBytes && fallbackUrl && fallbackUrl !== activeUrl) {
-        const fbTotal = await probeTotalLength(fallbackUrl, signal);
+      if (!totalBytes && activeFallback && activeFallback !== activeUrl) {
+        const fbTotal = await probeTotalLength(activeFallback, signal);
         if (fbTotal > 0) {
           totalBytes = fbTotal;
         }
@@ -380,7 +474,6 @@
       let res = null;
       let reader = null;
       let progressInAttempt = 0;
-      let serverIgnoredRange = false;
 
       try {
         res = await fetch(
@@ -425,25 +518,31 @@
 
         const cr = parseTotalFromContentRange(res.headers.get("content-range"));
         if (cr?.total > 0) {
-          if (totalBytes > 0 && Math.abs(cr.total - totalBytes) > 4096) {
+          if (offset > 0 && totalBytes > 0 && Math.abs(cr.total - totalBytes) > 4096) {
             try { await res.body?.cancel(); } catch {}
             throw Object.assign(new Error(`Source size mismatch (${formatBytes(cr.total)} vs ${formatBytes(totalBytes)})`), { httpStatus: 409 });
           }
-          if (totalBytes === 0 || cr.total > totalBytes) totalBytes = cr.total;
+          if (totalBytes === 0 || (offset === 0 && cr.total >= 32768) || cr.total > totalBytes) {
+            totalBytes = cr.total;
+          }
         } else if (res.status === 200) {
-          serverIgnoredRange = true;
           const cl = Number(res.headers.get("content-length") || 0);
           if (cl > 0 && cl < 32768) {
             try { await res.body?.cancel(); } catch {}
             throw Object.assign(new Error("Download response was too small to be a video"), { httpStatus: 502 });
           }
           if (cl >= 32768) {
-            if (totalBytes > 0 && Math.abs(cl - totalBytes) > 4096) {
+            if (offset > 0 && totalBytes > 0 && Math.abs(cl - totalBytes) > 4096) {
               try { await res.body?.cancel(); } catch {}
               throw Object.assign(new Error(`Source size mismatch (${formatBytes(cl)} vs ${formatBytes(totalBytes)})`), { httpStatus: 409 });
             }
-            if (totalBytes === 0) totalBytes = cl;
+            if (totalBytes === 0 || offset === 0) totalBytes = cl;
           }
+        }
+
+        if (res.status === 206 && cr && cr.start > offset) {
+          try { await res.body?.cancel(); } catch {}
+          throw Object.assign(new Error(`Upstream range gap (${cr.start} > ${offset})`), { httpStatus: 502 });
         }
 
         // If upstream sent full file (200) or earlier offset (206), skip bytes up to `offset`
@@ -514,12 +613,24 @@
           onProgress?.(offset, totalBytes, speedBps);
         }
 
-        if (serverIgnoredRange && totalBytes === 0 && initialOffset === 0 && streamReachedEof && progressInAttempt >= 32768) {
-          totalBytes = offset;
-          break;
-        }
         if (totalBytes > 0 && offset >= totalBytes) {
           break;
+        }
+        if (totalBytes === 0 && streamReachedEof && offset >= 32768) {
+          const eofCheck = await verifyStreamEofAtOffset(activeUrl, offset, signal);
+          if (eofCheck.total >= 32768 && eofCheck.total > totalBytes) {
+            totalBytes = eofCheck.total;
+          }
+          if (eofCheck.eof) {
+            totalBytes = offset;
+            break;
+          }
+          if (eofCheck.total > offset) {
+            throw Object.assign(new Error(`Stream ended early at ${formatBytes(offset)} / ${formatBytes(eofCheck.total)}`), { httpStatus: 502 });
+          }
+        }
+        if (streamReachedEof && totalBytes > 0 && offset < totalBytes) {
+          throw Object.assign(new Error(`Stream dropped early at ${formatBytes(offset)} / ${formatBytes(totalBytes)}`), { httpStatus: 502 });
         }
         if (progressInAttempt === 0) {
           throw Object.assign(new Error("Server returned an empty or truncated stream"), { httpStatus: 502 });
@@ -533,27 +644,54 @@
         consecutiveErrors++;
         const st = Number(err?.httpStatus || 0);
         const immediateSwitch =
-          err instanceof TypeError || st === 401 || st === 403 || st === 404 || st === 409 || st === 416;
+          err instanceof TypeError || err?.name === "TimeoutError" || st === 400 || st === 401 || st === 403 || st === 404 || st === 409 || st === 410 || st === 416;
         if (
-          fallbackUrl &&
+          activeFallback &&
           !switchedToFallback &&
-          fallbackUrl !== activeUrl &&
+          activeFallback !== activeUrl &&
           (immediateSwitch || consecutiveErrors >= 2)
         ) {
           switchedToFallback = true;
           let canSwitch = true;
           if (offset > 0 && totalBytes > 0) {
-            const fbTotal = await probeTotalLength(fallbackUrl, signal).catch(() => 0);
+            const fbTotal = await probeTotalLength(activeFallback, signal).catch(() => 0);
             if (!fbTotal || Math.abs(fbTotal - totalBytes) > 4096) {
               canSwitch = false;
             }
           }
           if (canSwitch) {
-            activeUrl = fallbackUrl;
+            activeUrl = activeFallback;
             consecutiveErrors = 0;
             onUrlSwitch?.(activeUrl);
             continue;
           }
+        }
+        const shouldRefresh =
+          st === 400 || st === 401 || st === 403 || st === 404 || st === 409 || st === 410 || st === 416 ||
+          st === 502 || st === 503 || st === 504 || err instanceof TypeError || err?.name === "TimeoutError" ||
+          consecutiveErrors >= 3;
+        if (shouldRefresh && sourceRefreshCount < MAX_SOURCE_REFRESHES && typeof onRefreshSource === "function") {
+          sourceRefreshCount++;
+          try {
+            const fresh = await onRefreshSource(totalBytes);
+            if (fresh?.url) {
+              let canUseFresh = true;
+              if (offset > 0 && totalBytes > 0) {
+                const freshTotal = await probeTotalLength(fresh.url, signal).catch(() => 0);
+                if (!freshTotal || Math.abs(freshTotal - totalBytes) > 4096) {
+                  canUseFresh = false;
+                }
+              }
+              if (canUseFresh) {
+                activeUrl = fresh.url;
+                activeFallback = fresh.fallbackUrl || "";
+                switchedToFallback = false;
+                consecutiveErrors = 0;
+                onUrlSwitch?.(activeUrl);
+                continue;
+              }
+            }
+          } catch {}
         }
         if (consecutiveErrors > MAX_RETRIES) {
           throw err;
@@ -638,7 +776,7 @@
     return true;
   }
 
-  async function downloadToDevice({ url, fallbackUrl = "", filename, onProgress, signal }) {
+  async function downloadToDevice({ url, fallbackUrl = "", filename, onProgress, signal, path = "", title = "", se = 0, ep = 1, quality = "", expectedSize = 0, onRefreshSource = null }) {
     let directWriter = await tryOpenDirectDiskWriter(filename);
     let opfsRoot = null;
     let opfsName = "";
@@ -678,7 +816,7 @@
         };
         const directSaveTarget = !isSameOrig(url) && fallbackUrl && isSameOrig(fallbackUrl) ? fallbackUrl : url;
         triggerDirectStreamSave(directSaveTarget, filename);
-        return { size: probedSize, streamedToDisk: true };
+        return { size: probedSize, streamedToDisk: false, delegatedToBrowser: true };
       }
       memChunks = [];
     }
@@ -691,12 +829,21 @@
     };
     window.addEventListener("pagehide", cleanupOpfsNow, { once: true });
 
+    const refreshFn =
+      typeof onRefreshSource === "function"
+        ? onRefreshSource
+        : path
+          ? expected => refreshExpiredSourceInPage({ path, title, se, ep, quality, totalBytes: expectedSize }, expected, signal)
+          : null;
+
     try {
       const result = await resumableRangeDownload({
         url,
         fallbackUrl,
+        knownTotal: Number(expectedSize || 0) || 0,
         signal,
         onProgress,
+        onRefreshSource: refreshFn,
         onBytes: async chunk => {
           if (activeWriter) {
             await activeWriter.write(chunk);
@@ -788,9 +935,9 @@
     await txDone(tx);
   }
 
-  async function putChunkRecord(videoId, index, uint8) {
+  async function putChunkAndUpdateRecord(videoId, index, uint8, record) {
     const db = await openDb();
-    const tx = db.transaction("chunks", "readwrite");
+    const tx = db.transaction(["chunks", "videos"], "readwrite");
     tx.objectStore("chunks").put({
       key: `${videoId}::${index}`,
       videoId,
@@ -798,7 +945,14 @@
       size: uint8.byteLength,
       data: uint8.buffer.slice(uint8.byteOffset, uint8.byteOffset + uint8.byteLength)
     });
+    if (record) {
+      tx.objectStore("videos").put(record);
+    }
     await txDone(tx);
+  }
+
+  async function putChunkRecord(videoId, index, uint8) {
+    return await putChunkAndUpdateRecord(videoId, index, uint8, null);
   }
 
   async function getDownload(id) {
@@ -867,13 +1021,13 @@
     if (
       existingRecord &&
       Number(existingRecord.chunkCount) === count &&
-      Number(existingRecord.downloadedBytes) > 0
+      Number(existingRecord.committedBytes) > 0 &&
+      Number(existingRecord.committedBytes) === Number(existingRecord.downloadedBytes)
     ) {
-      return { count, bytes: Number(existingRecord.downloadedBytes) };
+      return { count, bytes: Number(existingRecord.committedBytes) };
     }
 
-    let totalSavedBytes = 0;
-    let maxIndex = -1;
+    const sizeByIndex = new Map();
     await new Promise((resolve, reject) => {
       const req = idx.openCursor(id);
       req.onsuccess = () => {
@@ -883,15 +1037,23 @@
           return;
         }
         const val = cursor.value;
-        totalSavedBytes += Number(val?.size || val?.data?.byteLength || 0);
-        if (Number.isFinite(Number(val?.index)) && Number(val.index) > maxIndex) {
-          maxIndex = Number(val.index);
+        const chunkIndex = Number(val?.index);
+        const chunkSize = Number(val?.size || val?.data?.byteLength || 0);
+        if (Number.isInteger(chunkIndex) && chunkIndex >= 0 && chunkSize > 0) {
+          sizeByIndex.set(chunkIndex, chunkSize);
         }
         cursor.continue();
       };
       req.onerror = () => reject(req.error || new Error("Chunk cursor failed"));
     });
-    return { count: Math.max(count, maxIndex + 1), bytes: totalSavedBytes };
+
+    let contiguousCount = 0;
+    let contiguousBytes = 0;
+    while (sizeByIndex.has(contiguousCount)) {
+      contiguousBytes += sizeByIndex.get(contiguousCount);
+      contiguousCount++;
+    }
+    return { count: contiguousCount, bytes: contiguousBytes };
   }
 
   function startDownload(opts, onProgress) {
@@ -917,6 +1079,7 @@
             se: opts.se ?? 0,
             ep: opts.ep ?? 1,
             quality: opts.quality || "HD",
+            totalBytes: Number(opts.totalBytes || 0) || 0,
             url: opts.url || "",
             fallbackUrl: opts.fallbackUrl || "",
             posterUrl: opts.posterUrl || "",
@@ -971,6 +1134,7 @@
         mimeType: "video/mp4",
         totalBytes: Number(existing?.totalBytes || opts.totalBytes || 0),
         downloadedBytes: existingBytes,
+        committedBytes: existingBytes,
         chunkCount: existingCount,
         chunkSize: CHUNK_SIZE,
         posterDataUrl: existing?.posterDataUrl || "",
@@ -984,7 +1148,7 @@
       await putVideoRecord(record);
       emitChange({ id, status: "downloading", downloadedBytes: existingBytes, totalBytes: record.totalBytes });
 
-      // Cache poster & VTT subtitles in parallel (non-blocking if offline-first)
+      // Cache poster & VTT subtitles in parallel (merge safely into latest DB record)
       Promise.all([
         !record.posterDataUrl && (opts.posterUrl || record.posterFallbackUrl)
           ? fetchPosterDataUrl(opts.posterUrl || record.posterFallbackUrl, record.posterFallbackUrl)
@@ -993,22 +1157,18 @@
           ? fetchOfflineSubtitles(opts.subtitles)
           : Promise.resolve([])
       ]).then(async ([pData, subData]) => {
-        let changed = false;
-        if (pData) {
-          record.posterDataUrl = pData;
-          changed = true;
-        }
-        if (subData.length) {
-          record.subtitles = subData;
-          changed = true;
-        }
-        if (changed) {
-          record.updatedAt = Date.now();
-          await putVideoRecord(record).catch(() => {});
-        }
+        if (!pData && !subData.length) return;
+        if (pData) record.posterDataUrl = pData;
+        if (subData.length) record.subtitles = subData;
+        const latest = (await getDownload(id)) || record;
+        if (pData) latest.posterDataUrl = pData;
+        if (subData.length) latest.subtitles = subData;
+        latest.updatedAt = Date.now();
+        await putVideoRecord(latest).catch(() => {});
       });
 
       let nextChunkIndex = existingCount;
+      let committedBytes = existingBytes;
       let pendingParts = [];
       let pendingBytes = 0;
 
@@ -1022,15 +1182,24 @@
         }
         pendingParts = [];
         pendingBytes = 0;
-        await putChunkRecord(id, nextChunkIndex, merged);
-        nextChunkIndex++;
-        record.chunkCount = nextChunkIndex;
-        record.downloadedBytes = existingBytes + flushedTotal;
-        record.updatedAt = Date.now();
-        await putVideoRecord(record);
+        const idxToWrite = nextChunkIndex;
+        const nextCommittedBytes = committedBytes + merged.byteLength;
+        const nextRecord = {
+          ...record,
+          chunkCount: idxToWrite + 1,
+          downloadedBytes: nextCommittedBytes,
+          committedBytes: nextCommittedBytes,
+          updatedAt: Date.now()
+        };
+        await putChunkAndUpdateRecord(id, idxToWrite, merged, nextRecord);
+        nextChunkIndex = idxToWrite + 1;
+        committedBytes = nextCommittedBytes;
+        record.chunkCount = nextRecord.chunkCount;
+        record.downloadedBytes = nextCommittedBytes;
+        record.committedBytes = nextCommittedBytes;
+        record.updatedAt = nextRecord.updatedAt;
       };
 
-      let flushedTotal = 0;
       let lastUiTick = 0;
 
       try {
@@ -1043,20 +1212,19 @@
           onUrlSwitch: nextUrl => {
             record.sourceUrl = nextUrl;
           },
+          onRefreshSource: expectedTotal => refreshExpiredSourceInPage(record, expectedTotal, abortController.signal),
           onBytes: async (chunk, detectedTotal) => {
             if (detectedTotal > 0 && detectedTotal !== record.totalBytes) {
               record.totalBytes = detectedTotal;
             }
             pendingParts.push(chunk.slice());
             pendingBytes += chunk.byteLength;
-            flushedTotal += chunk.byteLength;
             if (pendingBytes >= CHUNK_SIZE) {
               await flushPending();
             }
           },
           onProgress: (done, total, speedBps) => {
             if (total > 0) record.totalBytes = total;
-            record.downloadedBytes = done;
             const nowMs = Date.now();
             if (nowMs - lastUiTick > 220) {
               lastUiTick = nowMs;
@@ -1067,11 +1235,12 @@
         });
 
         await flushPending();
-        if (res.totalBytes < 32768 || res.downloadedBytes !== res.totalBytes) {
-          throw new Error(`Incomplete download (${formatBytes(res.downloadedBytes)} / ${formatBytes(res.totalBytes) || "?"})`);
+        if (res.totalBytes < 32768 || committedBytes !== res.totalBytes) {
+          throw new Error(`Incomplete download (${formatBytes(committedBytes)} / ${formatBytes(res.totalBytes) || "?"})`);
         }
         record.totalBytes = res.totalBytes;
-        record.downloadedBytes = res.downloadedBytes;
+        record.downloadedBytes = committedBytes;
+        record.committedBytes = committedBytes;
         record.status = "complete";
         record.error = "";
         record.updatedAt = Date.now();
@@ -1084,21 +1253,23 @@
         try {
           await flushPending();
         } catch {}
+        record.downloadedBytes = committedBytes;
+        record.committedBytes = committedBytes;
         if (err?.name === "AbortError") {
           record.status = "paused";
           record.error = "";
           record.updatedAt = Date.now();
           await putVideoRecord(record).catch(() => {});
-          onProgress?.({ id, downloadedBytes: record.downloadedBytes, totalBytes: record.totalBytes, speedBps: 0, status: "paused" });
-          emitChange({ id, status: "paused", downloadedBytes: record.downloadedBytes, totalBytes: record.totalBytes });
+          onProgress?.({ id, downloadedBytes: committedBytes, totalBytes: record.totalBytes, speedBps: 0, status: "paused" });
+          emitChange({ id, status: "paused", downloadedBytes: committedBytes, totalBytes: record.totalBytes });
           return record;
         }
         record.status = "error";
         record.error = err?.message || "Download interrupted";
         record.updatedAt = Date.now();
         await putVideoRecord(record).catch(() => {});
-        onProgress?.({ id, downloadedBytes: record.downloadedBytes, totalBytes: record.totalBytes, speedBps: 0, status: "error", error: record.error });
-        emitChange({ id, status: "error", downloadedBytes: record.downloadedBytes, totalBytes: record.totalBytes, error: record.error });
+        onProgress?.({ id, downloadedBytes: committedBytes, totalBytes: record.totalBytes, speedBps: 0, status: "error", error: record.error });
+        emitChange({ id, status: "error", downloadedBytes: committedBytes, totalBytes: record.totalBytes, error: record.error });
         throw err;
       } finally {
         activeJobs.delete(id);
@@ -1223,10 +1394,19 @@
   }
 
   async function exportToDevice(id) {
-    const { meta, blob } = await getVideoBlob(id);
+    const meta = await getDownload(id);
+    if (!meta) throw new Error("Offline video not found");
     const clean = String(meta.title || "MovieStreamBD").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim();
     const ep = meta.episodeLabel ? ` - ${meta.episodeLabel}` : "";
     const filename = `${clean}${ep} - ${meta.quality || "HD"}.mp4`;
+
+    if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+      const exportUrl = `/sw-download-export/${encodeURIComponent(id)}?filename=${encodeURIComponent(filename)}`;
+      triggerDirectStreamSave(exportUrl, filename);
+      return filename;
+    }
+
+    const { blob } = await getVideoBlob(id);
     const writer = await tryOpenDirectDiskWriter(filename);
     if (writer) {
       await writer.write(blob);

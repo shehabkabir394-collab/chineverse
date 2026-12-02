@@ -823,17 +823,17 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     throw err;
   }
 
-  // If browser sent stale If-Range on resume and CDN responded 200 (byte 0) instead of 206, retry without If-Range
+  // If browser sent stale If-Range on resume and CDN responded 200 (byte 0) or 412 instead of 206, retry without If-Range
   if (
     req.method === "GET" &&
     isResumeRange &&
-    upstream.status === 200 &&
+    (upstream.status === 200 || upstream.status === 412) &&
     clientIfRange &&
     headers.get("range")
   ) {
     const upCt = (upstream.headers.get("content-type") || "").toLowerCase();
     const upCl = Number(upstream.headers.get("content-length") || 0);
-    if (!upCt.includes("html") && !upCt.includes("json") && (!expectedSize || !upCl || Math.abs(upCl - expectedSize) <= 4096)) {
+    if (upstream.status === 412 || (!upCt.includes("html") && !upCt.includes("json") && (!expectedSize || !upCl || Math.abs(upCl - expectedSize) <= 4096))) {
       try { await upstream.body?.cancel(); } catch {}
       const retryHeaders = new Headers(activeHeaders);
       retryHeaders.delete("if-range");
@@ -1066,6 +1066,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
   if (forceDownload) {
     res.setHeader("content-disposition", buildDownloadDisposition(customFilename));
     res.setHeader("cache-control", "private, no-store");
+    res.setHeader("x-accel-buffering", "no");
   } else {
     res.setHeader("vary", "Range");
     res.setHeader(
@@ -1139,7 +1140,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
   let bytesSent = 0;
   let currentUpstream = upstream;
   let initialPrefetched = prefetched;
-  let skipInitialBytes = 0;
+  let skipInitialBytes = downloadPlan?.skipInitialBytes || 0;
   let currentPassWasBounded206 = Boolean(
     upstream.status === 206 &&
     ((rangeInfo && (targetEndByte == null || rangeInfo.end < targetEndByte)) || initialUpstreamReqEnd != null)
@@ -1148,9 +1149,36 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     ? (initialUpstreamReqEnd - startOffset + 1)
     : (rangeInfo?.length || 0);
   let consecutiveFailures = 0;
+  let consecutiveZeroReads = 0;
   let totalRetries = 0;
+  let refreshAttempts = 0;
   const MAX_CONSECUTIVE_FAILURES = 12;
   const MAX_TOTAL_RETRIES = 180;
+  const MAX_REFRESH_ATTEMPTS = 5;
+  const refreshTargetUrl = typeof streamOpts?.refreshTargetUrl === "function" ? streamOpts.refreshTargetUrl : null;
+
+  const tryRefreshMidStream = async (offset, reason) => {
+    if (!refreshTargetUrl || refreshAttempts >= MAX_REFRESH_ATTEMPTS) return false;
+    refreshAttempts++;
+    try {
+      const refreshed = await refreshTargetUrl({
+        expectedSize: authoritativeTotalSize || expectedSize,
+        offset,
+        reason
+      });
+      if (refreshed?.targetUrl) {
+        targetUrl = refreshed.targetUrl;
+        const nextHdrs = new Headers({
+          "User-Agent": MOVIEBOX_UA,
+          Accept: req.get("accept") || "*/*",
+          ...(refreshed.extraHeaders || extraHeaders || {})
+        });
+        activeHeaders = nextHdrs;
+        return true;
+      }
+    } catch {}
+    return false;
+  };
 
   while (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
     let streamBroken = false;
@@ -1178,6 +1206,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
             bytesSent += slice.byteLength;
             bytesInPass += slice.byteLength;
             consecutiveFailures = 0;
+            consecutiveZeroReads = 0;
           }
           return expectedLength > 0 && bytesSent >= expectedLength;
         };
@@ -1228,8 +1257,16 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
         return res.end();
       }
     } else if (!streamBroken) {
-      if (!currentPassWasBounded206 || (currentPassRequestedLen > 0 && bytesInPass < currentPassRequestedLen)) {
+      if (!currentPassWasBounded206) {
         return res.end();
+      }
+      if (bytesInPass === 0) {
+        consecutiveZeroReads++;
+        if (consecutiveZeroReads >= 2 && bytesSent > 0) {
+          return res.end();
+        }
+      } else {
+        consecutiveZeroReads = 0;
       }
     }
 
@@ -1243,6 +1280,9 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     } else {
       consecutiveFailures = bytesInPass === 0 ? consecutiveFailures + 1 : 1;
       totalRetries++;
+      if (consecutiveFailures >= 3 && refreshTargetUrl) {
+        await tryRefreshMidStream(startOffset + bytesSent, "consecutive-failures");
+      }
       if (consecutiveFailures > MAX_CONSECUTIVE_FAILURES || totalRetries > MAX_TOTAL_RETRIES) {
         console.error(`[cinepulse-media gave up after ${totalRetries} retries (${consecutiveFailures} consecutive) at ${bytesSent}/${expectedLength}]`);
         return res.destroy();
@@ -1277,6 +1317,16 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
         return res.end();
       }
       if (
+        resumed.upstream.status === 401 ||
+        resumed.upstream.status === 403 ||
+        resumed.upstream.status === 404 ||
+        resumed.upstream.status === 410
+      ) {
+        try { await resumed.upstream.body?.cancel(); } catch {}
+        await tryRefreshMidStream(nextByte, `http-${resumed.upstream.status}`);
+        continue;
+      }
+      if (
         (!resumed.upstream.ok && resumed.upstream.status !== 206) ||
         isNonVideoPayloadHeaders({
           contentType: resumed.upstream.headers.get("content-type") || "",
@@ -1299,18 +1349,22 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
       if (authoritativeTotalSize > 0 && resumedRange?.total > 0 && Math.abs(resumedRange.total - authoritativeTotalSize) > 4096) {
         try { await resumed.upstream.body?.cancel(); } catch {}
         console.error(`[cinepulse-media aborted mid-stream: upstream total size changed ${authoritativeTotalSize} -> ${resumedRange.total}]`);
-        return res.destroy();
+        await tryRefreshMidStream(nextByte, "size-mismatch");
+        continue;
       }
 
       if (nextByte > 0) {
         if (resumed.upstream.status === 206 && resumedRange && resumedRange.start <= nextByte && resumedRange.end >= nextByte) {
           skipInitialBytes = nextByte - resumedRange.start;
-        } else if (resumed.upstream.status === 200) {
+        } else if (resumed.upstream.status === 200 && nextByte <= 16 * 1024 * 1024) {
           skipInitialBytes = nextByte;
         } else {
           try {
             await resumed.upstream.body?.cancel();
           } catch {}
+          if (resumed.upstream.status === 200 && nextByte > 16 * 1024 * 1024) {
+            await tryRefreshMidStream(nextByte, "range-ignored-midstream");
+          }
           continue;
         }
       } else {
@@ -2054,8 +2108,11 @@ app.all("/api/mlbd-stream.mp4", async (req, res) => {
   }
 });
 
-// Download helper for season ZIP & one-click episode fetch
-app.get("/api/movie-api/download-file", async (req, res) => {
+// Download helper for season ZIP, native browser download & resumable episode fetch
+app.all("/api/movie-api/download-file", async (req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return res.status(405).set("Allow", "GET, HEAD").send("Method not allowed");
+  }
   try {
     const incomingUrl = new URL(req.originalUrl, getBaseUrl(req));
     const query = new URLSearchParams(incomingUrl.search);
@@ -2066,8 +2123,12 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     const parsedClientRange = parseClientRangeHeader(req.get("range") || "");
     const resumeOffset = parsedClientRange && !parsedClientRange.isSuffix ? parsedClientRange.start : 0;
     const explicitCpToken = String(query.get("cp") || "").trim();
+    const explicitMbToken = String(query.get("mb") || "").trim();
+    const explicitMlbdToken = String(query.get("mlbd") || "").trim();
     const dubLock = query.get("dubLock") === "1";
     const dataSaver = query.get("saver") === "1";
+    const baseUrl = getBaseUrl(req);
+    const defaultReferer = isMlbdPath(reqPath) ? getActiveMlbdReferer() : MOVIEBOX_PLAYER_REFERER;
 
     const isDirectMp4Source = s => {
       if (!s?.url) return false;
@@ -2075,66 +2136,174 @@ app.get("/api/movie-api/download-file", async (req, res) => {
       const meta = `${s.type || ""} ${s.format || ""} ${s.mime || ""}`;
       return !/\.m3u8(?:$|[?#])/i.test(u) && !/\/api\/mlbd-hls\.m3u8/i.test(u) && !/\b(?:hls|m3u8|dash|embed|gateway)\b/i.test(meta) && s?.type !== "embed" && s?.format !== "embed";
     };
-
-    let streamPayload = isMlbdPath(reqPath)
-      ? await getMlbdStream({ path: reqPath, title: reqTitle, se: query.get("se") || 0, ep: query.get("ep") || 1, dubLock }).catch(() => null)
-      : await handleMovieBoxRoute("stream", query).catch(() => null);
-    streamPayload = await probeAndRankStreamPayload(streamPayload);
-
     const extractSources = p =>
       (Array.isArray(p?.sources) ? p.sources : Array.isArray(p?.stream?.sources) ? p.stream.sources : []).filter(isDirectMp4Source);
 
-    const collected = [...extractSources(streamPayload)];
+    const resolveUpstreamFromCandidate = candidate => {
+      if (!candidate) return null;
+      const parsed = new URL(candidate.proxyUrl || candidate.url, baseUrl);
+      const cpToken = parsed.pathname === "/api/cinepulse-media" ? (parsed.searchParams.get("t") || "") : "";
+      if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken)) {
+        if (!process.env.CINEPULSE_API_KEY) return null;
+        return {
+          targetUrl: `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`,
+          extraHeaders: { "x-api-key": process.env.CINEPULSE_API_KEY }
+        };
+      }
+      let targetUrl = null;
+      if (parsed.pathname === "/api/mlbd-stream.mp4") {
+        targetUrl = resolveSafeMlbdToken(parsed.searchParams.get("t") || "");
+      } else if (parsed.pathname === "/api/cinepulse-media") {
+        targetUrl = validateExternalHttpUrl(verifyMediaToken(parsed.searchParams.get("mb") || parsed.searchParams.get("t") || ""));
+      } else if (/^https?:$/i.test(parsed.protocol) && parsed.origin !== baseUrl) {
+        targetUrl = validateExternalHttpUrl(candidate.directUrl || candidate.url || parsed.href);
+      }
+      if (!targetUrl) return null;
+      const ref = /movielink/i.test(targetUrl) || isMlbdPath(reqPath) ? getActiveMlbdReferer() : MOVIEBOX_PLAYER_REFERER;
+      return { targetUrl, extraHeaders: { Referer: ref } };
+    };
 
-    if (collected.length === 0 && reqTitle) {
-      try {
-        const wantMovie = (Number(query.get("se") || 0) || 0) === 0;
-        const mlbdBackup = await findExactTitleMlbdBackup(reqTitle, wantMovie).catch(() => null);
-        if (mlbdBackup?.path) {
-          const bStream = await getMlbdStream({
-            path: mlbdBackup.path,
-            title: reqTitle,
-            se: query.get("se") || 0,
-            ep: query.get("ep") || 1
-          }).catch(() => null);
-          const rankedB = await probeAndRankStreamPayload(bStream);
-          collected.push(...extractSources(rankedB));
+    const discoverOrderedCandidates = async (overrideExpectedSize = expectedSize, offsetForLock = resumeOffset) => {
+      let streamPayload = isMlbdPath(reqPath)
+        ? await getMlbdStream({ path: reqPath, title: reqTitle, se: query.get("se") || 0, ep: query.get("ep") || 1, dubLock }).catch(() => null)
+        : await handleMovieBoxRoute("stream", query).catch(() => null);
+      streamPayload = await probeAndRankStreamPayload(streamPayload);
+
+      const collected = [...extractSources(streamPayload)];
+
+      if (collected.length === 0 && reqTitle) {
+        try {
+          const wantMovie = (Number(query.get("se") || 0) || 0) === 0;
+          const mlbdBackup = await findExactTitleMlbdBackup(reqTitle, wantMovie).catch(() => null);
+          if (mlbdBackup?.path) {
+            const bStream = await getMlbdStream({
+              path: mlbdBackup.path,
+              title: reqTitle,
+              se: query.get("se") || 0,
+              ep: query.get("ep") || 1
+            }).catch(() => null);
+            const rankedB = await probeAndRankStreamPayload(bStream);
+            collected.push(...extractSources(rankedB));
+          }
+        } catch {}
+      }
+
+      if (collected.length === 0 && isCinePulseConfigured()) {
+        try {
+          const cpStreamRes = await fetchCinePulseApi("stream", query, { timeoutMs: 12000 }).catch(() => null);
+          if (cpStreamRes?.ok && cpStreamRes.data) {
+            const normCp = normalizeCinePulsePayload("stream", cpStreamRes.data);
+            const rankedCp = await probeAndRankStreamPayload(normCp);
+            collected.push(...extractSources(rankedCp));
+          }
+        } catch {}
+      }
+
+      const uniqCandidates = [...new Map(collected.map(s => [String(s.proxyUrl || s.url), s])).values()];
+      const nonTrailer = uniqCandidates.filter(s => !s?.isTrailer);
+      const rankedBase = rankDownloadSources(nonTrailer.length ? nonTrailer : uniqCandidates);
+      const ordered = selectDownloadCandidatesWithResumeLock({
+        candidates: rankedBase,
+        requestedQuality: reqQuality,
+        expectedSize: overrideExpectedSize,
+        resumeOffset: offsetForLock
+      });
+      return { streamPayload, ordered };
+    };
+
+    let cachedRefreshCandidates = null;
+    let cachedRefreshAt = 0;
+    let lastAttemptedTargetUrl = "";
+    const refreshTargetUrl = async ({ expectedSize: lockSize, offset }) => {
+      if (!reqPath && !reqTitle) return null;
+      const effectiveSize = Number(lockSize || expectedSize || 0) || 0;
+      if (!cachedRefreshCandidates || !cachedRefreshCandidates.length || Date.now() - cachedRefreshAt > 45000) {
+        const resDisc = await discoverOrderedCandidates(effectiveSize, Math.max(resumeOffset, Number(offset) || 1));
+        cachedRefreshCandidates = [...(resDisc.ordered || [])];
+        cachedRefreshAt = Date.now();
+      }
+      let fallbackResolved = null;
+      while (cachedRefreshCandidates.length) {
+        const cand = cachedRefreshCandidates.shift();
+        const resolved = resolveUpstreamFromCandidate(cand);
+        if (!resolved?.targetUrl) continue;
+        if (!fallbackResolved) fallbackResolved = resolved;
+        if (resolved.targetUrl !== lastAttemptedTargetUrl) {
+          lastAttemptedTargetUrl = resolved.targetUrl;
+          return resolved;
         }
-      } catch {}
-    }
+      }
+      if (fallbackResolved?.targetUrl) {
+        lastAttemptedTargetUrl = fallbackResolved.targetUrl;
+        return fallbackResolved;
+      }
+      cachedRefreshCandidates = null;
+      return null;
+    };
 
-    if (collected.length === 0 && isCinePulseConfigured()) {
-      try {
-        const cpStreamRes = await fetchCinePulseApi("stream", query, { timeoutMs: 12000 }).catch(() => null);
-        if (cpStreamRes?.ok && cpStreamRes.data) {
-          const normCp = normalizeCinePulsePayload("stream", cpStreamRes.data);
-          const rankedCp = await probeAndRankStreamPayload(normCp);
-          collected.push(...extractSources(rankedCp));
-        }
-      } catch {}
-    }
+    const derivedTitle = String(reqTitle || "").trim();
+    const customFilename = String(query.get("filename") || derivedTitle || "MovieStreamBD-Video");
+    const streamOpts = {
+      dataSaver,
+      throwOnInvalid: true,
+      expectedSize,
+      strictResumeRange: resumeOffset > 0,
+      refreshTargetUrl: (reqPath || reqTitle) ? refreshTargetUrl : null
+    };
 
+    let lastErr = null;
+    // Fast-start inline token path (avoids re-scraping /stream unless token fails/expires)
+    const inlineCandidates = [];
+    if (explicitMbToken) {
+      inlineCandidates.push({
+        url: `/api/cinepulse-media?mb=${encodeURIComponent(explicitMbToken)}`,
+        proxyUrl: `/api/cinepulse-media?mb=${encodeURIComponent(explicitMbToken)}`,
+        quality: reqQuality ? `${reqQuality}p` : "HD",
+        ...(expectedSize > 0 ? { size: expectedSize } : {}),
+        serverOk: true
+      });
+    }
+    if (explicitMlbdToken) {
+      inlineCandidates.push({
+        url: `/api/mlbd-stream.mp4?t=${encodeURIComponent(explicitMlbdToken)}`,
+        proxyUrl: `/api/mlbd-stream.mp4?t=${encodeURIComponent(explicitMlbdToken)}`,
+        quality: reqQuality ? `${reqQuality}p` : "HD",
+        ...(expectedSize > 0 ? { size: expectedSize } : {}),
+        serverOk: true
+      });
+    }
     if (explicitCpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(explicitCpToken)) {
-      collected.unshift({
+      inlineCandidates.push({
         url: `/api/cinepulse-media?t=${encodeURIComponent(explicitCpToken)}`,
         proxyUrl: `/api/cinepulse-media?t=${encodeURIComponent(explicitCpToken)}`,
         quality: reqQuality ? `${reqQuality}p` : "HD",
         ...(expectedSize > 0 ? { size: expectedSize } : {}),
-        serverOk: true,
-        serverLatencyMs: 250
+        serverOk: true
       });
     }
 
-    const uniqCandidates = [...new Map(collected.map(s => [String(s.proxyUrl || s.url), s])).values()];
-    const nonTrailer = uniqCandidates.filter(s => !s?.isTrailer);
-    const rankedBase = rankDownloadSources(nonTrailer.length ? nonTrailer : uniqCandidates);
-    const orderedCandidates = selectDownloadCandidatesWithResumeLock({
-      candidates: rankedBase,
-      requestedQuality: reqQuality,
-      expectedSize,
-      resumeOffset
-    });
+    for (const inlineCand of inlineCandidates) {
+      if (res.headersSent || res.destroyed || res.writableEnded) return;
+      const resolved = resolveUpstreamFromCandidate(inlineCand);
+      if (!resolved?.targetUrl) continue;
+      try {
+        await proxyMediaStream(
+          req,
+          res,
+          resolved.targetUrl,
+          resolved.extraHeaders || { Referer: defaultReferer },
+          true,
+          customFilename,
+          streamOpts
+        );
+        return;
+      } catch (inlineErr) {
+        lastErr = inlineErr;
+        if (res.headersSent || res.destroyed || res.writableEnded) return;
+      }
+    }
 
+    const { streamPayload, ordered: orderedCandidates } = await discoverOrderedCandidates(expectedSize, resumeOffset);
     if (!orderedCandidates.length) {
       return res.status(resumeOffset > 0 ? 409 : 404).json({
         ok: false,
@@ -2144,18 +2313,14 @@ app.get("/api/movie-api/download-file", async (req, res) => {
       });
     }
 
-    const derivedTitle = String(streamPayload?.title || streamPayload?.stream?.title || reqTitle || "").trim();
-    const customFilename = String(query.get("filename") || derivedTitle || "MovieStreamBD-Video");
-    const baseUrl = getBaseUrl(req);
-    const referer = isMlbdPath(reqPath) ? getActiveMlbdReferer() : MOVIEBOX_PLAYER_REFERER;
-
-    let lastErr = null;
+    const finalFilename = String(query.get("filename") || streamPayload?.title || streamPayload?.stream?.title || reqTitle || "MovieStreamBD-Video").trim();
     for (const candidate of orderedCandidates) {
       if (res.headersSent || res.destroyed || res.writableEnded) return;
       const directCandidate = String(candidate.directUrl || (candidate.directPlayback ? candidate.url : "") || "").trim();
       const candSize = Number(candidate.size || 0) || 0;
       const resumeSizeMatches = !resumeOffset || !expectedSize || !candSize || Math.abs(candSize - expectedSize) <= 4096;
       if (
+        resumeOffset === 0 &&
         resumeSizeMatches &&
         candidate.directAttachment === true &&
         candidate.serverOk !== false &&
@@ -2167,46 +2332,16 @@ app.get("/api/movie-api/download-file", async (req, res) => {
         return res.redirect(302, directCandidate);
       }
 
-      const parsed = new URL(candidate.proxyUrl || candidate.url, baseUrl);
-      const cpToken = parsed.pathname === "/api/cinepulse-media" ? (parsed.searchParams.get("t") || "") : "";
-      const streamOpts = {
-        dataSaver,
-        throwOnInvalid: true,
-        expectedSize,
-        strictResumeRange: resumeOffset > 0
-      };
+      const resolved = resolveUpstreamFromCandidate(candidate);
+      if (!resolved?.targetUrl) continue;
       try {
-        if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken)) {
-          if (!process.env.CINEPULSE_API_KEY) continue;
-          await proxyMediaStream(
-            req,
-            res,
-            `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`,
-            { "x-api-key": process.env.CINEPULSE_API_KEY },
-            true,
-            customFilename,
-            streamOpts
-          );
-          return;
-        }
-
-        let targetUrl = null;
-        if (parsed.pathname === "/api/mlbd-stream.mp4") {
-          targetUrl = resolveSafeMlbdToken(parsed.searchParams.get("t") || "");
-        } else if (parsed.pathname === "/api/cinepulse-media") {
-          targetUrl = validateExternalHttpUrl(verifyMediaToken(parsed.searchParams.get("mb") || parsed.searchParams.get("t") || ""));
-        } else if (/^https?:$/i.test(parsed.protocol) && parsed.origin !== baseUrl) {
-          targetUrl = validateExternalHttpUrl(candidate.directUrl || candidate.url || parsed.href);
-        }
-        if (!targetUrl) continue;
-
         await proxyMediaStream(
           req,
           res,
-          targetUrl,
-          { Referer: referer },
+          resolved.targetUrl,
+          resolved.extraHeaders || { Referer: defaultReferer },
           true,
-          customFilename,
+          finalFilename,
           streamOpts
         );
         return;

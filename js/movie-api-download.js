@@ -121,6 +121,28 @@
     }
   }
 
+  function extractMbTokenFromUrl(raw) {
+    try {
+      const u = new URL(String(raw || ""), location.origin);
+      if (u.pathname !== "/api/cinepulse-media") return "";
+      const mb = String(u.searchParams.get("mb") || "").trim();
+      return mb.length >= 8 ? mb : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function extractMlbdTokenFromUrl(raw) {
+    try {
+      const u = new URL(String(raw || ""), location.origin);
+      if (u.pathname !== "/api/mlbd-stream.mp4") return "";
+      const t = String(u.searchParams.get("t") || "").trim();
+      return t.length >= 8 ? t : "";
+    } catch {
+      return "";
+    }
+  }
+
   function looksLikeErrorTextBytes(buf) {
     try {
       const slice = new Uint8Array(buf instanceof ArrayBuffer ? buf.slice(0, 256) : buf.buffer.slice(buf.byteOffset, buf.byteOffset + Math.min(256, buf.byteLength)));
@@ -137,7 +159,12 @@
     try {
       const sanitized = sanitizeCandidateUrl(rawUrl) || String(rawUrl || "");
       const u = new URL(sanitized, location.origin);
-      if (u.origin === location.origin && (u.pathname === "/api/cinepulse-media" || u.pathname === "/api/mlbd-stream.mp4")) {
+      if (
+        u.origin === location.origin &&
+        (u.pathname === "/api/cinepulse-media" ||
+          u.pathname === "/api/mlbd-stream.mp4" ||
+          u.pathname === "/api/movie-api/download-file")
+      ) {
         u.searchParams.set("download", "1");
         if (filename) u.searchParams.set("filename", filename);
         return u.pathname + u.search;
@@ -160,6 +187,11 @@
       if (u.pathname === "/api/mlbd-stream.mp4") {
         const tok = u.searchParams.get("t") || u.pathname;
         return `mlbd:${tok}`;
+      }
+      if (u.pathname === "/api/movie-api/download-file") {
+        const tok = u.searchParams.get("mb") || u.searchParams.get("mlbd") || u.searchParams.get("cp") || "";
+        const q = u.searchParams.get("quality") || s.quality || "";
+        if (tok) return `df:${tok}:${q}`;
       }
       u.searchParams.delete("download");
       u.searchParams.delete("filename");
@@ -237,10 +269,16 @@
       const fnameHint = filenameBase ? `${filenameBase}-${quality || "HD"}.mp4` : "";
 
       const cpToken = extractCpTokenFromUrl(rawProxy || rawUrl);
+      const mbToken = extractMbTokenFromUrl(rawProxy || rawUrl);
+      const mlbdToken = extractMlbdTokenFromUrl(rawProxy || rawUrl);
       const coords = episodeCoords(ep, selected)[0] || { se: 0, ep: 1 };
       const sizeParam = sizeBytes > 0 ? `&size=${encodeURIComponent(String(sizeBytes))}` : "";
+      const tokenParams =
+        (mbToken ? `&mb=${encodeURIComponent(mbToken)}` : "") +
+        (mlbdToken ? `&mlbd=${encodeURIComponent(mlbdToken)}` : "") +
+        (cpToken ? `&cp=${encodeURIComponent(cpToken)}` : "");
       const downloadApiFallback = (activePath || detail?.path || path)
-        ? `/api/movie-api/download-file?path=${encodeURIComponent(activePath || detail?.path || path)}&title=${encodeURIComponent(detail?.title || requestedTitle || "")}&se=${encodeURIComponent(String(coords.se))}&ep=${encodeURIComponent(String(coords.ep))}&quality=${encodeURIComponent(String(qInfo.num || ""))}&filename=${encodeURIComponent(fnameHint || "MovieStreamBD-Video.mp4")}${sizeParam}${cpToken ? `&cp=${encodeURIComponent(cpToken)}` : ""}`
+        ? `/api/movie-api/download-file?path=${encodeURIComponent(activePath || detail?.path || path)}&title=${encodeURIComponent(detail?.title || requestedTitle || "")}&se=${encodeURIComponent(String(coords.se))}&ep=${encodeURIComponent(String(coords.ep))}&quality=${encodeURIComponent(String(qInfo.num || ""))}&filename=${encodeURIComponent(fnameHint || "MovieStreamBD-Video.mp4")}${sizeParam}${tokenParams}`
         : "";
 
       // Never allow unsafe/protected direct hosts (e.g. okay-891h.onrender.com, hakunaymatata, api_key links) directly in client URLs
@@ -248,20 +286,17 @@
         ? rawDirect
         : (!isUnsafeDirectMediaHost(rawUrl) && /^https:\/\//i.test(rawUrl) ? rawUrl : "");
       const useDirectAttachment = Boolean(s.directAttachment && directCandidate && /^https:\/\//i.test(directCandidate));
-      const isExternalNonAttachment = !useDirectAttachment && /^https?:\/\//i.test(rawUrl) && !rawProxy;
 
-      // For opaque cp1 CinePulse stream URLs, prefer /api/movie-api/download-file so it seamlessly fails over to MovieBox/MLBD if Render returns 403/HTML
+      // Route non-attachment sources through /api/movie-api/download-file so inline tokens start fast AND auto-refresh/size-lock on browser Resume
       const primaryTarget = useDirectAttachment
         ? directCandidate
-        : (cpToken && downloadApiFallback)
+        : downloadApiFallback
           ? downloadApiFallback
-          : (rawProxy || (isExternalNonAttachment && downloadApiFallback ? downloadApiFallback : rawUrl));
+          : (rawProxy || rawUrl);
       const url = decorateMediaUrl(primaryTarget, fnameHint);
       const backupCandidate = useDirectAttachment
-        ? (rawProxy || downloadApiFallback)
-        : (cpToken && downloadApiFallback)
-          ? (rawProxy || rawUrl)
-          : (s.directCors && directCandidate ? directCandidate : (downloadApiFallback && primaryTarget !== downloadApiFallback ? downloadApiFallback : ""));
+        ? (downloadApiFallback || rawProxy)
+        : (rawProxy && rawProxy !== primaryTarget ? rawProxy : (s.directCors && directCandidate ? directCandidate : rawUrl));
       const proxyUrl = backupCandidate ? decorateMediaUrl(backupCandidate, fnameHint) : "";
 
       return {
@@ -704,12 +739,20 @@
 
   async function downloadVerifiedFullFile(url, filename, onProgress, outerSignal, fallbackUrl = "") {
     if (window.CineVerseOffline?.downloadToDevice) {
+      const ep = episodes[selected];
+      const coords = episodeCoords(ep, selected)[0] || { se: 0, ep: 1 };
       return await window.CineVerseOffline.downloadToDevice({
         url,
         fallbackUrl,
         filename,
         onProgress,
-        signal: outerSignal
+        signal: outerSignal,
+        path: activePath || detail?.path || path,
+        title: detail?.title || requestedTitle || "",
+        se: coords.se,
+        ep: coords.ep,
+        quality: currentSelectedSource?.quality || "",
+        expectedSize: Number(currentSelectedSource?.size || 0) || 0
       });
     }
 
@@ -819,10 +862,10 @@
           const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
           const speedBps = downloaded / elapsedSec;
           onProgress?.(downloaded, detectedTotal, speedBps);
-          if (part.status === 200 && ((detectedTotal >= 32768 && downloaded >= detectedTotal) || (detectedTotal === 0 && prevDownloaded === 0 && downloaded >= 32768))) break;
+          if (part.status === 200 && detectedTotal >= 32768 && downloaded >= detectedTotal) break;
         }
 
-        if (downloaded < 32768 || (detectedTotal > 0 && downloaded < detectedTotal) || (detectedTotal === 0 && emptyRetries > 3)) {
+        if (downloaded < 32768 || detectedTotal < 32768 || downloaded < detectedTotal || emptyRetries > 3) {
           throw new Error(`Incomplete download (${formatBytes(downloaded)}${detectedTotal > 0 ? ` / ${formatBytes(detectedTotal)}` : ""})`);
         }
 
@@ -890,10 +933,15 @@
         fallbackUrl
       );
       bar.style.width = "100%";
-      label.textContent = `Complete: ${formatBytes(res.size)} (${filename})`;
-      status.textContent = res.streamedToDisk
-        ? `১০০% সম্পূর্ণ ফাইল সেভ হয়েছে (${formatBytes(res.size)})।`
-        : `১০০% সম্পূর্ণ ফাইল যাচাই হয়ে সেভ শুরু হয়েছে (${formatBytes(res.size)})।`;
+      if (res.delegatedToBrowser) {
+        label.textContent = `Sent to Browser Download${res.size ? ` (${formatBytes(res.size)})` : ""}`;
+        status.textContent = "ব্রাউজার Direct Download-এ পাঠানো হয়েছে — নোটিফিকেশন বার বা Downloads-এ ডাউনলোড প্রগ্রেস দেখুন।";
+      } else {
+        label.textContent = `Complete: ${formatBytes(res.size)} (${filename})`;
+        status.textContent = res.streamedToDisk
+          ? `১০০% সম্পূর্ণ ফাইল সেভ হয়েছে (${formatBytes(res.size)})।`
+          : `১০০% সম্পূর্ণ ফাইল যাচাই হয়ে সেভ শুরু হয়েছে (${formatBytes(res.size)})।`;
+      }
     } catch (e) {
       if (e?.name === "AbortError") {
         label.textContent = "Download cancelled.";
@@ -1120,10 +1168,10 @@
                 emptyRetries = 0;
                 chunks.push(part.buf);
                 downloaded += part.buf.byteLength;
-                if (part.status === 200 && downloaded >= detectedTotal) break;
+                if (part.status === 200 && detectedTotal >= 32768 && downloaded >= detectedTotal) break;
               }
-              if (detectedTotal > 0 && downloaded < detectedTotal) {
-                last = `Incomplete episode (${formatBytes(downloaded)} / ${formatBytes(detectedTotal)})`;
+              if (detectedTotal < 32768 || downloaded < detectedTotal) {
+                last = `Incomplete episode (${formatBytes(downloaded)} / ${formatBytes(detectedTotal) || "?"})`;
                 continue;
               }
               completedSource = true;
