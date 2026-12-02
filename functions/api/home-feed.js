@@ -19,7 +19,8 @@ export async function onRequest({ request, env }) {
   configureMediaSecret(env?.MEDIA_PROXY_SECRET);
   try {
     const data = await getMlbdHomeFeed();
-    return json(data, 200, "public, max-age=120");
+    const isCompleteLive = Boolean(data?.ok && !data?.isArchiveFallback && Array.isArray(data?.sections) && data.sections.length > 0);
+    return json(data, 200, isCompleteLive ? "public, max-age=120" : "no-store");
   } catch (err) {
     return json({ ok: false, error: err?.message || "Home feed unavailable" }, 502, "no-store");
   }

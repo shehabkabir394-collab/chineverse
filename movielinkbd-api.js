@@ -139,6 +139,7 @@ let hasConfirmedLiveMirror = false;
 let mirrorsBlockedUntil = 0;
 let mlbdDirectMirrorsBlocked = false;
 let mlbdCinePulseHasContent = false;
+let homeFeedInFlight = null;
 
 export function isMlbdDirectPlaybackAvailable() {
   return Boolean(!mlbdDirectMirrorsBlocked || mlbdCinePulseHasContent);
@@ -1034,8 +1035,17 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let sawLiveMirrorHostResponse = false;
     let deForbiddenCount = 0;
     const perMirrorTimeoutMs = options.timeoutMs || 6500;
+    const budgetMs = Number(options.budgetMs) > 0 ? Number(options.budgetMs) : 0;
+    const startedAt = Date.now();
 
     for (let i = 0; i < candidateBases.length; i++) {
+      if (budgetMs > 0 && i > 0 && Date.now() - startedAt >= budgetMs) {
+        const budgetErr = lastErr || new Error(`Mirror sweep exceeded ${budgetMs}ms budget for ${cleanPath}`);
+        budgetErr.isTemporary = true;
+        budgetErr.budgetExceeded = true;
+        lastErr = budgetErr;
+        break;
+      }
       const base = candidateBases[i];
       if (!base || tried.has(base)) continue;
       tried.add(base);
@@ -1181,7 +1191,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       if (stale) return stale;
     }
 
-    mirrorsBlockedUntil = Date.now() + 3000;
+    mirrorsBlockedUntil = Date.now() + (lastErr?.budgetExceeded || sawDeTemporary ? 10000 : 5000);
     mlbdDirectMirrorsBlocked = true;
     throw lastErr || new Error("All MovieStreamBD mirrors are currently unreachable");
   })();
@@ -2453,8 +2463,11 @@ async function resolveMbBridgeForItem(item) {
   }
 }
 
-async function enrichMlbdItemsWithPosters(items = [], maxToEnrich = 24, concurrency = 6) {
+async function enrichMlbdItemsWithPosters(items = [], maxToEnrich = 24, concurrency = 6, options = {}) {
   const list = Array.isArray(items) ? items : [];
+  const skipBridgeOnly = Boolean(options?.skipBridgeOnly);
+  const timeoutMs = Number(options?.timeoutMs) > 0 ? Number(options.timeoutMs) : 0;
+
   // Pass 1: instant in-memory poster + bridge registry match (even if poster already exists)
   for (const item of list) {
     if (!item) continue;
@@ -2483,37 +2496,47 @@ async function enrichMlbdItemsWithPosters(items = [], maxToEnrich = 24, concurre
   // Pass 2: bounded async enrichment across unpostered cards + bridge lookup for postered cards
   const bridgeLimit = Math.max(maxToEnrich, 48);
   const needPoster = list.filter(it => it && !it.poster && (it.searchTitle || it.title)).slice(0, maxToEnrich);
-  const needBridgeOnly = list.filter(it => it && it.poster && !it.mbSubjectId && !it.isUpcoming && (it.searchTitle || it.title)).slice(0, bridgeLimit);
+  const needBridgeOnly = skipBridgeOnly
+    ? []
+    : list.filter(it => it && it.poster && !it.mbSubjectId && !it.isUpcoming && (it.searchTitle || it.title)).slice(0, bridgeLimit);
   const step = Math.max(1, Math.min(12, Number(concurrency) || 6));
 
-  for (let i = 0; i < needPoster.length; i += step) {
-    const batch = needPoster.slice(i, i + step);
-    await Promise.allSettled(
-      batch.map(async item => {
-        const hit = await resolvePosterForItem(item);
-        if (hit?.poster) {
-          item.poster = hit.poster;
-          if (hit.mbSubjectId) item.mbSubjectId = hit.mbSubjectId;
-          if (hit.mbDetailPath) item.mbDetailPath = hit.mbDetailPath;
-          if (!item.rating && hit.rating) item.rating = hit.rating;
-          registerMlbdItem(item);
-        }
-      })
-    );
-  }
+  const asyncWork = (async () => {
+    for (let i = 0; i < needPoster.length; i += step) {
+      const batch = needPoster.slice(i, i + step);
+      await Promise.allSettled(
+        batch.map(async item => {
+          const hit = await resolvePosterForItem(item);
+          if (hit?.poster) {
+            item.poster = hit.poster;
+            if (hit.mbSubjectId) item.mbSubjectId = hit.mbSubjectId;
+            if (hit.mbDetailPath) item.mbDetailPath = hit.mbDetailPath;
+            if (!item.rating && hit.rating) item.rating = hit.rating;
+            registerMlbdItem(item);
+          }
+        })
+      );
+    }
 
-  for (let i = 0; i < needBridgeOnly.length; i += step) {
-    const batch = needBridgeOnly.slice(i, i + step);
-    await Promise.allSettled(
-      batch.map(async item => {
-        const bridge = await resolveMbBridgeForItem(item);
-        if (bridge?.mbSubjectId) {
-          item.mbSubjectId = bridge.mbSubjectId;
-          if (bridge.mbDetailPath) item.mbDetailPath = bridge.mbDetailPath;
-          registerMlbdItem(item);
-        }
-      })
-    );
+    for (let i = 0; i < needBridgeOnly.length; i += step) {
+      const batch = needBridgeOnly.slice(i, i + step);
+      await Promise.allSettled(
+        batch.map(async item => {
+          const bridge = await resolveMbBridgeForItem(item);
+          if (bridge?.mbSubjectId) {
+            item.mbSubjectId = bridge.mbSubjectId;
+            if (bridge.mbDetailPath) item.mbDetailPath = bridge.mbDetailPath;
+            registerMlbdItem(item);
+          }
+        })
+      );
+    }
+  })();
+
+  if (timeoutMs > 0) {
+    await Promise.race([asyncWork, new Promise(r => setTimeout(r, timeoutMs))]);
+  } else {
+    await asyncWork;
   }
   return list;
 }
@@ -2810,7 +2833,7 @@ export function matchesMlbdCategoryItem(item, categoryPath = "/") {
   return false;
 }
 
-async function getMlbdComCatalog({ path = "/", q = "", page = 1 } = {}) {
+async function getMlbdComCatalog({ path = "/", q = "", page = 1, fastMode = false } = {}) {
   await ensureMlbdArchiveLoaded();
   const pageNum = Math.max(1, Number(page) || 1);
   const cleanQ = String(q || "").trim();
@@ -2902,7 +2925,13 @@ async function getMlbdComCatalog({ path = "/", q = "", page = 1 } = {}) {
   const totalCount = useArchiveOnly ? Math.max(orderedMerged.length, archiveRes.total || 0) : orderedMerged.length;
   const startIdx = (pageNum - 1) * perPage;
   const slice = orderedMerged.slice(startIdx, startIdx + perPage);
-  if (slice.some(x => !x.poster || !x.mbSubjectId)) {
+  if (fastMode) {
+    if (slice.some(x => !x.poster)) {
+      await enrichMlbdItemsWithPosters(slice, 6, 6, { skipBridgeOnly: true, timeoutMs: 2000 });
+    } else {
+      await enrichMlbdItemsWithPosters(slice, 0, 1, { skipBridgeOnly: true });
+    }
+  } else if (slice.some(x => !x.poster || !x.mbSubjectId)) {
     await enrichMlbdItemsWithPosters(slice, 18, 6);
   }
   const maxPage = Math.max(1, Math.ceil(totalCount / perPage));
@@ -3042,25 +3071,42 @@ export async function getMlbdCategories() {
 }
 
 const LIVE_HOME_CATALOG_SHELVES = [
-  { id: "mlbd-latest", title: "🆕 LATEST RELEASES", path: "/new" },
-  { id: "mlbd-movies", title: "🎬 MOVIES", path: "/type/movies" },
-  { id: "mlbd-series", title: "📺 SERIES & TV SHOWS", path: "/type/series" },
-  { id: "mlbd-anime", title: "🍥 ANIME ZONE", path: "/anime/" },
-  { id: "mlbd-south", title: "💫 SOUTH INDIAN", path: "/southIndian/" },
-  { id: "mlbd-anim", title: "🎨 ANIMATION", path: "/genre/animation/" }
+  { id: "mlbd-latest", title: "🆕 LATEST RELEASES", path: "/new", kind: "latest" },
+  { id: "mlbd-trending", title: "🔥 TRENDING NOW", path: "/mostwatch/7d", kind: "trending" },
+  { id: "mlbd-movies", title: "🎬 MOVIES", path: "/type/movies", kind: "movies" },
+  { id: "mlbd-series", title: "📺 SERIES & TV SHOWS", path: "/type/series", kind: "series" },
+  { id: "mlbd-anime", title: "🍥 ANIME ZONE", path: "/anime/", kind: "anime" },
+  { id: "mlbd-south", title: "💫 SOUTH INDIAN", path: "/southIndian/", kind: "southIndian" },
+  { id: "mlbd-anim", title: "🎨 ANIMATION", path: "/genre/animation/", kind: "animation" }
 ];
 
-async function fetchLiveCatalogShelves(diagnostics = {}) {
-  const shelfTargets = [
-    ...LIVE_HOME_CATALOG_SHELVES,
-    { id: "mlbd-trending", title: "🔥 TRENDING NOW", path: "/mostwatch/7d", isTrendingOnly: true }
-  ];
+function dedupeMlbdItemsByPath(items = []) {
+  const seen = new Set();
+  const out = [];
+  for (const it of Array.isArray(items) ? items : []) {
+    if (!it || typeof it !== "object") continue;
+    const key = String(it.path || it.id || it.title || "").trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(it);
+  }
+  return out;
+}
+
+export async function fetchLiveCatalogShelves(diagnostics = {}, options = {}) {
+  const catalogFetcher = typeof options.catalogFetcher === "function" ? options.catalogFetcher : getMlbdCatalog;
+  const shelfTimeoutMs = Number(options.shelfTimeoutMs) > 0 ? Number(options.shelfTimeoutMs) : 12000;
+  const startedAt = Date.now();
 
   const settled = await Promise.allSettled(
-    shelfTargets.map(s => Promise.race([
-      getMlbdCatalog({ path: s.path, page: 1 }),
-      new Promise(r => setTimeout(() => r({ __timedOut: true }), 7500))
-    ]))
+    LIVE_HOME_CATALOG_SHELVES.map(async s => {
+      const shelfStart = Date.now();
+      const res = await Promise.race([
+        catalogFetcher({ path: s.path, page: 1, fastMode: true }),
+        new Promise(r => setTimeout(() => r({ __timedOut: true }), shelfTimeoutMs))
+      ]);
+      return { res, durationMs: Date.now() - shelfStart };
+    })
   );
 
   const sections = [];
@@ -3068,46 +3114,62 @@ async function fetchLiveCatalogShelves(diagnostics = {}) {
   let trending = [];
   let activeMirror = "";
   const catalogDiagnostics = [];
+  const usedContentSources = new Set();
 
-  for (let i = 0; i < shelfTargets.length; i++) {
-    const target = shelfTargets[i];
-    const res = settled[i];
-    if (res.status !== "fulfilled" || !res.value) {
+  for (let i = 0; i < LIVE_HOME_CATALOG_SHELVES.length; i++) {
+    const target = LIVE_HOME_CATALOG_SHELVES[i];
+    const settledItem = settled[i];
+    if (settledItem.status !== "fulfilled" || !settledItem.value?.res) {
       catalogDiagnostics.push({
+        id: target.id,
         path: target.path,
         ok: false,
-        error: res.status === "rejected" ? (res.reason?.message || String(res.reason)) : "empty_result"
+        durationMs: settledItem.status === "fulfilled" ? settledItem.value?.durationMs || 0 : 0,
+        error: settledItem.status === "rejected" ? (settledItem.reason?.message || String(settledItem.reason)) : "empty_result"
       });
       continue;
     }
-    if (res.value.__timedOut) {
-      catalogDiagnostics.push({ path: target.path, ok: false, error: "timeout" });
+
+    const { res: val, durationMs } = settledItem.value;
+    if (val.__timedOut) {
+      catalogDiagnostics.push({
+        id: target.id,
+        path: target.path,
+        ok: false,
+        durationMs,
+        error: `timeout_${shelfTimeoutMs}ms`
+      });
       continue;
     }
 
-    const val = res.value;
-    const liveItems = (!val.isArchiveFallback && Array.isArray(val.items))
-      ? val.items.filter(x => x && x.fromArchive !== true)
+    const rawItems = Array.isArray(val.items) ? val.items : [];
+    const archiveItemCount = rawItems.filter(x => x?.fromArchive === true).length;
+    const liveItems = !val.isArchiveFallback
+      ? dedupeMlbdItemsByPath(rawItems.filter(x => x && x.fromArchive !== true))
       : [];
 
     catalogDiagnostics.push({
+      id: target.id,
       path: target.path,
       ok: liveItems.length > 0,
       contentSource: val.contentSource || null,
       isArchiveFallback: Boolean(val.isArchiveFallback),
+      rawItemCount: rawItems.length,
       itemCount: liveItems.length,
-      activeMirror: val.activeMirror || null
+      archiveItemCount,
+      activeMirror: val.activeMirror || null,
+      durationMs,
+      ...(liveItems.length === 0 ? { error: val.isArchiveFallback ? "archive_only_response" : (val.error || "no_live_items") } : {})
     });
 
     if (!liveItems.length) continue;
     if (!activeMirror && val.activeMirror) activeMirror = val.activeMirror;
+    if (val.contentSource) usedContentSources.add(val.contentSource);
 
-    if (target.path === "/new") {
+    if (target.kind === "latest") {
       latest = liveItems;
-    }
-    if (target.isTrendingOnly) {
+    } else if (target.kind === "trending") {
       trending = liveItems;
-      continue;
     }
 
     sections.push({
@@ -3115,96 +3177,204 @@ async function fetchLiveCatalogShelves(diagnostics = {}) {
       title: target.title,
       categoryPath: target.path.replace(/\/+$/, "") || "/",
       items: liveItems.slice(0, 20),
-      source: "movielinkbd"
+      source: "movielinkbd",
+      ...(val.contentSource ? { contentSource: val.contentSource } : {})
     });
   }
 
-  diagnostics.catalogShelves = catalogDiagnostics;
-  return { sections, latest, trending, activeMirror };
-}
-
-export async function getMlbdHomeFeed() {
-  await ensureMlbdArchiveLoaded();
-  const cached = getCached("home-feed");
-  if (cached && (!cached.isArchiveFallback || !hasConfirmedLiveMirror)) return cached;
-
-  const diagnostics = {
-    homePageError: null,
-    homeSectionsCount: 0,
-    usedCatalogBuilder: false,
-    catalogShelves: []
-  };
-
-  let page = null;
-  let sections = [];
-  let categories = DEFAULT_FALLBACK_CATEGORIES.map(c => ({ ...c, source: "movielinkbd" }));
-
-  try {
-    page = await mlbdFetchPage("/", { ttlMs: 120000, timeoutMs: 6500 });
-    sections = extractHomeSections(page.html, page.origin);
-    diagnostics.homeSectionsCount = sections.length;
-    const extractedCategories = extractCategoriesFromHtml(page.html);
-    if (Array.isArray(extractedCategories) && extractedCategories.length) {
-      categories = extractedCategories;
-    }
-  } catch (err) {
-    diagnostics.homePageError = err?.message || String(err);
-    if (isTemporaryOrRateLimitError(err)) {
-      const stale = getStaleCached("home-feed");
-      if (stale && !stale.isArchiveFallback) return stale;
-    } else if (isAuthOrForbiddenError(err)) {
-      deleteStaleCached("home-feed");
+  if (latest.length === 0 && sections.length > 0) {
+    const combinedLive = dedupeMlbdItemsByPath(sections.flatMap(s => s.items || [])).filter(x => x && x.fromArchive !== true);
+    const derivedLatest = sortMlbdNewestFirst(combinedLive).slice(0, 24);
+    if (derivedLatest.length > 0) {
+      latest = derivedLatest;
+      sections.unshift({
+        id: "mlbd-latest",
+        title: "🆕 LATEST RELEASES",
+        categoryPath: "/new",
+        items: derivedLatest.slice(0, 20),
+        source: "movielinkbd",
+        derivedFromLiveShelves: true
+      });
+      diagnostics.latestDerivedFromLiveShelves = true;
     }
   }
 
-  try {
-    let latest = [];
-    let trending = [];
-    let activeMirror = page?.origin || "";
+  const contentSource = usedContentSources.has("live")
+    ? "live"
+    : usedContentSources.has("cinepulse-live")
+      ? "cinepulse-live"
+      : usedContentSources.has("portal")
+        ? "portal"
+        : "live";
 
-    if (sections.length <= 1) {
-      diagnostics.usedCatalogBuilder = true;
-      const built = await fetchLiveCatalogShelves(diagnostics);
-      if (built.sections.length) sections = built.sections;
-      latest = built.latest;
-      trending = built.trending;
-      if (!activeMirror && built.activeMirror) activeMirror = built.activeMirror;
-    } else {
-      // Fetch true /new (Latest) and true /mostwatch/7d (7-day Trending) routes separately; never substitute Homepage sections
-      const [liveLatestRes, liveTrendingRes] = await Promise.allSettled([
-        Promise.race([getMlbdCatalog({ path: "/new", page: 1 }), new Promise(r => setTimeout(() => r(null), 6500))]),
-        Promise.race([getMlbdCatalog({ path: "/mostwatch/7d", page: 1 }), new Promise(r => setTimeout(() => r(null), 6500))])
-      ]);
+  diagnostics.catalogBuilderLatencyMs = Date.now() - startedAt;
+  diagnostics.catalogShelves = catalogDiagnostics;
+  return { sections, latest, trending, activeMirror, contentSource };
+}
 
-      latest = (liveLatestRes.status === "fulfilled" && !liveLatestRes.value?.isArchiveFallback && Array.isArray(liveLatestRes.value?.items))
-        ? liveLatestRes.value.items.filter(x => x && x.fromArchive !== true)
-        : [];
+export async function getMlbdHomeFeed(options = {}) {
+  await ensureMlbdArchiveLoaded();
+  if (!options.bypassCache) {
+    const cached = getCached("home-feed");
+    if (cached && !cached.isArchiveFallback) return cached;
+    if (cached && cached.isArchiveFallback && Date.now() < mirrorsBlockedUntil) return cached;
+  }
+  if (!options.bypassCache && !options.catalogFetcher && !options.pageFetcher && homeFeedInFlight) {
+    return await homeFeedInFlight;
+  }
 
-      const top10Sec = sections.find(s => /top\s*10/i.test(s.title));
-      const mostWatchSec = sections.find(s => s !== top10Sec && /^\/mostwatch/i.test(String(s?.categoryPath || "")));
-      trending = (liveTrendingRes.status === "fulfilled" && !liveTrendingRes.value?.isArchiveFallback && Array.isArray(liveTrendingRes.value?.items))
-        ? liveTrendingRes.value.items.filter(x => x && x.fromArchive !== true)
-        : [];
-      if (!trending.length && mostWatchSec) {
-        trending = (mostWatchSec.items || []).filter(x => x && x.fromArchive !== true);
+  const runJob = async () => {
+    const feedStartedAt = Date.now();
+    const pageFetcher = typeof options.pageFetcher === "function" ? options.pageFetcher : mlbdFetchPage;
+    const catalogFetcher = typeof options.catalogFetcher === "function" ? options.catalogFetcher : getMlbdCatalog;
+
+    const diagnostics = {
+      startedAt: new Date(feedStartedAt).toISOString(),
+      durationMs: 0,
+      strategy: "unknown",
+      homePageAttempted: false,
+      homePageLatencyMs: 0,
+      homePageMirror: null,
+      homePageError: null,
+      homePageTimedOut: false,
+      homeSectionsCount: 0,
+      mirrorsBlockedRemainingMs: Math.max(0, mirrorsBlockedUntil - Date.now()),
+      usedCatalogBuilder: false,
+      catalogBuilderLatencyMs: 0,
+      catalogShelves: [],
+      cinepulseAttempted: false,
+      cinepulseConfigured: isCinePulseConfigured(),
+      cinepulseError: null,
+      fallbackUsed: false,
+      liveFeedEmptyReason: null,
+      liveFeedBuildError: null
+    };
+
+    let page = null;
+    let sections = [];
+    let categories = DEFAULT_FALLBACK_CATEGORIES.map(c => ({ ...c, source: "movielinkbd" }));
+
+    const homePageStart = Date.now();
+    diagnostics.homePageAttempted = true;
+    try {
+      page = await pageFetcher("/", { ttlMs: 120000, timeoutMs: 4500, budgetMs: 5500 });
+      diagnostics.homePageLatencyMs = Date.now() - homePageStart;
+      diagnostics.homePageMirror = page?.origin || page?.mirrorUsed || null;
+      sections = extractHomeSections(page.html, page.origin);
+      diagnostics.homeSectionsCount = sections.length;
+      const extractedCategories = extractCategoriesFromHtml(page.html);
+      if (Array.isArray(extractedCategories) && extractedCategories.length) {
+        categories = extractedCategories;
+      }
+    } catch (err) {
+      diagnostics.homePageLatencyMs = Date.now() - homePageStart;
+      diagnostics.homePageError = err?.message || String(err);
+      diagnostics.homePageTimedOut = Boolean(err?.budgetExceeded || /timeout|timed?\s*out/i.test(diagnostics.homePageError));
+      if (isTemporaryOrRateLimitError(err)) {
+        const stale = getStaleCached("home-feed");
+        if (stale && !stale.isArchiveFallback && !options.bypassCache) return stale;
+      } else if (isAuthOrForbiddenError(err)) {
+        deleteStaleCached("home-feed");
       }
     }
 
-    const cleanLiveSections = sections
-      .map(s => ({ ...s, items: (s.items || []).filter(x => x && x.fromArchive !== true) }))
-      .filter(s => s.items.length > 0);
-    const allItems = cleanLiveSections.flatMap(s => s.items);
-    const deduped = [...new Map(allItems.map(it => [it.path, it])).values()];
+    try {
+      let latest = [];
+      let trending = [];
+      let activeMirror = page?.origin || "";
+      let resolvedContentSource = "live";
 
-    if (cleanLiveSections.length > 0 || latest.length > 0 || trending.length > 0) {
-      const banners = (latest.length ? latest : deduped).filter(it => it.poster).slice(0, 10);
-      return setCached(
-        "home-feed",
-        {
+      if (sections.length <= 1) {
+        diagnostics.usedCatalogBuilder = true;
+        diagnostics.strategy = "catalog-shelves";
+        const built = await fetchLiveCatalogShelves(diagnostics, {
+          catalogFetcher,
+          shelfTimeoutMs: options.shelfTimeoutMs
+        });
+        if (built.sections.length) sections = built.sections;
+        latest = built.latest;
+        trending = built.trending;
+        if (built.contentSource) resolvedContentSource = built.contentSource;
+        if (built.activeMirror && (!activeMirror || built.contentSource === "portal")) {
+          activeMirror = built.activeMirror;
+        }
+      } else {
+        diagnostics.strategy = "homepage-html";
+        const [liveLatestRes, liveTrendingRes] = await Promise.allSettled([
+          Promise.race([catalogFetcher({ path: "/new", page: 1, fastMode: true }), new Promise(r => setTimeout(() => r({ __timedOut: true }), 7500))]),
+          Promise.race([catalogFetcher({ path: "/mostwatch/7d", page: 1, fastMode: true }), new Promise(r => setTimeout(() => r({ __timedOut: true }), 7500))])
+        ]);
+
+        const latestVal = liveLatestRes.status === "fulfilled" ? liveLatestRes.value : null;
+        latest = (latestVal && !latestVal.__timedOut && !latestVal.isArchiveFallback && Array.isArray(latestVal.items))
+          ? dedupeMlbdItemsByPath(latestVal.items.filter(x => x && x.fromArchive !== true))
+          : [];
+
+        const top10Sec = sections.find(s => /top\s*10/i.test(s.title));
+        const mostWatchSec = sections.find(s => s !== top10Sec && /^\/mostwatch/i.test(String(s?.categoryPath || "")));
+        const trendingVal = liveTrendingRes.status === "fulfilled" ? liveTrendingRes.value : null;
+        trending = (trendingVal && !trendingVal.__timedOut && !trendingVal.isArchiveFallback && Array.isArray(trendingVal.items))
+          ? dedupeMlbdItemsByPath(trendingVal.items.filter(x => x && x.fromArchive !== true))
+          : [];
+        if (!trending.length && mostWatchSec) {
+          trending = dedupeMlbdItemsByPath((mostWatchSec.items || []).filter(x => x && x.fromArchive !== true));
+        }
+
+        diagnostics.catalogShelves = [
+          {
+            id: "mlbd-latest",
+            path: "/new",
+            ok: latest.length > 0,
+            contentSource: latestVal?.contentSource || null,
+            isArchiveFallback: Boolean(latestVal?.isArchiveFallback),
+            itemCount: latest.length,
+            ...(latestVal?.__timedOut ? { error: "timeout" } : {})
+          },
+          {
+            id: "mlbd-trending",
+            path: "/mostwatch/7d",
+            ok: trending.length > 0,
+            contentSource: trendingVal?.contentSource || null,
+            isArchiveFallback: Boolean(trendingVal?.isArchiveFallback),
+            itemCount: trending.length,
+            ...(trendingVal?.__timedOut ? { error: "timeout" } : {})
+          }
+        ];
+      }
+
+      let cleanLiveSections = sections
+        .map(s => ({ ...s, items: dedupeMlbdItemsByPath((s.items || []).filter(x => x && x.fromArchive !== true)) }))
+        .filter(s => s.items.length > 0);
+
+      if (cleanLiveSections.length === 0 && !diagnostics.usedCatalogBuilder) {
+        diagnostics.usedCatalogBuilder = true;
+        diagnostics.strategy = "catalog-shelves";
+        const built = await fetchLiveCatalogShelves(diagnostics, {
+          catalogFetcher,
+          shelfTimeoutMs: options.shelfTimeoutMs
+        });
+        if (built.sections.length) {
+          cleanLiveSections = built.sections
+            .map(s => ({ ...s, items: dedupeMlbdItemsByPath((s.items || []).filter(x => x && x.fromArchive !== true)) }))
+            .filter(s => s.items.length > 0);
+        }
+        if (!latest.length) latest = built.latest;
+        if (!trending.length) trending = built.trending;
+        if (built.contentSource) resolvedContentSource = built.contentSource;
+        if (built.activeMirror) activeMirror = built.activeMirror;
+      }
+
+      const allItems = cleanLiveSections.flatMap(s => s.items);
+      const deduped = dedupeMlbdItemsByPath(allItems);
+
+      if (cleanLiveSections.length > 0 || latest.length > 0 || trending.length > 0) {
+        const banners = (latest.length ? latest : deduped).filter(it => it.poster).slice(0, 10);
+        diagnostics.durationMs = Date.now() - feedStartedAt;
+        const resultPayload = {
           ok: true,
           source: "movielinkbd",
           activeMirror: activeMirror || activeResolvedOrigin,
-          contentSource: "live",
+          contentSource: resolvedContentSource,
           isArchiveFallback: false,
           sections: cleanLiveSections,
           latest,
@@ -3213,55 +3383,79 @@ export async function getMlbdHomeFeed() {
           categories,
           totalItems: Math.max(deduped.length, mlbdArchiveRecords.length),
           diagnostics
-        },
-        120000
-      );
+        };
+        return options.bypassCache ? resultPayload : setCached("home-feed", resultPayload, 120000);
+      }
+
+      diagnostics.liveFeedEmptyReason = "no_live_sections_or_items";
+    } catch (err) {
+      diagnostics.liveFeedBuildError = err?.message || String(err);
     }
 
-    diagnostics.liveFeedEmptyReason = "no_live_sections_or_items";
-  } catch (err) {
-    diagnostics.liveFeedBuildError = err?.message || String(err);
-  }
-
-  if (isCinePulseConfigured()) {
-    const cp = await fetchCinePulseApi("home", { source: "movielinkbd", lang: "en" }, { timeoutMs: 10000 });
-    const rawCp = cp.data?.separated && cp.data?.movielinkbd ? cp.data.movielinkbd : cp.data;
-    if (cp.ok && rawCp) {
-      const norm = normalizeCinePulsePayload("home", rawCp);
-      let cpSections = (norm.mlbdSections?.length ? norm.mlbdSections : (norm.sections || [])).filter(s => Array.isArray(s?.items) && s.items.length > 0);
-      if (!cpSections.length) {
-        const fallbackGroups = [
-          { id: "mlbd-latest", title: "🆕 Latest Releases", categoryPath: "/new", items: rawCp.latestUploads },
-          { id: "mlbd-bangla", title: "🇧🇩 Bangla & Dubbed", categoryPath: "/language/bangla", items: rawCp.bangla },
-          { id: "mlbd-bollywood", title: "🇮🇳 Hindi & Dubbed", categoryPath: "/language/hindi", items: rawCp.bollywood },
-          { id: "mlbd-south", title: "💫 South Indian", categoryPath: "/southIndian", items: rawCp.south }
-        ]
-          .map(g => ({ ...g, items: normalizeCinePulsePayload("home", { items: g.items }).items || [] }))
-          .filter(g => g.items.length > 0);
-        cpSections = fallbackGroups;
-      }
-      const cpLatest = normalizeCinePulsePayload("home", { items: rawCp.latestUploads || rawCp.mlbdLatest || [] }).items || cpSections[0]?.items || [];
-      if (cpSections.length || norm.trending?.length || cpLatest.length) {
-        mlbdCinePulseHasContent = true;
-        return setCached("home-feed", {
-          ok: true,
-          source: "movielinkbd",
-          activeMirror: rawCp.activeMirror || "CinePulse Gateway",
-          contentSource: "cinepulse-live",
-          isArchiveFallback: false,
-          sections: cpSections,
-          latest: cpLatest,
-          trending: norm.trending || cpSections.flatMap(s => s.items || []).slice(0, 28),
-          banners: norm.banners || [],
-          categories: norm.categories?.length ? norm.categories : DEFAULT_FALLBACK_CATEGORIES.map(c => ({ ...c, source: "movielinkbd" })),
-          diagnostics
-        }, 120000);
+    if (isCinePulseConfigured()) {
+      diagnostics.cinepulseAttempted = true;
+      try {
+        const cp = await fetchCinePulseApi("home", { source: "movielinkbd", lang: "en" }, { timeoutMs: 10000 });
+        const rawCp = cp.data?.separated && cp.data?.movielinkbd ? cp.data.movielinkbd : cp.data;
+        if (cp.ok && rawCp) {
+          const norm = normalizeCinePulsePayload("home", rawCp);
+          let cpSections = (norm.mlbdSections?.length ? norm.mlbdSections : (norm.sections || [])).filter(s => Array.isArray(s?.items) && s.items.length > 0);
+          if (!cpSections.length) {
+            const fallbackGroups = [
+              { id: "mlbd-latest", title: "🆕 Latest Releases", categoryPath: "/new", items: rawCp.latestUploads },
+              { id: "mlbd-bangla", title: "🇧🇩 Bangla & Dubbed", categoryPath: "/language/bangla", items: rawCp.bangla },
+              { id: "mlbd-bollywood", title: "🇮🇳 Hindi & Dubbed", categoryPath: "/language/hindi", items: rawCp.bollywood },
+              { id: "mlbd-south", title: "💫 South Indian", categoryPath: "/southIndian", items: rawCp.south }
+            ]
+              .map(g => ({ ...g, items: normalizeCinePulsePayload("home", { items: g.items }).items || [] }))
+              .filter(g => g.items.length > 0);
+            cpSections = fallbackGroups;
+          }
+          const cpLatest = normalizeCinePulsePayload("home", { items: rawCp.latestUploads || rawCp.mlbdLatest || [] }).items || cpSections[0]?.items || [];
+          if (cpSections.length || norm.trending?.length || cpLatest.length) {
+            mlbdCinePulseHasContent = true;
+            diagnostics.strategy = "cinepulse-live";
+            diagnostics.durationMs = Date.now() - feedStartedAt;
+            const cpPayload = {
+              ok: true,
+              source: "movielinkbd",
+              activeMirror: rawCp.activeMirror || "CinePulse Gateway",
+              contentSource: "cinepulse-live",
+              isArchiveFallback: false,
+              sections: cpSections,
+              latest: cpLatest,
+              trending: norm.trending || cpSections.flatMap(s => s.items || []).slice(0, 28),
+              banners: norm.banners || [],
+              categories: norm.categories?.length ? norm.categories : DEFAULT_FALLBACK_CATEGORIES.map(c => ({ ...c, source: "movielinkbd" })),
+              diagnostics
+            };
+            return options.bypassCache ? cpPayload : setCached("home-feed", cpPayload, 120000);
+          }
+          diagnostics.cinepulseError = "empty_cinepulse_home_sections";
+        } else {
+          diagnostics.cinepulseError = cp?.error || `http_${cp?.status || 502}`;
+        }
+      } catch (cpErr) {
+        diagnostics.cinepulseError = cpErr?.message || String(cpErr);
       }
     }
+
+    diagnostics.strategy = "archive-fallback";
+    diagnostics.fallbackUsed = true;
+    diagnostics.durationMs = Date.now() - feedStartedAt;
+    const portalFeed = await getMlbdComHomeFeed();
+    const archivePayload = { ...portalFeed, diagnostics };
+    return options.bypassCache ? archivePayload : setCached("home-feed", archivePayload, 5000);
+  };
+
+  if (options.bypassCache || options.catalogFetcher || options.pageFetcher) {
+    return await runJob();
   }
 
-  const portalFeed = await getMlbdComHomeFeed();
-  return setCached("home-feed", { ...portalFeed, diagnostics }, 10000);
+  homeFeedInFlight = runJob().finally(() => {
+    homeFeedInFlight = null;
+  });
+  return await homeFeedInFlight;
 }
 
 export function isMlbdLatestPath(rawPath = "/") {
@@ -3327,7 +3521,7 @@ export function orderMlbdTrendingItems(items = []) {
     .map(x => x.item);
 }
 
-export async function getMlbdCatalog({ path = "/", q = "", page = 1 } = {}) {
+export async function getMlbdCatalog({ path = "/", q = "", page = 1, fastMode = false } = {}) {
   await ensureMlbdArchiveLoaded();
   const pageNum = Math.max(1, Math.min(400, Number(page) || 1));
   const cleanQuery = String(q || "").trim();
@@ -3339,11 +3533,15 @@ export async function getMlbdCatalog({ path = "/", q = "", page = 1 } = {}) {
   const upstreamPath = resolveMlbdUpstreamCatalogPath({ path: basePath, q: cleanQuery, page: pageNum });
 
   const cacheKey = `catalog:${upstreamPath}`;
-  const cached = getCached(cacheKey);
+  const fastCacheKey = `catalog:fast:${upstreamPath}`;
+  const cached = getCached(cacheKey) || (fastMode ? getCached(fastCacheKey) : null);
   if (cached) return cached;
 
   try {
-    const pageData = await mlbdFetchPage(upstreamPath, { ttlMs: 90000 });
+    const pageData = await mlbdFetchPage(upstreamPath, {
+      ttlMs: 90000,
+      ...(fastMode ? { timeoutMs: 4500, budgetMs: 5500 } : {})
+    });
     let rawLiveItems = extractCardsFromHtml(pageData.html, pageData.origin)
       .filter(item => item && item.fromArchive !== true)
       .map(item => ({ ...item, fromArchive: false }));
@@ -3414,7 +3612,7 @@ export async function getMlbdCatalog({ path = "/", q = "", page = 1 } = {}) {
       const cpParams = cleanQuery
         ? { q: cleanQuery, page: String(pageNum), source: "movielinkbd" }
         : { category: isTrendingRoute ? "/mostwatch/7d" : isLatestRoute ? "/new" : basePath, page: String(pageNum), source: "movielinkbd" };
-      const cp = await fetchCinePulseApi(cpRoute, cpParams, { timeoutMs: 12000 });
+      const cp = await fetchCinePulseApi(cpRoute, cpParams, { timeoutMs: fastMode ? 4500 : 12000 });
       const rawCp = cp.data?.separated && cp.data?.movielinkbd ? cp.data.movielinkbd : cp.data;
       if (cp.ok && Array.isArray(rawCp?.items) && rawCp.items.length > 0) {
         mlbdCinePulseHasContent = true;
@@ -3437,8 +3635,13 @@ export async function getMlbdCatalog({ path = "/", q = "", page = 1 } = {}) {
         }, 90000);
       }
     }
-    const portalCat = await getMlbdComCatalog({ path: isTrendingRoute ? "/mostwatch/7d" : isLatestRoute ? "/new" : basePath, q: cleanQuery, page: pageNum });
-    return setCached(cacheKey, portalCat, 90000);
+    const portalCat = await getMlbdComCatalog({
+      path: isTrendingRoute ? "/mostwatch/7d" : isLatestRoute ? "/new" : basePath,
+      q: cleanQuery,
+      page: pageNum,
+      fastMode
+    });
+    return setCached(fastMode && !portalCat.isArchiveFallback ? fastCacheKey : cacheKey, portalCat, 90000);
   }
 }
 
