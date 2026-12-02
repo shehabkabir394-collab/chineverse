@@ -13,7 +13,10 @@ import {
   buildBoundedRangeHeader as buildMediaRangeHeader,
   isDirectMediaResponseSafe,
   isDirectPublicImageCdn,
-  isKnownProtectedMediaHost
+  isKnownProtectedMediaHost,
+  isNonVideoPayloadHeaders,
+  looksLikeErrorBodyBytes,
+  rankDownloadSources
 } from "./lib/media-delivery.js";
 import {
   MOVIEBOX_PLAYER_REFERER,
@@ -739,6 +742,8 @@ async function readChunkWithTimeout(reader, timeoutMs, abortSignal) {
 async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDownload = false, customFilename = "", streamOpts = {}) {
   const isHlsSegment = Boolean(streamOpts?.isHlsSegment);
   const dataSaver = Boolean(streamOpts?.dataSaver);
+  const throwOnInvalid = Boolean(streamOpts?.throwOnInvalid);
+  const isSubtitlePath = /\/v(?:sub|seg)\//i.test(targetUrl);
   if (forceDownload) {
     try {
       req.setTimeout?.(0);
@@ -815,11 +820,32 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
       );
       const crInfo = parseContentRangeInfo(probed.upstream.headers.get("content-range"));
       const probeCt = probed.upstream.headers.get("content-type") || "video/mp4";
-      try {
-        await probed.upstream.body?.cancel();
-      } catch {}
+      let headInvalid = false;
+      let firstSample = null;
       if (probed.upstream.ok || probed.upstream.status === 206) {
-        const totalBytes = crInfo?.total || Number(probed.upstream.headers.get("content-length") || 0);
+        const probeReader = probed.upstream.body?.getReader?.();
+        if (probeReader) {
+          try {
+            const first = await probeReader.read();
+            firstSample = first?.value || null;
+          } catch {}
+          try { await probeReader.cancel(); } catch {}
+        }
+      } else {
+        try { await probed.upstream.body?.cancel(); } catch {}
+      }
+      const totalBytes = crInfo?.total || Number(probed.upstream.headers.get("content-length") || 0);
+      headInvalid =
+        isNonVideoPayloadHeaders({
+          contentType: probeCt,
+          status: probed.upstream.status,
+          contentLength: Number(probed.upstream.headers.get("content-length") || 0),
+          totalBytes,
+          isHlsSegment,
+          isSubtitle: isSubtitlePath
+        }) ||
+        (!isHlsSegment && !isSubtitlePath && firstSample && looksLikeErrorBodyBytes(firstSample));
+      if (!headInvalid && (probed.upstream.ok || probed.upstream.status === 206)) {
         res.setHeader("content-type", probeCt.includes("octet-stream") ? "video/mp4" : probeCt);
         if (totalBytes > 0) res.setHeader("content-length", String(totalBytes));
         res.setHeader("accept-ranges", "bytes");
@@ -832,14 +858,67 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
         res.setHeader("x-content-type-options", "nosniff");
         return res.status(200).end();
       }
-    } catch {}
+      if (headInvalid && throwOnInvalid) {
+        throw new Error("Upstream returned non-video response on HEAD probe");
+      }
+    } catch (probeErr) {
+      if (throwOnInvalid) throw probeErr;
+    }
   }
 
   if (!upstream.ok && upstream.status !== 206) {
     try { await upstream.body?.cancel(); } catch {}
+    if (throwOnInvalid) {
+      throw new Error(`Media upstream returned HTTP ${upstream.status}`);
+    }
     const errContentRange = upstream.headers.get("content-range");
     if (errContentRange) res.setHeader("content-range", errContentRange);
     return res.status(upstream.status).type("text/plain").send("Media upstream unavailable");
+  }
+
+  const upstreamCt = upstream.headers.get("content-type") || "";
+  const rangeInfo = parseContentRangeInfo(upstream.headers.get("content-range"));
+  const initialContentLength = Number(upstream.headers.get("content-length") || 0);
+  if (
+    isNonVideoPayloadHeaders({
+      contentType: upstreamCt,
+      status: upstream.status,
+      contentLength: initialContentLength,
+      totalBytes: rangeInfo?.total || 0,
+      isHlsSegment,
+      isSubtitle: isSubtitlePath
+    })
+  ) {
+    try { await upstream.body?.cancel(); } catch {}
+    if (throwOnInvalid) {
+      throw new Error("Upstream returned HTML or non-video error response");
+    }
+    return res.status(502).type("text/plain").send("Upstream returned non-video response");
+  }
+
+  let prefetched = null;
+  if (req.method === "GET" && upstream.body && !isHlsSegment && !isSubtitlePath) {
+    const firstReader = upstream.body.getReader();
+    try {
+      const { done, value } = await readChunkWithTimeout(firstReader, 20000, abortController.signal);
+      if (value && value.byteLength > 0 && looksLikeErrorBodyBytes(value)) {
+        try { await firstReader.cancel(); } catch {}
+        try { firstReader.releaseLock(); } catch {}
+        if (throwOnInvalid) {
+          throw new Error("Upstream returned HTML/JSON error payload instead of video");
+        }
+        return res.status(502).type("text/plain").send("Upstream returned invalid media payload");
+      }
+      prefetched = { reader: firstReader, firstChunk: value || null, done: Boolean(done) };
+    } catch (peekErr) {
+      try { await firstReader.cancel(); } catch {}
+      try { firstReader.releaseLock(); } catch {}
+      if (abortController.signal.aborted) {
+        if (!res.headersSent) res.status(499).end();
+        return;
+      }
+      throw peekErr;
+    }
   }
 
   for (const name of [
@@ -853,11 +932,11 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     const value = upstream.headers.get(name);
     if (value) res.setHeader(name, value);
   }
-  const ct = (upstream.headers.get("content-type") || "").toLowerCase();
+  const ct = upstreamCt.toLowerCase();
   if (!ct || ct.includes("octet-stream") || (ct.startsWith("image/") && (/movielink/i.test(targetUrl) || isHlsSegment))) {
     res.setHeader(
       "content-type",
-      /\/v(?:sub|seg)\//i.test(targetUrl)
+      isSubtitlePath
         ? "text/vtt; charset=utf-8"
         : isHlsSegment
           ? (clientRange ? "video/mp4" : "video/mp2t")
@@ -889,6 +968,30 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
   }
 
   if (!forceDownload) {
+    if (prefetched?.reader) {
+      const reader = prefetched.reader;
+      try {
+        if (prefetched.firstChunk && prefetched.firstChunk.byteLength > 0) {
+          await writeChunkWithBackpressure(res, prefetched.firstChunk, abortController.signal);
+        }
+        if (!prefetched.done) {
+          while (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
+            const { done, value } = await readChunkWithTimeout(reader, 45000, abortController.signal);
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              await writeChunkWithBackpressure(res, value, abortController.signal);
+            }
+          }
+        }
+        if (!res.writableEnded && !res.destroyed) res.end();
+      } catch {
+        try { await reader.cancel(); } catch {}
+        if (!res.writableEnded && !res.destroyed) res.end();
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      return;
+    }
     const nodeStream = Readable.fromWeb(upstream.body);
     const cleanupStream = () => {
       if (!res.writableFinished) {
@@ -909,8 +1012,6 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
   }
 
   // Full download mode: stream with transparent upstream Range auto-resume so CDN drops never truncate the file
-  const rangeInfo = parseContentRangeInfo(upstream.headers.get("content-range"));
-  const initialContentLength = Number(upstream.headers.get("content-length") || 0);
   const startOffset = rangeInfo ? rangeInfo.start : 0;
   const expectedLength = rangeInfo
     ? rangeInfo.length
@@ -921,6 +1022,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
 
   let bytesSent = 0;
   let currentUpstream = upstream;
+  let initialPrefetched = prefetched;
   let skipInitialBytes = 0;
   let consecutiveFailures = 0;
   let totalResumes = 0;
@@ -930,36 +1032,48 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
   while (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
     let streamBroken = false;
     let bytesInPass = 0;
-    if (currentUpstream && currentUpstream.body) {
+    if (initialPrefetched || (currentUpstream && currentUpstream.body)) {
       let reader = null;
       try {
-        reader = currentUpstream.body.getReader();
-        while (!abortController.signal.aborted) {
+        reader = initialPrefetched?.reader || currentUpstream.body.getReader();
+        const consumeChunk = async chunkBuf => {
+          if (!chunkBuf || chunkBuf.byteLength === 0) return false;
+          let slice = chunkBuf;
+          if (skipInitialBytes > 0) {
+            if (skipInitialBytes >= slice.byteLength) {
+              skipInitialBytes -= slice.byteLength;
+              return false;
+            }
+            slice = slice.subarray(skipInitialBytes);
+            skipInitialBytes = 0;
+          }
+          if (expectedLength > 0 && bytesSent + slice.byteLength > expectedLength) {
+            slice = slice.subarray(0, expectedLength - bytesSent);
+          }
+          if (slice.byteLength > 0) {
+            await writeChunkWithBackpressure(res, slice, abortController.signal);
+            bytesSent += slice.byteLength;
+            bytesInPass += slice.byteLength;
+            consecutiveFailures = 0;
+          }
+          return expectedLength > 0 && bytesSent >= expectedLength;
+        };
+
+        let stopEarly = false;
+        if (initialPrefetched) {
+          const fc = initialPrefetched.firstChunk;
+          const fDone = initialPrefetched.done;
+          initialPrefetched = null;
+          if (fc) stopEarly = await consumeChunk(fc);
+          if (fDone) stopEarly = true;
+        }
+        while (!stopEarly && !abortController.signal.aborted) {
           const { done, value } = await readChunkWithTimeout(reader, 45000, abortController.signal);
           if (done) break;
-          if (value && value.byteLength > 0) {
-            let slice = value;
-            if (skipInitialBytes > 0) {
-              if (skipInitialBytes >= slice.byteLength) {
-                skipInitialBytes -= slice.byteLength;
-                continue;
-              }
-              slice = slice.subarray(skipInitialBytes);
-              skipInitialBytes = 0;
-            }
-            if (expectedLength > 0 && bytesSent + slice.byteLength > expectedLength) {
-              slice = slice.subarray(0, expectedLength - bytesSent);
-            }
-            if (slice.byteLength > 0) {
-              await writeChunkWithBackpressure(res, slice, abortController.signal);
-              bytesSent += slice.byteLength;
-              bytesInPass += slice.byteLength;
-              consecutiveFailures = 0;
-            }
-            if (expectedLength > 0 && bytesSent >= expectedLength) break;
-          }
+          stopEarly = await consumeChunk(value);
         }
       } catch (err) {
+        initialPrefetched = null;
         streamBroken = true;
         try {
           await reader?.cancel();
@@ -1023,7 +1137,15 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
         2,
         30000
       );
-      if (!resumed.upstream.ok && resumed.upstream.status !== 206) {
+      if (
+        (!resumed.upstream.ok && resumed.upstream.status !== 206) ||
+        isNonVideoPayloadHeaders({
+          contentType: resumed.upstream.headers.get("content-type") || "",
+          status: resumed.upstream.status,
+          isHlsSegment,
+          isSubtitle: isSubtitlePath
+        })
+      ) {
         if (resumed.upstream.status === 429) {
           const waitMs = parseRetryAfterMs(resumed.upstream.headers, 2000);
           await new Promise(r => setTimeout(r, waitMs));
@@ -1093,7 +1215,8 @@ app.all("/api/cinepulse-media", async (req, res) => {
   }
 
   const apiKey = process.env.CINEPULSE_API_KEY;
-  const token = String(req.query.t || "");
+  const rawToken = Array.isArray(req.query.t) ? req.query.t[0] : req.query.t;
+  const token = String(rawToken || "").trim();
   if (!apiKey || !/^cp1[A-Za-z0-9._~-]{8,2048}$/.test(token)) {
     return res.status(400).type("text/plain").send("Invalid or missing media token");
   }
@@ -1790,71 +1913,149 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     const reqPath = String(query.get("path") || "");
     const reqTitle = String(query.get("title") || "");
     const reqQuality = String(query.get("quality") || query.get("res") || "").match(/\d{3,4}/)?.[0] || "";
+    const explicitCpToken = String(query.get("cp") || "").trim();
     const dubLock = query.get("dubLock") === "1";
     const dataSaver = query.get("saver") === "1";
-
-    const rawStreamPayload = isMlbdPath(reqPath)
-      ? await getMlbdStream({ path: reqPath, title: reqTitle, se: query.get("se") || 0, ep: query.get("ep") || 1, dubLock })
-      : await handleMovieBoxRoute("stream", query);
-    const streamPayload = await probeAndRankStreamPayload(rawStreamPayload);
-    const sources = Array.isArray(streamPayload?.sources)
-      ? streamPayload.sources
-      : (Array.isArray(streamPayload?.stream?.sources) ? streamPayload.stream.sources : []);
 
     const isDirectMp4Source = s => {
       if (!s?.url) return false;
       const u = String(s.url);
       const meta = `${s.type || ""} ${s.format || ""} ${s.mime || ""}`;
-      return !/\.m3u8(?:$|[?#])/i.test(u) && !/\/api\/mlbd-hls\.m3u8/i.test(u) && !/\b(?:hls|m3u8|dash|embed)\b/i.test(meta) && s?.type !== "embed" && s?.format !== "embed";
+      return !/\.m3u8(?:$|[?#])/i.test(u) && !/\/api\/mlbd-hls\.m3u8/i.test(u) && !/\b(?:hls|m3u8|dash|embed|gateway)\b/i.test(meta) && s?.type !== "embed" && s?.format !== "embed";
     };
-    const mp4Candidates = sources.filter(isDirectMp4Source);
-    const nonTrailerMp4 = mp4Candidates.filter(s => !s?.isTrailer);
-    const pool = nonTrailerMp4.length ? nonTrailerMp4 : mp4Candidates;
-    const best = (reqQuality && pool.find(s => String(s.quality || "").includes(reqQuality))) || pool[0];
-    if (!best?.url) {
+
+    let streamPayload = isMlbdPath(reqPath)
+      ? await getMlbdStream({ path: reqPath, title: reqTitle, se: query.get("se") || 0, ep: query.get("ep") || 1, dubLock }).catch(() => null)
+      : await handleMovieBoxRoute("stream", query).catch(() => null);
+    streamPayload = await probeAndRankStreamPayload(streamPayload);
+
+    const extractSources = p =>
+      (Array.isArray(p?.sources) ? p.sources : Array.isArray(p?.stream?.sources) ? p.stream.sources : []).filter(isDirectMp4Source);
+
+    const collected = [...extractSources(streamPayload)];
+
+    if (collected.length === 0 && reqTitle) {
+      try {
+        const wantMovie = (Number(query.get("se") || 0) || 0) === 0;
+        const mlbdBackup = await findExactTitleMlbdBackup(reqTitle, wantMovie).catch(() => null);
+        if (mlbdBackup?.path) {
+          const bStream = await getMlbdStream({
+            path: mlbdBackup.path,
+            title: reqTitle,
+            se: query.get("se") || 0,
+            ep: query.get("ep") || 1
+          }).catch(() => null);
+          const rankedB = await probeAndRankStreamPayload(bStream);
+          collected.push(...extractSources(rankedB));
+        }
+      } catch {}
+    }
+
+    if (collected.length === 0 && isCinePulseConfigured()) {
+      try {
+        const cpStreamRes = await fetchCinePulseApi("stream", query, { timeoutMs: 12000 }).catch(() => null);
+        if (cpStreamRes?.ok && cpStreamRes.data) {
+          const normCp = normalizeCinePulsePayload("stream", cpStreamRes.data);
+          const rankedCp = await probeAndRankStreamPayload(normCp);
+          collected.push(...extractSources(rankedCp));
+        }
+      } catch {}
+    }
+
+    if (explicitCpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(explicitCpToken)) {
+      collected.unshift({
+        url: `/api/cinepulse-media?t=${encodeURIComponent(explicitCpToken)}`,
+        proxyUrl: `/api/cinepulse-media?t=${encodeURIComponent(explicitCpToken)}`,
+        quality: reqQuality ? `${reqQuality}p` : "HD",
+        serverOk: true,
+        serverLatencyMs: 250
+      });
+    }
+
+    const uniqCandidates = [...new Map(collected.map(s => [String(s.proxyUrl || s.url), s])).values()];
+    const nonTrailer = uniqCandidates.filter(s => !s?.isTrailer);
+    const rankedBase = rankDownloadSources(nonTrailer.length ? nonTrailer : uniqCandidates);
+    const orderedCandidates = reqQuality
+      ? [
+          ...rankedBase.filter(s => String(s.quality || "").includes(reqQuality) && s.serverOk !== false),
+          ...rankedBase.filter(s => !String(s.quality || "").includes(reqQuality) || s.serverOk === false)
+        ]
+      : rankedBase;
+
+    if (!orderedCandidates.length) {
       return res.status(404).json({ ok: false, error: "No downloadable MP4 source found" });
     }
 
     const derivedTitle = String(streamPayload?.title || streamPayload?.stream?.title || reqTitle || "").trim();
     const customFilename = String(query.get("filename") || derivedTitle || "MovieStreamBD-Video");
-
-    const directCandidate = String(best.directUrl || (best.directPlayback ? best.url : "") || "").trim();
-    if (best.directAttachment === true && /^https?:\/\//i.test(directCandidate) && !isKnownProtectedMediaHost(directCandidate)) {
-      res.setHeader("Referrer-Policy", "no-referrer");
-      res.setHeader("Cache-Control", "no-store");
-      return res.redirect(302, directCandidate);
-    }
-
-    const parsed = new URL(best.proxyUrl || best.url, getBaseUrl(req));
-    const cpToken = parsed.pathname === "/api/cinepulse-media" ? parsed.searchParams.get("t") : "";
-    if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken) && process.env.CINEPULSE_API_KEY) {
-      return await proxyMediaStream(
-        req,
-        res,
-        `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`,
-        { "x-api-key": process.env.CINEPULSE_API_KEY },
-        true,
-        customFilename,
-        { dataSaver }
-      );
-    }
-
-    let targetUrl = null;
-    if (parsed.pathname === "/api/mlbd-stream.mp4") {
-      targetUrl = resolveSafeMlbdToken(parsed.searchParams.get("t") || "");
-    } else if (parsed.pathname === "/api/cinepulse-media") {
-      targetUrl = validateExternalHttpUrl(verifyMediaToken(parsed.searchParams.get("mb") || parsed.searchParams.get("t") || ""));
-    } else if (/^https?:$/i.test(parsed.protocol) && parsed.origin !== getBaseUrl(req)) {
-      targetUrl = validateExternalHttpUrl(best.directUrl || best.url || parsed.href);
-    }
-
-    if (!targetUrl) {
-      return res.status(404).json({ ok: false, error: "Download token unavailable" });
-    }
+    const baseUrl = getBaseUrl(req);
     const referer = isMlbdPath(reqPath) ? getActiveMlbdReferer() : MOVIEBOX_PLAYER_REFERER;
-    return await proxyMediaStream(req, res, targetUrl, { Referer: referer }, true, customFilename, { dataSaver });
+
+    let lastErr = null;
+    for (const candidate of orderedCandidates) {
+      if (res.headersSent || res.destroyed || res.writableEnded) return;
+      const directCandidate = String(candidate.directUrl || (candidate.directPlayback ? candidate.url : "") || "").trim();
+      if (
+        candidate.directAttachment === true &&
+        candidate.serverOk !== false &&
+        /^https?:\/\//i.test(directCandidate) &&
+        !isKnownProtectedMediaHost(directCandidate)
+      ) {
+        res.setHeader("Referrer-Policy", "no-referrer");
+        res.setHeader("Cache-Control", "no-store");
+        return res.redirect(302, directCandidate);
+      }
+
+      const parsed = new URL(candidate.proxyUrl || candidate.url, baseUrl);
+      const cpToken = parsed.pathname === "/api/cinepulse-media" ? (parsed.searchParams.get("t") || "") : "";
+      try {
+        if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken)) {
+          if (!process.env.CINEPULSE_API_KEY) continue;
+          await proxyMediaStream(
+            req,
+            res,
+            `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`,
+            { "x-api-key": process.env.CINEPULSE_API_KEY },
+            true,
+            customFilename,
+            { dataSaver, throwOnInvalid: true }
+          );
+          return;
+        }
+
+        let targetUrl = null;
+        if (parsed.pathname === "/api/mlbd-stream.mp4") {
+          targetUrl = resolveSafeMlbdToken(parsed.searchParams.get("t") || "");
+        } else if (parsed.pathname === "/api/cinepulse-media") {
+          targetUrl = validateExternalHttpUrl(verifyMediaToken(parsed.searchParams.get("mb") || parsed.searchParams.get("t") || ""));
+        } else if (/^https?:$/i.test(parsed.protocol) && parsed.origin !== baseUrl) {
+          targetUrl = validateExternalHttpUrl(candidate.directUrl || candidate.url || parsed.href);
+        }
+        if (!targetUrl) continue;
+
+        await proxyMediaStream(
+          req,
+          res,
+          targetUrl,
+          { Referer: referer },
+          true,
+          customFilename,
+          { dataSaver, throwOnInvalid: true }
+        );
+        return;
+      } catch (candidateErr) {
+        lastErr = candidateErr;
+        if (res.headersSent || res.destroyed || res.writableEnded) return;
+      }
+    }
+
+    if (!res.headersSent) {
+      return res.status(502).json({ ok: false, error: lastErr?.message || "All download sources returned invalid responses" });
+    }
   } catch (error) {
-    return res.status(502).json({ ok: false, error: error?.message || "Download failed" });
+    if (!res.headersSent) {
+      return res.status(502).json({ ok: false, error: error?.message || "Download failed" });
+    }
   }
 });
 
@@ -1957,16 +2158,21 @@ async function probeSingleSourceSpeed(probe) {
 
     const [up, directUp] = await Promise.all([mainFetch, directFetch]);
     const ttfbMs = Math.max(1, Math.round(performance.now() - t0));
+    const upCt = (up.headers.get("content-type") || "").toLowerCase();
     const upRange = parseContentRangeInfo(up.headers.get("content-range"));
     const mainLength = upRange?.total || Number(up.headers.get("content-length") || 0) || 0;
     const mainAttachment = /\battachment\b/i.test(String(up.headers.get("content-disposition") || ""));
     let bytes = 0;
+    let firstBytes = null;
     if (up.ok || up.status === 206) {
       const reader = up.body?.getReader?.();
       if (reader) {
         try {
           const first = await reader.read();
-          if (first?.value?.byteLength) bytes += first.value.byteLength;
+          if (first?.value?.byteLength) {
+            bytes += first.value.byteLength;
+            firstBytes = first.value;
+          }
         } catch {}
         try { await reader.cancel(); } catch {}
       }
@@ -1974,8 +2180,18 @@ async function probeSingleSourceSpeed(probe) {
       try { await up.body?.cancel(); } catch {}
     }
 
+    const headerInvalid = isNonVideoPayloadHeaders({
+      contentType: upCt,
+      status: up.status,
+      contentLength: Number(up.headers.get("content-length") || 0),
+      totalBytes: mainLength,
+      isPlaylist: probe.isPlaylist
+    });
+    const bodyInvalid = !probe.isPlaylist && firstBytes && looksLikeErrorBodyBytes(firstBytes);
+    const probeOk = Boolean((up.ok || up.status === 206) && !headerInvalid && !bodyInvalid);
+
     let directCheck = { directOk: false, directCors: false, directAttachment: false, contentLength: mainLength };
-    if (canTryDirectNoReferer && directUp) {
+    if (canTryDirectNoReferer && directUp && probeOk) {
       directCheck = isDirectMediaResponseSafe({
         ok: directUp.ok,
         status: directUp.status,
@@ -1988,12 +2204,14 @@ async function probeSingleSourceSpeed(probe) {
         directCheck.directAttachment = true;
       }
       try { await directUp.body?.cancel(); } catch {}
+    } else if (directUp) {
+      try { await directUp.body?.cancel(); } catch {}
     }
 
     const totalMs = Math.max(1, Math.round(performance.now() - t0));
     const bps = bytes > 0 ? Math.round((bytes * 1000) / totalMs) : 0;
     const result = {
-      ok: up.ok || up.status === 206,
+      ok: probeOk,
       status: up.status,
       latencyMs: ttfbMs,
       bps,

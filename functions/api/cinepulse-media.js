@@ -5,6 +5,7 @@ import {
   configureMediaSecret,
   verifyMediaToken
 } from "../../moviebox-api.js";
+import { isNonVideoPayloadHeaders, looksLikeErrorBodyBytes } from "../../lib/media-delivery.js";
 
 const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
 const MAX_STREAM_CHUNK = 16 * 1024 * 1024;
@@ -98,10 +99,57 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
   }
 
   if (!upstream.ok && upstream.status !== 206) {
+    try { await upstream.body?.cancel(); } catch {}
     const errHeaders = new Headers({ "content-type": "text/plain; charset=utf-8" });
     const errContentRange = upstream.headers.get("content-range");
     if (errContentRange) errHeaders.set("content-range", errContentRange);
     return new Response("Media upstream unavailable", { status: upstream.status, headers: errHeaders });
+  }
+
+  const ct = (upstream.headers.get("content-type") || "").toLowerCase();
+  const cl = Number(upstream.headers.get("content-length") || 0);
+  if (isNonVideoPayloadHeaders({ contentType: ct, status: upstream.status, contentLength: cl })) {
+    try { await upstream.body?.cancel(); } catch {}
+    return new Response("Upstream returned non-video response", {
+      status: 502,
+      headers: { "content-type": "text/plain; charset=utf-8" }
+    });
+  }
+
+  let bodyOut = null;
+  if (request.method === "GET" && upstream.body) {
+    const reader = upstream.body.getReader();
+    const first = await reader.read();
+    if (first?.value && first.value.byteLength > 0 && looksLikeErrorBodyBytes(first.value)) {
+      try { await reader.cancel(); } catch {}
+      return new Response("Upstream returned invalid HTML/JSON media response", {
+        status: 502,
+        headers: { "content-type": "text/plain; charset=utf-8" }
+      });
+    }
+    bodyOut = new ReadableStream({
+      async start(controller) {
+        try {
+          if (first?.value && first.value.byteLength > 0) {
+            controller.enqueue(first.value);
+          }
+          if (!first?.done) {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) controller.enqueue(value);
+            }
+          }
+          controller.close();
+        } catch (err) {
+          try { await reader.cancel(); } catch {}
+          controller.error(err);
+        }
+      },
+      cancel() {
+        return reader.cancel().catch(() => {});
+      }
+    });
   }
 
   const responseHeaders = new Headers();
@@ -109,7 +157,6 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }
-  const ct = (upstream.headers.get("content-type") || "").toLowerCase();
   if (!ct || ct.includes("octet-stream")) {
     responseHeaders.set("content-type", "video/mp4");
   }
@@ -127,7 +174,7 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
   }
   responseHeaders.set("x-content-type-options", "nosniff");
 
-  return new Response(request.method === "HEAD" ? null : upstream.body, {
+  return new Response(request.method === "HEAD" ? null : bodyOut, {
     status: upstream.status,
     statusText: upstream.statusText,
     headers: responseHeaders

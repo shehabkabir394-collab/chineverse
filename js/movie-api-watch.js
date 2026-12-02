@@ -1017,8 +1017,33 @@
         const fmt = String(item?.format || item?.type || item?.mime || item?.mimeType || "").toLowerCase();
         return fmt === "embed" || fmt === "text/html" || /(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(String(url || ""));
       };
+      const sanitizeMediaSourceUrl = raw => {
+        const s = String(raw || "").trim();
+        if (!s) return "";
+        try {
+          const u = new URL(s, location.origin);
+          if (!/^https?:$/i.test(u.protocol)) return "";
+          const isCpStream =
+            (u.hostname === "okay-891h.onrender.com" && u.pathname === "/api/mb-stream.mp4") ||
+            u.pathname === "/api/mb-stream.mp4";
+          for (const k of ["api_key", "apikey", "x-api-key", "x_api_key", "key", "auth", "authorization"]) {
+            u.searchParams.delete(k);
+          }
+          if (isCpStream) {
+            const t = u.searchParams.get("t") || "";
+            return t ? `/api/cinepulse-media?t=${encodeURIComponent(t)}` : "";
+          }
+          return u.origin === location.origin ? u.pathname + u.search : u.href;
+        } catch {
+          return s;
+        }
+      };
+      const isUnsafeWatchDirectUrl = raw =>
+        /(?:okay-891h\.onrender\.com|hakunaymatata\.com|movielinkbd\.[a-z]+)|\/api\/mb-stream\.mp4|[?&](?:api_key|apikey|x-api-key)=/i.test(String(raw || ""));
       let sources = [...new Map(sourceObjects.map(s => {
-        const url = s.url || s.playUrl || s.play_url || s.src || s.file || s.videoUrl || s.video_url || s.streamUrl || s.stream_url || s.downloadUrl || s.download_url || s.m3u8 || s.mp4 || s.proxyUrl || s.proxy_url;
+        const url = sanitizeMediaSourceUrl(s.url || s.playUrl || s.play_url || s.src || s.file || s.videoUrl || s.video_url || s.streamUrl || s.stream_url || s.downloadUrl || s.download_url || s.m3u8 || s.mp4 || s.proxyUrl || s.proxy_url);
+        const safeProxy = sanitizeMediaSourceUrl(s.proxyUrl || s.proxy_url || "");
+        const safeDirect = sanitizeMediaSourceUrl(s.directUrl || "");
         const mime = s.type || s.mime || s.mimeType || (/\.m3u8(?:$|[?#])/i.test(url) ? "application/vnd.apple.mpegurl" : "video/mp4");
         const isEmb = isEmbedSourceLike(url, s);
         const fallbackProvider = isEmb
@@ -1031,10 +1056,10 @@
           format: String(s.format || ""),
           mime,
           audioLanguage: s.audioLanguage || s.audio_language || "",
-          ...(s.proxyUrl || s.proxy_url ? { proxyUrl: String(s.proxyUrl || s.proxy_url) } : {}),
-          ...(s.directUrl ? { directUrl: String(s.directUrl) } : {}),
-          ...(s.directPlayback !== undefined ? { directPlayback: Boolean(s.directPlayback) } : {}),
-          ...(s.directCors !== undefined ? { directCors: Boolean(s.directCors) } : {}),
+          ...(safeProxy ? { proxyUrl: safeProxy } : {}),
+          ...(safeDirect && !isUnsafeWatchDirectUrl(safeDirect) ? { directUrl: safeDirect } : {}),
+          ...(s.directPlayback !== undefined ? { directPlayback: Boolean(s.directPlayback && !isUnsafeWatchDirectUrl(url)) } : {}),
+          ...(s.directCors !== undefined ? { directCors: Boolean(s.directCors && !isUnsafeWatchDirectUrl(url)) } : {}),
           ...(s.serverOk !== undefined ? { serverOk: s.serverOk } : {}),
           ...(s.serverLatencyMs != null ? { serverLatencyMs: Number(s.serverLatencyMs) } : {}),
           ...(s.serverBps != null ? { serverBps: Number(s.serverBps) } : {}),
@@ -1046,7 +1071,8 @@
       if (!sources.length && Array.isArray(explicitList) && explicitList.length) {
         sources = explicitList
           .map(item => {
-            const url = typeof item === "string" ? item : sourceKeys.map(k => item?.[k]).find(v => typeof v === "string" && v.trim());
+            const rawCandidate = typeof item === "string" ? item : sourceKeys.map(k => item?.[k]).find(v => typeof v === "string" && v.trim());
+            const url = sanitizeMediaSourceUrl(rawCandidate);
             const isEmb = isEmbedSourceLike(url, item);
             const fallbackProvider = isEmb
               ? (/2embed/i.test(String(url || "")) ? "Cloud Server 2" : "Cloud Server 1")

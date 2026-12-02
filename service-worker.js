@@ -73,8 +73,8 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261202-1";
-const API_CACHE = "moviestreambd-api-v20261202-1";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261202-2";
+const API_CACHE = "moviestreambd-api-v20261202-2";
 const PRECACHE_URLS = [
   "/",
   "/index.html",
@@ -441,12 +441,35 @@ async function readWithIdleTimeout(reader, timeoutMs, signal) {
   }
 }
 
+function isNonVideoContentType(ctRaw) {
+  const ct = String(ctRaw || "").toLowerCase();
+  return ct.includes("json") || ct.includes("text/html") || ct.includes("text/plain") || ct.includes("xml");
+}
+
+function looksLikeErrorBytes(chunk) {
+  try {
+    const len = Math.min(256, chunk?.byteLength || 0);
+    if (!len) return false;
+    const head = new TextDecoder("utf-8", { fatal: false })
+      .decode(chunk.subarray(0, len))
+      .replace(/^\uFEFF/, "")
+      .trimStart()
+      .toLowerCase();
+    if (!head) return false;
+    if (/^(?:<!doctype|<html\b|<head\b|<body\b|<script\b|<\?xml\b)/.test(head)) return true;
+    if (/^\{[\s\S]*"(?:ok"\s*:\s*false|error"\s*:)/.test(head)) return true;
+    if (head.includes("security shield") || (head.includes("access denied") && head.startsWith("{"))) return true;
+  } catch {}
+  return false;
+}
+
 async function probeTotalLength(url, signal) {
   try {
     const { resolvedUrl, init } = fetchInitForUrl(url, { method: "HEAD", cache: "no-store", signal });
     const headRes = await fetch(resolvedUrl, init);
+    const ct = headRes.headers.get("content-type") || "";
     const cl = Number(headRes.headers.get("content-length") || 0);
-    if (headRes.ok && cl > 0) return cl;
+    if (headRes.ok && !isNonVideoContentType(ct) && cl >= 32768) return cl;
   } catch (err) {
     if (err?.name === "AbortError") throw err;
   }
@@ -458,11 +481,13 @@ async function probeTotalLength(url, signal) {
       signal
     });
     const rangeRes = await fetch(resolvedUrl, init);
+    const ct = rangeRes.headers.get("content-type") || "";
     const cr = parseTotalFromContentRange(rangeRes.headers.get("content-range"));
     try { await rangeRes.body?.cancel(); } catch {}
-    if (cr?.total > 0) return cr.total;
+    if (isNonVideoContentType(ct) || !rangeRes.ok) return 0;
+    if (cr?.total > 0) return cr.total >= 32768 ? cr.total : 0;
     const cl = Number(rangeRes.headers.get("content-length") || 0);
-    if (rangeRes.ok && cl > 1) return cl;
+    if (rangeRes.status === 200 && cl >= 32768) return cl;
   } catch (err) {
     if (err?.name === "AbortError") throw err;
   }
@@ -562,9 +587,9 @@ async function resumableRangeDownload({
       }
 
       const ct = (res.headers.get("content-type") || "").toLowerCase();
-      if (ct.includes("json") || ct.includes("text/html")) {
+      if (isNonVideoContentType(ct)) {
         try { await res.body?.cancel(); } catch {}
-        throw new Error("Server returned an error page instead of video");
+        throw Object.assign(new Error("Server returned an error page instead of video"), { httpStatus: 502 });
       }
 
       const cr = parseTotalFromContentRange(res.headers.get("content-range"));
@@ -573,6 +598,10 @@ async function resumableRangeDownload({
       } else if (res.status === 200) {
         serverIgnoredRange = true;
         const cl = Number(res.headers.get("content-length") || 0);
+        if (cl > 0 && cl < 32768) {
+          try { await res.body?.cancel(); } catch {}
+          throw Object.assign(new Error("Download response was too small to be a video"), { httpStatus: 502 });
+        }
         if (cl > 0 && totalBytes === 0) totalBytes = cl;
       }
 
@@ -586,6 +615,9 @@ async function resumableRangeDownload({
       if (!res.body) {
         const ab = await res.arrayBuffer();
         let view = new Uint8Array(ab);
+        if (offset === 0 && skipBytes === 0 && looksLikeErrorBytes(view)) {
+          throw Object.assign(new Error("Server returned an error page instead of video"), { httpStatus: 502 });
+        }
         if (skipBytes > 0) {
           view = skipBytes < view.byteLength ? view.subarray(skipBytes) : new Uint8Array(0);
         }
@@ -608,6 +640,10 @@ async function resumableRangeDownload({
             }
             chunk = chunk.subarray(skipBytes);
             skipBytes = 0;
+          }
+          if (offset === 0 && progressInAttempt === 0 && looksLikeErrorBytes(chunk)) {
+            try { await reader.cancel(); } catch {}
+            throw Object.assign(new Error("Server returned an error page instead of video"), { httpStatus: 502 });
           }
           if (totalBytes > 0 && offset + chunk.byteLength > totalBytes) {
             chunk = chunk.subarray(0, totalBytes - offset);

@@ -68,15 +68,81 @@
     return `${base}.mp4`;
   }
 
+  const UNSAFE_DIRECT_MEDIA_RE =
+    /(?:^|\.)(?:okay-891h\.onrender\.com|hakunaymatata\.com|movielinkbd\.[a-z]+)$|\/api\/mb-stream\.mp4(?:$|[?#])|\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|[?&](?:api_key|apikey|x-api-key|x_api_key)=/i;
+
+  function isUnsafeDirectMediaHost(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return true;
+    if (UNSAFE_DIRECT_MEDIA_RE.test(s)) return true;
+    try {
+      const u = new URL(s, location.origin);
+      if (UNSAFE_DIRECT_MEDIA_RE.test(u.hostname) || UNSAFE_DIRECT_MEDIA_RE.test(u.pathname + u.search)) {
+        return true;
+      }
+      if (u.protocol !== "https:" && u.origin !== location.origin) return true;
+    } catch {
+      return !s.startsWith("/api/");
+    }
+    return false;
+  }
+
+  function sanitizeCandidateUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    try {
+      const u = new URL(s, location.origin);
+      if (!/^https?:$/i.test(u.protocol)) return "";
+      const isCpStream =
+        (u.hostname === "okay-891h.onrender.com" && u.pathname === "/api/mb-stream.mp4") ||
+        u.pathname === "/api/mb-stream.mp4";
+      for (const k of ["api_key", "apikey", "x-api-key", "x_api_key", "key", "auth", "authorization"]) {
+        u.searchParams.delete(k);
+      }
+      if (isCpStream) {
+        const t = u.searchParams.get("t") || "";
+        return t ? `/api/cinepulse-media?t=${encodeURIComponent(t)}` : "";
+      }
+      return u.origin === location.origin ? u.pathname + u.search : u.href;
+    } catch {
+      return s.startsWith("/api/") ? s.replace(/([?&])(api_key|apikey|x-api-key)=[^&#]*/gi, "$1").replace(/[?&]+$/, "") : "";
+    }
+  }
+
+  function extractCpTokenFromUrl(raw) {
+    try {
+      const u = new URL(String(raw || ""), location.origin);
+      if (u.pathname !== "/api/cinepulse-media") return "";
+      if (u.searchParams.get("mb")) return "";
+      const t = String(u.searchParams.get("t") || "").trim();
+      return /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(t) ? t : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function looksLikeErrorTextBytes(buf) {
+    try {
+      const slice = new Uint8Array(buf instanceof ArrayBuffer ? buf.slice(0, 256) : buf.buffer.slice(buf.byteOffset, buf.byteOffset + Math.min(256, buf.byteLength)));
+      const head = new TextDecoder("utf-8", { fatal: false }).decode(slice).replace(/^\uFEFF/, "").trimStart().toLowerCase();
+      if (!head) return false;
+      if (/^(?:<!doctype|<html\b|<head\b|<body\b|<script\b|<\?xml\b)/.test(head)) return true;
+      if (/^\{[\s\S]*"(?:ok"\s*:\s*false|error"\s*:)/.test(head)) return true;
+      if (head.includes("security shield") || (head.includes("access denied") && head.startsWith("{"))) return true;
+    } catch {}
+    return false;
+  }
+
   function decorateMediaUrl(rawUrl, filename) {
     try {
-      const u = new URL(String(rawUrl || ""), location.origin);
+      const sanitized = sanitizeCandidateUrl(rawUrl) || String(rawUrl || "");
+      const u = new URL(sanitized, location.origin);
       if (u.origin === location.origin && (u.pathname === "/api/cinepulse-media" || u.pathname === "/api/mlbd-stream.mp4")) {
         u.searchParams.set("download", "1");
         if (filename) u.searchParams.set("filename", filename);
         return u.pathname + u.search;
       }
-      return u.href;
+      return u.origin === location.origin ? u.pathname + u.search : u.href;
     } catch {
       return String(rawUrl || "");
     }
@@ -84,7 +150,7 @@
 
   function sourceDedupeKey(s) {
     try {
-      const candidate = s.proxyUrl || s.url || s.downloadUrl || "";
+      const candidate = sanitizeCandidateUrl(s.proxyUrl || s.url || s.downloadUrl || "");
       const u = new URL(String(candidate), location.origin);
       if (u.pathname === "/api/cinepulse-media") {
         const tok = u.searchParams.get("mb") || u.searchParams.get("t") || u.pathname;
@@ -159,9 +225,9 @@
       raw.push({ ...b, url: b.downloadUrl || b.download_url || b.url || b.link || b.fileUrl });
     }
     const rows = raw.map(s => {
-      const rawDirect = String(s.directUrl || "").trim();
-      const rawUrl = String(s.downloadUrl || s.download_url || s.url || s.link || s.fileUrl || s.file_url || s.proxyUrl || s.proxy_url || "").trim();
-      const rawProxy = String(s.proxyUrl || s.proxy_url || (rawUrl.startsWith("/api/") ? rawUrl : "")).trim();
+      const rawDirect = sanitizeCandidateUrl(s.directUrl || "");
+      const rawUrl = sanitizeCandidateUrl(s.downloadUrl || s.download_url || s.url || s.link || s.fileUrl || s.file_url || s.proxyUrl || s.proxy_url || "");
+      const rawProxy = sanitizeCandidateUrl(s.proxyUrl || s.proxy_url || (rawUrl.startsWith("/api/") ? rawUrl : ""));
       const qInfo = normalizeDownloadQuality(s.quality || s.resolution || s.resolutions || s.label || s.name || s.title || "");
       const quality = qInfo.label;
       const isTrailer = Boolean(s.isTrailer);
@@ -170,31 +236,40 @@
       const type = String(s.type || s.format || s.mimeType || "");
       const fnameHint = filenameBase ? `${filenameBase}-${quality || "HD"}.mp4` : "";
 
+      const cpToken = extractCpTokenFromUrl(rawProxy || rawUrl);
       const coords = episodeCoords(ep, selected)[0] || { se: 0, ep: 1 };
       const downloadApiFallback = (activePath || detail?.path || path)
-        ? `/api/movie-api/download-file?path=${encodeURIComponent(activePath || detail?.path || path)}&title=${encodeURIComponent(detail?.title || requestedTitle || "")}&se=${encodeURIComponent(String(coords.se))}&ep=${encodeURIComponent(String(coords.ep))}&quality=${encodeURIComponent(String(qInfo.num || ""))}&filename=${encodeURIComponent(fnameHint || "MovieStreamBD-Video.mp4")}`
+        ? `/api/movie-api/download-file?path=${encodeURIComponent(activePath || detail?.path || path)}&title=${encodeURIComponent(detail?.title || requestedTitle || "")}&se=${encodeURIComponent(String(coords.se))}&ep=${encodeURIComponent(String(coords.ep))}&quality=${encodeURIComponent(String(qInfo.num || ""))}&filename=${encodeURIComponent(fnameHint || "MovieStreamBD-Video.mp4")}${cpToken ? `&cp=${encodeURIComponent(cpToken)}` : ""}`
         : "";
 
-      // For direct-to-device download, only hit external CDN directly when it forces Content-Disposition: attachment;
-      // otherwise use our same-origin attachment proxy so the browser immediately saves to Device Storage instead of playing inline.
-      const useDirectAttachment = Boolean(s.directAttachment && /^https:\/\//i.test(rawDirect || rawUrl));
+      // Never allow unsafe/protected direct hosts (e.g. okay-891h.onrender.com, hakunaymatata, api_key links) directly in client URLs
+      const directCandidate = rawDirect && !isUnsafeDirectMediaHost(rawDirect)
+        ? rawDirect
+        : (!isUnsafeDirectMediaHost(rawUrl) && /^https:\/\//i.test(rawUrl) ? rawUrl : "");
+      const useDirectAttachment = Boolean(s.directAttachment && directCandidate && /^https:\/\//i.test(directCandidate));
       const isExternalNonAttachment = !useDirectAttachment && /^https?:\/\//i.test(rawUrl) && !rawProxy;
+
+      // For opaque cp1 CinePulse stream URLs, prefer /api/movie-api/download-file so it seamlessly fails over to MovieBox/MLBD if Render returns 403/HTML
       const primaryTarget = useDirectAttachment
-        ? (rawDirect || rawUrl)
-        : (rawProxy || (isExternalNonAttachment && downloadApiFallback ? downloadApiFallback : rawUrl));
+        ? directCandidate
+        : (cpToken && downloadApiFallback)
+          ? downloadApiFallback
+          : (rawProxy || (isExternalNonAttachment && downloadApiFallback ? downloadApiFallback : rawUrl));
       const url = decorateMediaUrl(primaryTarget, fnameHint);
       const backupCandidate = useDirectAttachment
         ? (rawProxy || downloadApiFallback)
-        : (s.directCors && /^https:\/\//i.test(rawDirect || rawUrl) ? (rawDirect || rawUrl) : (isExternalNonAttachment ? rawUrl : ""));
+        : (cpToken && downloadApiFallback)
+          ? (rawProxy || rawUrl)
+          : (s.directCors && directCandidate ? directCandidate : (downloadApiFallback && primaryTarget !== downloadApiFallback ? downloadApiFallback : ""));
       const proxyUrl = backupCandidate ? decorateMediaUrl(backupCandidate, fnameHint) : "";
 
       return {
         url,
         proxyUrl: proxyUrl && proxyUrl !== url ? proxyUrl : "",
-        directUrl: rawDirect || (/^https?:\/\//i.test(rawUrl) ? rawUrl : ""),
-        directPlayback: Boolean(s.directPlayback),
-        directCors: Boolean(s.directCors),
-        directAttachment: Boolean(s.directAttachment),
+        directUrl: directCandidate,
+        directPlayback: Boolean(s.directPlayback && directCandidate),
+        directCors: Boolean(s.directCors && directCandidate),
+        directAttachment: useDirectAttachment,
         serverOk: s.serverOk !== false,
         serverLatencyMs: Number(s.serverLatencyMs) || 0,
         serverBps: Number(s.serverBps) || 0,
@@ -215,13 +290,20 @@
     const filtered = rows.filter(s => {
       try {
         const u = new URL(s.url, location.origin);
+        const sameOriginSafe =
+          u.origin === location.origin &&
+          (u.pathname === "/api/cinepulse-media" ||
+            u.pathname === "/api/mlbd-stream.mp4" ||
+            u.pathname === "/api/movie-api/download-file");
         const allowed =
-          u.protocol === "https:" ||
-          (u.origin === location.origin &&
-            (u.pathname === "/api/cinepulse-media" ||
-              u.pathname === "/api/mlbd-stream.mp4" ||
-              u.pathname === "/api/movie-api/download-file"));
-        return Boolean(s.quality) && allowed && !/m3u8|hls|dash|embed|gateway/i.test(s.type) && !/\.(?:m3u8|mpd)(?:$|[?#])/i.test(s.url) && !/\/api\/mlbd-hls\.m3u8/i.test(s.url);
+          sameOriginSafe || (u.protocol === "https:" && !isUnsafeDirectMediaHost(u.href));
+        return (
+          Boolean(s.quality) &&
+          allowed &&
+          !/m3u8|hls|dash|embed|gateway/i.test(s.type) &&
+          !/\.(?:m3u8|mpd)(?:$|[?#])/i.test(s.url) &&
+          !/\/api\/(?:mlbd-hls\.m3u8|mb-stream\.mp4)/i.test(s.url)
+        );
       } catch {
         return false;
       }
@@ -375,7 +457,7 @@
     quality.value = downloadable.length ? String(defaultIdx) : "";
 
     const gatewayButtons = (Array.isArray(ep?.downloadButtons) ? ep.downloadButtons : [])
-      .filter(b => b?.url && b.type === "gateway");
+      .filter(b => b?.url && b.type === "gateway" && !isUnsafeDirectMediaHost(b.url) && /^(?:https?:\/\/|\/)/i.test(String(b.url)));
 
     const mp4LinksHtml = downloadable
       .map(s => {
@@ -392,8 +474,9 @@
 
     const gatewayLinksHtml = gatewayButtons
       .map(b => {
+        const safeGatewayUrl = sanitizeCandidateUrl(b.url) || String(b.url);
         const sub = [b.sizeText, b.provider || "Mirror Server"].filter(Boolean).join(" · ");
-        return `<a class="ms-download-link" href="${esc(b.url)}" data-mlbd-gateway="1" rel="noopener noreferrer"><span>${esc(b.label || `Mirror ${b.quality || "HD"}`)}<small>${esc(sub)}</small></span><b>↗</b></a>`;
+        return `<a class="ms-download-link" href="${esc(safeGatewayUrl)}" data-mlbd-gateway="1" referrerpolicy="no-referrer" rel="noopener noreferrer"><span>${esc(b.label || `Mirror ${b.quality || "HD"}`)}<small>${esc(sub)}</small></span><b>↗</b></a>`;
       })
       .join("");
 
@@ -448,7 +531,7 @@
           ep.sources = [...new Map(merged.map(item => [sourceDedupeKey(item), item])).values()];
           ep._streamProbed = true;
           ep.downloadButtons = Array.isArray(ep.downloadButtons)
-            ? ep.downloadButtons.filter(b => b && b.type === "gateway" && b.url)
+            ? ep.downloadButtons.filter(b => b && b.type === "gateway" && b.url && !isUnsafeDirectMediaHost(b.url))
             : [];
           return;
         }
@@ -571,10 +654,13 @@
           throw new Error(`HTTP ${res.status}`);
         }
         const ct = (res.headers.get("content-type") || "").toLowerCase();
-        if (ct.includes("json") || ct.includes("text/html")) {
+        if (ct.includes("json") || ct.includes("text/html") || ct.includes("text/plain") || ct.includes("xml")) {
           throw new Error("Server returned an error page instead of video");
         }
         let buf = await res.arrayBuffer();
+        if (start === 0 && looksLikeErrorTextBytes(buf)) {
+          throw new Error("Server returned an error page instead of video");
+        }
         const span = parseContentRangeSpan(res.headers.get("content-range"));
         if (res.status === 200 && start > 0) {
           buf = buf.slice(start, end + 1);
@@ -583,6 +669,9 @@
           buf = buf.slice(offset, offset + (end - start + 1));
         }
         const total = span?.total || parseTotalFromContentRange(res.headers.get("content-range")) || Number(res.headers.get("content-length") || 0);
+        if (res.status === 200 && total > 0 && total < 32768) {
+          throw new Error("Download response was too small to be a video");
+        }
         return { buf, status: res.status, total };
       } catch (err) {
         clearTimeout(timer);
@@ -645,7 +734,18 @@
           referrerPolicy: "no-referrer",
           signal: outerSignal
         });
-        if (headRes.ok) totalBytes = Number(headRes.headers.get("content-length") || 0);
+        const headCt = (headRes.headers.get("content-type") || "").toLowerCase();
+        const headCl = Number(headRes.headers.get("content-length") || 0);
+        if (
+          headRes.ok &&
+          !headCt.includes("json") &&
+          !headCt.includes("text/html") &&
+          !headCt.includes("text/plain") &&
+          !headCt.includes("xml") &&
+          headCl >= 32768
+        ) {
+          totalBytes = headCl;
+        }
       } catch (err) {
         if (err?.name === "AbortError") {
           await writable?.abort().catch(() => {});
