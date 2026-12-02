@@ -25,7 +25,9 @@
     (function(){
       try{
         var p=new URLSearchParams(location.search),path=p.get("path")||"",title=p.get("title")||"";
-        if(/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[a-zA-Z0-9_./-]{1,300}$/i.test(path)){
+        if(/^%2f/i.test(path)){try{path=decodeURIComponent(path);}catch(e){}}
+        if(!path&&(p.get("subjectId")||p.get("id"))){path="/mb/title-"+String(p.get("subjectId")||p.get("id")).replace(/[^a-zA-Z0-9_-]/g,"");}
+        if(/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(path)){
           var url="/api/movie-api/details?path="+encodeURIComponent(path)+"&title="+encodeURIComponent(title);
           window.__cvDownloadDetailPreload={url:url,promise:fetch(url,{cache:"default"}).then(function(r){return r.json();}).catch(function(){return null;})};
         }
@@ -77,8 +79,8 @@
     @media(max-width:480px){.ms-download-poster{width:72px}.ms-download-card{border-radius:16px}.ms-download-meta span{font-size:11px;padding:7px 9px}}
   </style>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-  <script defer src="js/offline-downloads.js?v=20261202-dl-1"></script>
-  <script defer src="js/movie-api-download.js?v=20261202-dl-1"></script>
+  <script defer src="js/offline-downloads.js?v=20261202-dl-2"></script>
+  <script defer src="js/movie-api-download.js?v=20261202-dl-2"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>

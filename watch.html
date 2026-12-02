@@ -26,7 +26,9 @@
     (function(){
       try{
         var p=new URLSearchParams(location.search),path=p.get("path")||"",title=p.get("title")||"";
-        if(!p.get("offline")&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[a-zA-Z0-9_./-]{1,300}$/i.test(path)){
+        if(/^%2f/i.test(path)){try{path=decodeURIComponent(path);}catch(e){}}
+        if(!path&&(p.get("subjectId")||p.get("id"))){path="/mb/title-"+String(p.get("subjectId")||p.get("id")).replace(/[^a-zA-Z0-9_-]/g,"");}
+        if(!p.get("offline")&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(path)){
           var url="/api/movie-api/details?path="+encodeURIComponent(path)+"&title="+encodeURIComponent(title);
           window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"no-store"}).then(function(r){return r.json();}).catch(function(){return null;})};
         }
@@ -39,8 +41,8 @@
   <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261201-app-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
   <script defer src="js/player.js?v=20261129-live-6"></script>
-  <script defer src="js/offline-downloads.js?v=20261125-offline-1"></script>
-  <script defer src="js/movie-api-watch.js?v=20261130-cp-2"></script>
+  <script defer src="js/offline-downloads.js?v=20261202-dl-2"></script>
+  <script defer src="js/movie-api-watch.js?v=20261202-dl-2"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>

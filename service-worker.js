@@ -73,8 +73,8 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261201-3";
-const API_CACHE = "moviestreambd-api-v20261201-3";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261202-1";
+const API_CACHE = "moviestreambd-api-v20261202-1";
 const PRECACHE_URLS = [
   "/",
   "/index.html",
@@ -284,6 +284,10 @@ async function putChunkAndUpdateRecord(videoId, index, uint8, record) {
     tx.objectStore("videos").put(record);
   }
   await txDone(tx);
+}
+
+async function putChunkRecord(videoId, index, uint8) {
+  return await putChunkAndUpdateRecord(videoId, index, uint8, null);
 }
 
 async function deleteDownloadRecord(id) {
@@ -1486,7 +1490,8 @@ self.addEventListener("fetch", event => {
       reqUrl.pathname.startsWith("/api/mlbd-hls") ||
       reqUrl.pathname.startsWith("/api/sports-hls") ||
       reqUrl.pathname.startsWith("/api/v1/events") ||
-      reqUrl.pathname.startsWith("/api/ios-hls")
+      reqUrl.pathname.startsWith("/api/ios-hls") ||
+      reqUrl.pathname.startsWith("/api/movie-api/download-file")
     ) {
       return;
     }

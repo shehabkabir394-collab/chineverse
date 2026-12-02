@@ -38,7 +38,18 @@
   const WATCHLIST_KEY = "cv_watchlist_v1";
 
   const params = new URLSearchParams(location.search);
-  let path = params.get("path") || "";
+  const normalizeWatchPath = raw => {
+    let v = String(raw || "").trim();
+    if (/^%2f/i.test(v)) {
+      try { v = decodeURIComponent(v); } catch {}
+    }
+    return v;
+  };
+  const initialSubjectId = String(params.get("subjectId") || params.get("id") || "").trim();
+  let path = normalizeWatchPath(params.get("path") || "");
+  if (!path && initialSubjectId) {
+    path = `/mb/title-${initialSubjectId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  }
   const offlineId = params.get("offline") || "";
   let requestedTitle = params.get("title") || "";
   const root = $("#movieWatchRoot");
@@ -398,9 +409,10 @@
       title: String(watchDetail?.title || requestedTitle || ""),
       episode: String(selectedEpIdx)
     });
-    const activeQual = playerApi?.getState?.().activeQuality;
-    if (activeQual && /\d{3,4}/.test(String(activeQual))) {
-      qs.set("quality", String(activeQual).match(/\d{3,4}/)[0] + "p");
+    const activeQual = String(playerApi?.getState?.().activeQuality || "").trim();
+    if (activeQual && !/^auto$/i.test(activeQual)) {
+      const numQ = activeQual.match(/\d{3,4}/)?.[0];
+      qs.set("quality", numQ ? `${numQ}p` : activeQual);
     }
     dlBtn.href = `download.html?${qs.toString()}`;
   }
@@ -1648,21 +1660,43 @@
 
   let commentsLoaded = false;
 
+  function isValidWatchPath(p) {
+    return /^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(String(p || ""));
+  }
+
+  async function resolveWatchPathBySearch(queryTitle) {
+    const clean = String(queryTitle || "").trim();
+    if (!clean) return "";
+    try {
+      const { res, data } = await safeFetchJson(`/api/movie-api/search?q=${encodeURIComponent(clean)}`, { cache: "no-store" });
+      if (!res?.ok) return "";
+      const first = (Array.isArray(data?.items) ? data.items : []).find(x => x?.path && isValidWatchPath(x.path));
+      return first?.path || "";
+    } catch {
+      return "";
+    }
+  }
+
   async function load() {
     if (offlineId) {
       await loadOfflinePlayback();
       return;
     }
 
-    if (!/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[a-zA-Z0-9_./-]{1,300}$/i.test(path)) {
-      statusEl.textContent = "Invalid title URL. Returning to home or select another title.";
+    if (!isValidWatchPath(path) && requestedTitle) {
+      const recovered = await resolveWatchPathBySearch(requestedTitle);
+      if (recovered) path = recovered;
+    }
+
+    if (!isValidWatchPath(path)) {
+      statusEl.innerHTML = 'Invalid title URL. <a href="catalog.html" style="color:#fda4af;text-decoration:underline;font-weight:700">Browse Movies &amp; Series →</a>';
       return;
     }
 
     try {
       let d = readCachedWatchDetail(path);
-      const reqUrl = `/api/movie-api/details?path=${encodeURIComponent(path)}&title=${encodeURIComponent(requestedTitle)}`;
-      const fetchDetailsFresh = async () => {
+      const fetchDetailsFresh = async targetPath => {
+        const reqUrl = `/api/movie-api/details?path=${encodeURIComponent(targetPath)}&title=${encodeURIComponent(requestedTitle)}`;
         const pre = window.__cvWatchDetailPreload;
         if (pre && pre.url === reqUrl && pre.promise) {
           window.__cvWatchDetailPreload = null;
@@ -1673,14 +1707,21 @@
       };
 
       if (!d) {
-        const { res: r, data } = await fetchDetailsFresh();
+        let { res: r, data } = await fetchDetailsFresh(path);
+        if ((!r.ok || !data?.detail) && requestedTitle) {
+          const recovered = await resolveWatchPathBySearch(requestedTitle);
+          if (recovered && recovered !== path) {
+            path = recovered;
+            ({ res: r, data } = await fetchDetailsFresh(path));
+          }
+        }
         if (!r.ok || !data?.detail) throw new Error(data?.error || "Title details unavailable.");
         d = data.detail;
         writeCachedWatchDetail(path, d);
         if (d.path && d.path !== path) writeCachedWatchDetail(d.path, d);
       } else {
         // Revalidate in background in case new episodes were added; do not block playback start
-        fetchDetailsFresh().then(({ res: rr, data: fresh }) => {
+        fetchDetailsFresh(path).then(({ res: rr, data: fresh }) => {
           if (rr?.ok && fresh?.detail) {
             writeCachedWatchDetail(path, fresh.detail);
             if (fresh.detail.path && fresh.detail.path !== path) writeCachedWatchDetail(fresh.detail.path, fresh.detail);

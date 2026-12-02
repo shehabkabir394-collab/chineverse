@@ -9,7 +9,18 @@
   const MAX_RETRIES = 12;
 
   const activeJobs = new Map(); // id -> { abortController, promise }
+  const swActiveIds = new Set();
+  const swQueuedIds = new Set();
+  const swWaiters = new Map(); // id -> Set<{ resolve, reject, onProgress }>
+  const CHANNEL_NAME = "cv-downloads-v1";
+  let bc = null;
   let dbPromise = null;
+
+  try {
+    if (typeof BroadcastChannel !== "undefined") {
+      bc = new BroadcastChannel(CHANNEL_NAME);
+    }
+  } catch {}
 
   function openDb() {
     if (dbPromise) return dbPromise;
@@ -56,6 +67,113 @@
     try {
       window.dispatchEvent(new CustomEvent("cv:offline-change", { detail }));
     } catch {}
+  }
+
+  function handleSwEventDetail(detail) {
+    if (!detail || typeof detail !== "object") return;
+    const id = detail.id;
+    if (id) {
+      if (detail.deleted || detail.clearedAll) {
+        swActiveIds.delete(id);
+        swQueuedIds.delete(id);
+      } else if (detail.status === "queued") {
+        swQueuedIds.add(id);
+        swActiveIds.delete(id);
+      } else if (detail.status === "downloading") {
+        swActiveIds.add(id);
+        swQueuedIds.delete(id);
+      } else if (detail.status === "complete" || detail.status === "paused" || detail.status === "error") {
+        swActiveIds.delete(id);
+        swQueuedIds.delete(id);
+      }
+      const waiters = swWaiters.get(id);
+      if (waiters && waiters.size) {
+        for (const w of [...waiters]) {
+          try { w.onProgress?.(detail); } catch {}
+          if (detail.status === "complete" || detail.status === "paused") {
+            waiters.delete(w);
+            getDownload(id).then(rec => w.resolve(rec || detail)).catch(() => w.resolve(detail));
+          } else if (detail.status === "error") {
+            waiters.delete(w);
+            w.reject(new Error(detail.error || "Download interrupted"));
+          } else if (detail.deleted) {
+            waiters.delete(w);
+            w.reject(new DOMException("Download aborted", "AbortError"));
+          }
+        }
+        if (!waiters.size) swWaiters.delete(id);
+      }
+    } else if (detail.clearedAll) {
+      swActiveIds.clear();
+      swQueuedIds.clear();
+    }
+    emitChange(detail);
+  }
+
+  function applySwSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    swActiveIds.clear();
+    swQueuedIds.clear();
+    for (const id of Array.isArray(snapshot.activeIds) ? snapshot.activeIds : []) swActiveIds.add(id);
+    for (const id of Array.isArray(snapshot.queuedIds) ? snapshot.queuedIds : []) swQueuedIds.add(id);
+  }
+
+  function sendSwCommand(msg, timeoutMs = 1400) {
+    return new Promise(resolve => {
+      const ctrl = typeof navigator !== "undefined" ? navigator.serviceWorker?.controller : null;
+      if (!ctrl || typeof MessageChannel === "undefined") {
+        resolve({ ok: false, noSw: true });
+        return;
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve({ ok: false, timeout: true });
+      }, timeoutMs);
+      try {
+        const mc = new MessageChannel();
+        mc.port1.onmessage = ev => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(ev?.data || { ok: true });
+        };
+        ctrl.postMessage(msg, [mc.port2]);
+      } catch {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ ok: false });
+        }
+      }
+    });
+  }
+
+  const ready = (async () => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+        const snap = await sendSwCommand({ type: "SW_DL_GET_SNAPSHOT" }, 1200);
+        if (snap?.ok) applySwSnapshot(snap);
+      }
+    } catch {}
+  })();
+
+  if (bc) {
+    bc.addEventListener("message", ev => {
+      const data = ev?.data;
+      if (data?.type === "CV_DL_EVENT") handleSwEventDetail(data.detail);
+      else if (data?.type === "CV_DL_SNAPSHOT") applySwSnapshot(data.snapshot);
+      else if (data?.type === "CV_DL_COMPLETE_NOTICE") emitChange({ ...data.detail, notice: true });
+    });
+  }
+  if (typeof navigator !== "undefined" && navigator.serviceWorker?.addEventListener) {
+    navigator.serviceWorker.addEventListener("message", ev => {
+      const data = ev?.data;
+      if (data?.type === "CV_DL_EVENT") handleSwEventDetail(data.detail);
+      else if (data?.type === "CV_DL_SNAPSHOT") applySwSnapshot(data.snapshot);
+      else if (data?.type === "CV_DL_COMPLETE_NOTICE") emitChange({ ...data.detail, notice: true });
+    });
   }
 
   function formatBytes(raw) {
@@ -478,7 +596,11 @@
     if (!directWriter && !opfsWriter) {
       const probedSize = await probeTotalLength(url, signal).catch(() => 0);
       if (!probedSize || probedSize > 250 * 1024 * 1024) {
-        triggerDirectStreamSave(url, filename);
+        const isSameOrig = u => {
+          try { return new URL(String(u || ""), location.origin).origin === location.origin; } catch { return false; }
+        };
+        const directSaveTarget = !isSameOrig(url) && fallbackUrl && isSameOrig(fallbackUrl) ? fallbackUrl : url;
+        triggerDirectStreamSave(directSaveTarget, filename);
         return { size: probedSize, streamedToDisk: true };
       }
       memChunks = [];
@@ -636,6 +758,16 @@
       active.abortController.abort();
       activeJobs.delete(id);
     }
+    swActiveIds.delete(id);
+    swQueuedIds.delete(id);
+    const waiters = swWaiters.get(id);
+    if (waiters) {
+      for (const w of waiters) {
+        try { w.reject(new DOMException("Download aborted", "AbortError")); } catch {}
+      }
+      swWaiters.delete(id);
+    }
+    await sendSwCommand({ type: "SW_DL_DELETE", id }, 1200).catch(() => {});
     const db = await openDb();
     const tx = db.transaction(["videos", "chunks"], "readwrite");
     tx.objectStore("videos").delete(id);
@@ -662,6 +794,47 @@
     const id = opts.id || buildId(opts.path, opts.se, opts.ep);
     if (activeJobs.has(id)) {
       return activeJobs.get(id).promise;
+    }
+
+    if (
+      !opts.forceInPage &&
+      typeof navigator !== "undefined" &&
+      navigator.serviceWorker?.controller &&
+      (swActiveIds.has(id) || swQueuedIds.has(id) || !opts.inPageOnly)
+    ) {
+      const swPromise = (async () => {
+        const res = await sendSwCommand({
+          type: "SW_DL_START",
+          job: {
+            id,
+            path: opts.path || "",
+            title: opts.title || "MovieStream BD Video",
+            episodeLabel: opts.episodeLabel || "",
+            se: opts.se ?? 0,
+            ep: opts.ep ?? 1,
+            quality: opts.quality || "HD",
+            url: opts.url || "",
+            fallbackUrl: opts.fallbackUrl || "",
+            posterUrl: opts.posterUrl || "",
+            posterFallbackUrl: opts.posterFallbackUrl || "",
+            subtitles: Array.isArray(opts.subtitles) ? opts.subtitles : []
+          }
+        }, 1500);
+        if (!res?.ok) {
+          return await startDownload({ ...opts, id, forceInPage: true }, onProgress);
+        }
+        swQueuedIds.add(id);
+        emitChange({ id, status: "queued" });
+        return await new Promise((resolve, reject) => {
+          let set = swWaiters.get(id);
+          if (!set) {
+            set = new Set();
+            swWaiters.set(id, set);
+          }
+          set.add({ resolve, reject, onProgress });
+        });
+      })();
+      return swPromise;
     }
 
     const abortController = new AbortController();
@@ -834,12 +1007,69 @@
     if (active) {
       active.abortController.abort();
     }
+    swActiveIds.delete(id);
+    swQueuedIds.delete(id);
+    sendSwCommand({ type: "SW_DL_PAUSE", id }, 1200).catch(() => {});
   }
 
   async function resumeDownload(id, onProgress) {
     const existing = await getDownload(id);
     if (!existing || !existing.sourceUrl) throw new Error("Download record cannot be resumed");
     return await startDownload({ ...existing, url: existing.sourceUrl }, onProgress);
+  }
+
+  async function pauseAll() {
+    for (const active of activeJobs.values()) {
+      try { active.abortController.abort(); } catch {}
+    }
+    swActiveIds.clear();
+    swQueuedIds.clear();
+    await sendSwCommand({ type: "SW_DL_PAUSE_ALL" }, 1400).catch(() => {});
+    emitChange({ pausedAll: true });
+  }
+
+  async function resumeAll() {
+    if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+      const res = await sendSwCommand({ type: "SW_DL_RESUME_ALL" }, 1400);
+      if (res?.ok) {
+        emitChange({ resumedAll: true });
+        return;
+      }
+    }
+    const items = await listDownloads();
+    for (const rec of items) {
+      if ((rec.status === "paused" || rec.status === "error") && rec.sourceUrl) {
+        resumeDownload(rec.id).catch(() => {});
+      }
+    }
+  }
+
+  async function clearCompleted() {
+    const items = await listDownloads();
+    for (const rec of items) {
+      if (rec?.status === "complete") {
+        await deleteDownload(rec.id).catch(() => {});
+      }
+    }
+  }
+
+  function getNotificationPermission() {
+    try {
+      return typeof Notification !== "undefined" ? Notification.permission : "unsupported";
+    } catch {
+      return "unsupported";
+    }
+  }
+
+  async function requestNotificationPermission() {
+    try {
+      if (typeof Notification === "undefined" || typeof Notification.requestPermission !== "function") {
+        return "unsupported";
+      }
+      return await Notification.requestPermission();
+    } catch {
+      return "denied";
+    }
   }
 
   async function getVideoBlob(id) {
@@ -940,6 +1170,7 @@
   cleanupStaleOpfsFiles();
 
   window.CineVerseOffline = {
+    ready,
     buildId,
     formatBytes,
     resumableRangeDownload,
@@ -947,7 +1178,10 @@
     startDownload,
     pauseDownload,
     resumeDownload,
+    pauseAll,
+    resumeAll,
     deleteDownload,
+    clearCompleted,
     clearAllDownloads,
     getDownload,
     listDownloads,
@@ -955,6 +1189,9 @@
     getPlayableMedia,
     exportToDevice,
     getStorageEstimate,
-    isActive: id => activeJobs.has(id)
+    getNotificationPermission,
+    requestNotificationPermission,
+    isActive: id => activeJobs.has(id) || swActiveIds.has(id),
+    isQueued: id => swQueuedIds.has(id)
   };
 })();

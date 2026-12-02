@@ -2,10 +2,32 @@
   "use strict";
   const $ = s => document.querySelector(s);
   const params = new URLSearchParams(location.search);
-  const path = params.get("path") || "";
+  function normalizeNavPath(raw) {
+    let val = String(raw || "").trim();
+    if (/^%2f/i.test(val)) {
+      try { val = decodeURIComponent(val); } catch {}
+    }
+    return val;
+  }
+  function normalizeDownloadQuality(raw) {
+    const s = String(raw || "").trim();
+    const numMatch = s.match(/\d{3,4}/)?.[0];
+    if (numMatch) return { label: `${numMatch}p`, num: Number(numMatch) };
+    if (/\b(?:4k|uhd)\b/i.test(s)) return { label: "2160p", num: 2160 };
+    if (/\b(?:fhd|full\s*hd)\b/i.test(s)) return { label: "1080p", num: 1080 };
+    if (/\bhd\b/i.test(s)) return { label: "720p", num: 720 };
+    if (/\bsd\b/i.test(s)) return { label: "480p", num: 480 };
+    return { label: s || "MP4 HD", num: 720 };
+  }
+  const initialSubjectId = String(params.get("subjectId") || params.get("id") || "").trim();
+  let path = normalizeNavPath(params.get("path") || "");
+  if (!path && initialSubjectId) {
+    path = `/mb/title-${initialSubjectId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  }
   const requestedTitle = params.get("title") || "";
   const requested = Math.max(0, Number(params.get("episode")) || 0);
-  const requestedQuality = String(params.get("quality") || "").match(/\d{3,4}/)?.[0] || "";
+  const requestedQualityRaw = String(params.get("quality") || "").trim();
+  const requestedQuality = requestedQualityRaw ? String(normalizeDownloadQuality(requestedQualityRaw).num || "") : "";
 
   const esc = s =>
     String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -140,22 +162,30 @@
       const rawDirect = String(s.directUrl || "").trim();
       const rawUrl = String(s.downloadUrl || s.download_url || s.url || s.link || s.fileUrl || s.file_url || s.proxyUrl || s.proxy_url || "").trim();
       const rawProxy = String(s.proxyUrl || s.proxy_url || (rawUrl.startsWith("/api/") ? rawUrl : "")).trim();
-      const q = String(s.quality || s.resolution || s.resolutions || s.label || s.name || s.title || "").match(/\d{3,4}/)?.[0];
-      const quality = q ? `${q}p` : "";
+      const qInfo = normalizeDownloadQuality(s.quality || s.resolution || s.resolutions || s.label || s.name || s.title || "");
+      const quality = qInfo.label;
       const isTrailer = Boolean(s.isTrailer);
       const sizeBytes = Number(s.size) || 0;
       const language = String(s.audioLanguage || s.audio_language || s.dubLanguage || s.language || s.lang || "");
       const type = String(s.type || s.format || s.mimeType || "");
       const fnameHint = filenameBase ? `${filenameBase}-${quality || "HD"}.mp4` : "";
 
+      const coords = episodeCoords(ep, selected)[0] || { se: 0, ep: 1 };
+      const downloadApiFallback = (activePath || detail?.path || path)
+        ? `/api/movie-api/download-file?path=${encodeURIComponent(activePath || detail?.path || path)}&title=${encodeURIComponent(detail?.title || requestedTitle || "")}&se=${encodeURIComponent(String(coords.se))}&ep=${encodeURIComponent(String(coords.ep))}&quality=${encodeURIComponent(String(qInfo.num || ""))}&filename=${encodeURIComponent(fnameHint || "MovieStreamBD-Video.mp4")}`
+        : "";
+
       // For direct-to-device download, only hit external CDN directly when it forces Content-Disposition: attachment;
       // otherwise use our same-origin attachment proxy so the browser immediately saves to Device Storage instead of playing inline.
       const useDirectAttachment = Boolean(s.directAttachment && /^https:\/\//i.test(rawDirect || rawUrl));
+      const isExternalNonAttachment = !useDirectAttachment && /^https?:\/\//i.test(rawUrl) && !rawProxy;
       const primaryTarget = useDirectAttachment
         ? (rawDirect || rawUrl)
-        : (rawProxy || rawUrl);
+        : (rawProxy || (isExternalNonAttachment && downloadApiFallback ? downloadApiFallback : rawUrl));
       const url = decorateMediaUrl(primaryTarget, fnameHint);
-      const backupCandidate = useDirectAttachment ? rawProxy : (s.directCors && /^https:\/\//i.test(rawDirect || rawUrl) ? (rawDirect || rawUrl) : "");
+      const backupCandidate = useDirectAttachment
+        ? (rawProxy || downloadApiFallback)
+        : (s.directCors && /^https:\/\//i.test(rawDirect || rawUrl) ? (rawDirect || rawUrl) : (isExternalNonAttachment ? rawUrl : ""));
       const proxyUrl = backupCandidate ? decorateMediaUrl(backupCandidate, fnameHint) : "";
 
       return {
@@ -173,7 +203,7 @@
         provider: String(s.provider || ""),
         _probed: typeof s.serverOk === "boolean" || Number(s.serverLatencyMs) > 0,
         quality,
-        qualityNum: q ? Number(q) : 0,
+        qualityNum: qInfo.num,
         size: sizeBytes,
         sizeText: formatBytes(sizeBytes),
         isTrailer,
@@ -185,8 +215,13 @@
     const filtered = rows.filter(s => {
       try {
         const u = new URL(s.url, location.origin);
-        const allowed = u.protocol === "https:" || (u.origin === location.origin && (u.pathname === "/api/cinepulse-media" || u.pathname === "/api/mlbd-stream.mp4"));
-        return Boolean(s.quality) && allowed && !/m3u8|hls|dash|embed/i.test(s.type) && !/\.(?:m3u8|mpd)(?:$|[?#])/i.test(s.url) && !/\/api\/mlbd-hls\.m3u8/i.test(s.url);
+        const allowed =
+          u.protocol === "https:" ||
+          (u.origin === location.origin &&
+            (u.pathname === "/api/cinepulse-media" ||
+              u.pathname === "/api/mlbd-stream.mp4" ||
+              u.pathname === "/api/movie-api/download-file"));
+        return Boolean(s.quality) && allowed && !/m3u8|hls|dash|embed|gateway/i.test(s.type) && !/\.(?:m3u8|mpd)(?:$|[?#])/i.test(s.url) && !/\/api\/mlbd-hls\.m3u8/i.test(s.url);
       } catch {
         return false;
       }
@@ -412,7 +447,9 @@
           const merged = [...incomingRaw, ...(ep.sources || [])];
           ep.sources = [...new Map(merged.map(item => [sourceDedupeKey(item), item])).values()];
           ep._streamProbed = true;
-          ep.downloadButtons = [];
+          ep.downloadButtons = Array.isArray(ep.downloadButtons)
+            ? ep.downloadButtons.filter(b => b && b.type === "gateway" && b.url)
+            : [];
           return;
         }
       } catch (e) {
@@ -1043,27 +1080,74 @@
     return null;
   }
 
+  function isValidTitlePath(p) {
+    return /^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(String(p || ""));
+  }
+
+  async function resolveTitlePathBySearch(queryTitle) {
+    const clean = String(queryTitle || "").trim();
+    if (!clean) return "";
+    try {
+      const r = await fetch(`/api/movie-api/search?q=${encodeURIComponent(clean)}`, { cache: "no-store" });
+      if (!r.ok) return "";
+      const d = await r.json();
+      const first = (Array.isArray(d?.items) ? d.items : []).find(x => x?.path && isValidTitlePath(x.path));
+      return first?.path || "";
+    } catch {
+      return "";
+    }
+  }
+
   async function load() {
-    if (!/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[a-zA-Z0-9_./-]{1,300}$/i.test(path)) {
-      $("#downloadStatus").textContent = "Invalid title link.";
+    if (!isValidTitlePath(path) && requestedTitle) {
+      const recovered = await resolveTitlePathBySearch(requestedTitle);
+      if (recovered) {
+        path = recovered;
+        activePath = recovered;
+      }
+    }
+    if (!isValidTitlePath(path)) {
+      $("#downloadTitle").textContent = "কোনো মুভি সিলেক্ট করা হয়নি";
+      $("#downloadStatus").innerHTML = 'প্রথমে পছন্দের মুভি বা সিরিজ নির্বাচন করুন — <a href="catalog.html" style="color:#fda4af;text-decoration:underline;font-weight:700">Browse Movies &amp; Series →</a>';
       return;
     }
     try {
-      const reqUrl = `/api/movie-api/details?path=${encodeURIComponent(path)}&title=${encodeURIComponent(requestedTitle)}`;
-      let loadedDetail = readCachedDownloadDetail(path);
-      if (!loadedDetail) {
-        const pre = window.__cvDownloadDetailPreload;
-        let data = null;
-        if (pre && pre.url === reqUrl && pre.promise) {
-          window.__cvDownloadDetailPreload = null;
-          data = await pre.promise;
-        } else {
-          const r = await fetch(reqUrl, { cache: "default" });
-          data = await r.json();
-          if (!r.ok && !data?.detail) throw new Error(data?.error || "Title details unavailable.");
+      const fetchDetailForPath = async targetPath => {
+        const reqUrl = `/api/movie-api/details?path=${encodeURIComponent(targetPath)}&title=${encodeURIComponent(requestedTitle)}`;
+        let loaded = readCachedDownloadDetail(targetPath);
+        if (!loaded) {
+          const pre = window.__cvDownloadDetailPreload;
+          let data = null;
+          if (pre && pre.url === reqUrl && pre.promise) {
+            window.__cvDownloadDetailPreload = null;
+            data = await pre.promise;
+          } else {
+            const r = await fetch(reqUrl, { cache: "default" });
+            data = await r.json();
+            if (!r.ok && !data?.detail) throw new Error(data?.error || "Title details unavailable.");
+          }
+          if (!data?.detail) throw new Error(data?.error || "Title details unavailable.");
+          loaded = data.detail;
         }
-        if (!data?.detail) throw new Error(data?.error || "Title details unavailable.");
-        loadedDetail = data.detail;
+        return loaded;
+      };
+
+      let loadedDetail = null;
+      try {
+        loadedDetail = await fetchDetailForPath(path);
+      } catch (firstErr) {
+        if (requestedTitle) {
+          const recovered = await resolveTitlePathBySearch(requestedTitle);
+          if (recovered && recovered !== path) {
+            path = recovered;
+            activePath = recovered;
+            loadedDetail = await fetchDetailForPath(recovered);
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
       }
       detail = loadedDetail;
       if (detail.path && detail.path !== activePath) {

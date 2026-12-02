@@ -1064,10 +1064,11 @@ app.all("/api/cinepulse-media", async (req, res) => {
     return res.status(405).set("Allow", "GET, HEAD").send("Method not allowed");
   }
 
-  const customFilename = String(req.query.filename || "");
+  const rawFname = Array.isArray(req.query.filename) ? req.query.filename[0] : req.query.filename;
+  const customFilename = String(rawFname || "");
   const forceDownload = req.query.download === "1";
   const dataSaver = req.query.saver === "1";
-  const mbToken = String(req.query.mb || "");
+  const mbToken = String(Array.isArray(req.query.mb) ? req.query.mb[0] : (req.query.mb || ""));
   if (mbToken) {
     const targetUrl = verifyMediaToken(mbToken);
     if (!targetUrl) {
@@ -1422,18 +1423,52 @@ async function fetchImdbSuggestTitles(q) {
 }
 
 function isCategorySearchQuery(q) {
-  return /\b(hindi|dubbed|bollywood|bangla|bengali|natok|korean|k-?drama|chinese|c-?drama|turkish|japanese|pakistani|urdu|hollywood|english|south\s*indian|tamil|telugu|malayalam|punjabi|anime|action|comedy|horror|thriller|romance|fantasy|adventure|crime|mystery|sci-?fi|netflix|prime\s*video|disney|hoichoi|zee5|adult|erotic|18\+|vivamax)\b/i.test(String(q || ""));
+  return /\b(hindi|dubbed|bollywood|bangla|bengali|natok|dhallywood|korean|k-?drama|kdrama|chinese|c-?drama|cdrama|turkish|japanese|pakistani|urdu|hollywood|english|south\s*indian|tamil|telugu|malayalam|punjabi|anime|cartoon|action|comedy|horror|thriller|romance|fantasy|adventure|crime|mystery|sci-?fi|scifi|netflix|prime\s*video|disney|hoichoi|zee5|adult|erotic|18\+|vivamax)\b/i.test(String(q || ""));
 }
+
+const SEARCH_CATEGORY_ALIASES = [
+  { re: /\b(?:natok|bangla\s*natok)\b/i, hayRe: /\b(?:natok|bangla|bengali|bangladesh)\b/i, extraTerms: ["bangla", "bengali", "bangladesh"], boost: 55, preferSeries: true },
+  { re: /\b(?:bangla|bengali|dhallywood)\b/i, hayRe: /\b(?:bangla|bengali|bangladesh|dhallywood|kolkata)\b/i, extraTerms: ["bengali", "bangla", "bangladesh"], boost: 45 },
+  { re: /\bbollywood\b/i, hayRe: /\b(?:bollywood|hindi|india)\b/i, extraTerms: ["hindi", "india"], boost: 40 },
+  { re: /\bhollywood\b/i, hayRe: /\b(?:hollywood|english|united\s*states|usa)\b/i, extraTerms: ["english", "united states"], boost: 35 },
+  { re: /\b(?:kdrama|k-?drama)\b/i, hayRe: /\b(?:korean|korea|k-?drama|kdrama)\b/i, extraTerms: ["korean", "korea"], boost: 40, preferSeries: true },
+  { re: /\b(?:cdrama|c-?drama)\b/i, hayRe: /\b(?:chinese|china|c-?drama|cdrama)\b/i, extraTerms: ["chinese", "china"], boost: 40, preferSeries: true },
+  { re: /\b(?:tollywood|kollywood|south\s*indian)\b/i, hayRe: /\b(?:south\s*indian|tamil|telugu|malayalam|kannada|india)\b/i, extraTerms: ["tamil", "telugu", "malayalam", "india"], boost: 45 },
+  { re: /\bcartoon\b/i, hayRe: /\b(?:anime|animation|cartoon|kids)\b/i, extraTerms: ["animation", "anime"], boost: 35 }
+];
 
 function scoreMergedSearchItem(item, q) {
   if (!item || isNigerianContent(item)) return 0;
   const lower = String(q || "").trim().toLowerCase();
   if (!lower) return 10;
-  const hay = `${item?.title || ""} ${item?.genre || ""} ${item?.language || ""} ${item?.country || ""} ${item?.typeBadge || ""} ${item?.platform || ""}`.toLowerCase();
-  const qVariants = expandSearchQueryVariants(lower);
+  const hay = `${item?.title || ""} ${item?.genre || ""} ${item?.language || ""} ${item?.country || ""} ${item?.countryName || ""} ${item?.typeBadge || ""} ${item?.platform || ""}`.toLowerCase();
+  const qVariants = [...expandSearchQueryVariants(lower)];
+  const matchedRules = SEARCH_CATEGORY_ALIASES.filter(r => r.re.test(lower));
+  for (const r of matchedRules) {
+    for (const term of r.extraTerms) {
+      if (!qVariants.includes(term)) qVariants.push(term);
+    }
+  }
   const allowBroad = isCategorySearchQuery(lower);
   let score = Math.max(...qVariants.map(qv => scoreSearchMatch(item, qv, { allowBroadMatch: allowBroad })));
+  if (score <= 0) {
+    for (const r of matchedRules) {
+      if (r.hayRe.test(hay)) {
+        score = 54;
+        break;
+      }
+    }
+  }
   if (score <= 0) return 0;
+
+  for (const r of matchedRules) {
+    if (r.hayRe.test(hay)) {
+      score += r.boost;
+      if (r.preferSeries && (item?.isSeries || /drama|series|natok|short/i.test(hay))) {
+        score += 18;
+      }
+    }
+  }
 
   // Regional & format relevance boosts
   if (/\bsouth\b/i.test(lower) && !/south\s*(africa|korea|park)/i.test(lower)) {
@@ -1460,22 +1495,25 @@ app.get("/api/suggest", async (req, res) => {
   if (!q) return res.json({ ok: true, query: "", items: [], suggestions: [] });
   try {
     const allowMusicSearch = /\b(?:song|songs|music|ost|pop|lyric|lyrical|remix|album|naat|bhajan|track|audio)\b/i.test(q);
+    const isBanglaQuery = /\b(?:natok|bangla\s*natok|bangla|bengali|dhallywood)\b/i.test(q);
     const mbParams = new URLSearchParams({ q, page: "1", subjectType });
     if (safeMode) mbParams.set("safe", "1");
-    const [mlbdRes, mbRes, imdbRes] = await Promise.allSettled([
+    const [mlbdRes, mbRes, imdbRes, banglaCatRes] = await Promise.allSettled([
       getMlbdSuggest(q),
       handleMovieBoxRoute("search", mbParams),
-      fetchImdbSuggestTitles(q)
+      fetchImdbSuggestTitles(q),
+      isBanglaQuery ? getMlbdCatalog({ path: "/language/bangla", page: 1, fastMode: true }) : Promise.resolve(null)
     ]);
     const mlbdItems = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.items) ? mlbdRes.value.items : [];
     const mbItems = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.items) ? mbRes.value.items : [];
+    const banglaItems = banglaCatRes.status === "fulfilled" && Array.isArray(banglaCatRes.value?.items) ? banglaCatRes.value.items : [];
     const mlbdSugg = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.suggestions) ? mlbdRes.value.suggestions : [];
     const mbSugg = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.suggestions) ? mbRes.value.suggestions : [];
     const imdbSugg = imdbRes.status === "fulfilled" && Array.isArray(imdbRes.value) ? imdbRes.value : [];
 
     const seen = new Set();
     const candidates = [];
-    for (const item of [...mbItems, ...mlbdItems]) {
+    for (const item of [...mbItems, ...mlbdItems, ...banglaItems]) {
       if (!item || isNigerianContent(item)) continue;
       if (!allowMusicSearch && isMusicOrClipSubject(item)) continue;
       if (safeMode && isAdultCatalogItem(item)) continue;
@@ -1717,14 +1755,15 @@ app.all("/api/mlbd-stream.mp4", async (req, res) => {
   if (req.method !== "GET" && req.method !== "HEAD") {
     return res.status(405).set("Allow", "GET, HEAD").send("Method not allowed");
   }
-  const token = String(req.query.t || "").trim();
+  const token = String(Array.isArray(req.query.t) ? req.query.t[0] : (req.query.t || "")).trim();
   const targetUrl = resolveSafeMlbdToken(token);
   if (!targetUrl) {
     return res.status(400).type("text/plain").send("Invalid or expired MovieStreamBD stream token");
   }
   const forceDownload = req.query.download === "1";
   const dataSaver = req.query.saver === "1";
-  const customFilename = String(req.query.filename || "");
+  const rawFname = Array.isArray(req.query.filename) ? req.query.filename[0] : req.query.filename;
+  const customFilename = String(rawFname || "");
   const isHlsSegment = /\/(?:s|vseg)\//i.test(targetUrl);
   try {
     return await proxyMediaStream(
@@ -1749,22 +1788,43 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     const incomingUrl = new URL(req.originalUrl, getBaseUrl(req));
     const query = new URLSearchParams(incomingUrl.search);
     const reqPath = String(query.get("path") || "");
-    const customFilename = String(query.get("filename") || query.get("title") || "");
+    const reqTitle = String(query.get("title") || "");
+    const reqQuality = String(query.get("quality") || query.get("res") || "").match(/\d{3,4}/)?.[0] || "";
+    const dubLock = query.get("dubLock") === "1";
+    const dataSaver = query.get("saver") === "1";
+
     const rawStreamPayload = isMlbdPath(reqPath)
-      ? await getMlbdStream({ path: reqPath, se: query.get("se") || 0, ep: query.get("ep") || 1 })
+      ? await getMlbdStream({ path: reqPath, title: reqTitle, se: query.get("se") || 0, ep: query.get("ep") || 1, dubLock })
       : await handleMovieBoxRoute("stream", query);
     const streamPayload = await probeAndRankStreamPayload(rawStreamPayload);
-    const sources = Array.isArray(streamPayload?.sources) ? streamPayload.sources : [];
-    const best = sources.find(s => s?.url && !/\.m3u8(?:$|[?#])/i.test(s.url) && s?.type !== "embed" && s?.format !== "embed") || sources[0];
+    const sources = Array.isArray(streamPayload?.sources)
+      ? streamPayload.sources
+      : (Array.isArray(streamPayload?.stream?.sources) ? streamPayload.stream.sources : []);
+
+    const isDirectMp4Source = s => {
+      if (!s?.url) return false;
+      const u = String(s.url);
+      const meta = `${s.type || ""} ${s.format || ""} ${s.mime || ""}`;
+      return !/\.m3u8(?:$|[?#])/i.test(u) && !/\/api\/mlbd-hls\.m3u8/i.test(u) && !/\b(?:hls|m3u8|dash|embed)\b/i.test(meta) && s?.type !== "embed" && s?.format !== "embed";
+    };
+    const mp4Candidates = sources.filter(isDirectMp4Source);
+    const nonTrailerMp4 = mp4Candidates.filter(s => !s?.isTrailer);
+    const pool = nonTrailerMp4.length ? nonTrailerMp4 : mp4Candidates;
+    const best = (reqQuality && pool.find(s => String(s.quality || "").includes(reqQuality))) || pool[0];
     if (!best?.url) {
       return res.status(404).json({ ok: false, error: "No downloadable MP4 source found" });
     }
+
+    const derivedTitle = String(streamPayload?.title || streamPayload?.stream?.title || reqTitle || "").trim();
+    const customFilename = String(query.get("filename") || derivedTitle || "MovieStreamBD-Video");
+
     const directCandidate = String(best.directUrl || (best.directPlayback ? best.url : "") || "").trim();
     if (best.directAttachment === true && /^https?:\/\//i.test(directCandidate) && !isKnownProtectedMediaHost(directCandidate)) {
       res.setHeader("Referrer-Policy", "no-referrer");
       res.setHeader("Cache-Control", "no-store");
       return res.redirect(302, directCandidate);
     }
+
     const parsed = new URL(best.proxyUrl || best.url, getBaseUrl(req));
     const cpToken = parsed.pathname === "/api/cinepulse-media" ? parsed.searchParams.get("t") : "";
     if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken) && process.env.CINEPULSE_API_KEY) {
@@ -1774,16 +1834,25 @@ app.get("/api/movie-api/download-file", async (req, res) => {
         `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`,
         { "x-api-key": process.env.CINEPULSE_API_KEY },
         true,
-        customFilename
+        customFilename,
+        { dataSaver }
       );
     }
-    const token = parsed.searchParams.get("mb") || parsed.searchParams.get("t");
-    const targetUrl = validateExternalHttpUrl(verifyMediaToken(token));
+
+    let targetUrl = null;
+    if (parsed.pathname === "/api/mlbd-stream.mp4") {
+      targetUrl = resolveSafeMlbdToken(parsed.searchParams.get("t") || "");
+    } else if (parsed.pathname === "/api/cinepulse-media") {
+      targetUrl = validateExternalHttpUrl(verifyMediaToken(parsed.searchParams.get("mb") || parsed.searchParams.get("t") || ""));
+    } else if (/^https?:$/i.test(parsed.protocol) && parsed.origin !== getBaseUrl(req)) {
+      targetUrl = validateExternalHttpUrl(best.directUrl || best.url || parsed.href);
+    }
+
     if (!targetUrl) {
       return res.status(404).json({ ok: false, error: "Download token unavailable" });
     }
     const referer = isMlbdPath(reqPath) ? getActiveMlbdReferer() : MOVIEBOX_PLAYER_REFERER;
-    return await proxyMediaStream(req, res, targetUrl, { Referer: referer }, true, customFilename);
+    return await proxyMediaStream(req, res, targetUrl, { Referer: referer }, true, customFilename, { dataSaver });
   } catch (error) {
     return res.status(502).json({ ok: false, error: error?.message || "Download failed" });
   }
@@ -4085,16 +4154,20 @@ async function buildPooledSearchPayload({ q = "", page = 1, safeMode = false, su
         subjectType,
         ...(safeMode ? { safe: "1" } : {})
       });
-      const [mbRes, mlbdRes, imdbRes] = await Promise.allSettled([
+      const isBanglaNatokQuery = /\b(?:natok|bangla\s*natok|bangla|bengali|dhallywood)\b/i.test(cleanQ);
+      const [mbRes, mlbdRes, imdbRes, banglaCatRes] = await Promise.allSettled([
         fetchMb ? handleMovieBoxRoute("search", searchQ) : Promise.resolve({ ok: true, items: [], hasMore: false }),
         fetchMlbd ? getMlbdCatalog({ path: "/search", q: cleanQ, page: nextUp }) : Promise.resolve({ ok: true, items: [], hasMore: false }),
-        nextUp === 1 ? fetchImdbSuggestTitles(cleanQ) : Promise.resolve([])
+        nextUp === 1 ? fetchImdbSuggestTitles(cleanQ) : Promise.resolve([]),
+        isBanglaNatokQuery && fetchMlbd ? getMlbdCatalog({ path: "/language/bangla", page: nextUp }) : Promise.resolve({ ok: true, items: [], hasMore: false })
       ]);
       pool.fetchedUpstreamPage = nextUp;
       pool.updatedAt = Date.now();
 
       const mbItems = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.items) ? mbRes.value.items : [];
-      const mlbdItems = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.items) ? mlbdRes.value.items : [];
+      const mlbdRawItems = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.items) ? mlbdRes.value.items : [];
+      const mlbdBanglaItems = banglaCatRes.status === "fulfilled" && Array.isArray(banglaCatRes.value?.items) ? banglaCatRes.value.items : [];
+      const mlbdItems = mlbdBanglaItems.length ? [...mlbdRawItems, ...mlbdBanglaItems] : mlbdRawItems;
       if (nextUp === 1) {
         const mbSugg = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.suggestions) ? mbRes.value.suggestions : [];
         const imdbSugg = imdbRes.status === "fulfilled" && Array.isArray(imdbRes.value) ? imdbRes.value : [];
