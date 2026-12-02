@@ -954,15 +954,24 @@
         r = { ok: true };
         payload = cachedStream.payload;
       } else {
-        ({ res: r, data: payload } = await safeFetchJson(`/api/movie-api/stream?${cacheKey}`, { cache: "no-store" }));
-        if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length) {
-          streamCache.set(cacheKey, { payload, at: Date.now() });
+        try {
+          ({ res: r, data: payload } = await safeFetchJson(`/api/movie-api/stream?${cacheKey}`, { cache: "no-store" }));
+          if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length) {
+            streamCache.set(cacheKey, { payload, at: Date.now() });
+          }
+        } catch (fetchErr) {
+          if (Array.isArray(ep?.sources) && ep.sources.length) {
+            r = { ok: true };
+            payload = { ok: true, sources: ep.sources, subtitles: Array.isArray(ep.subtitles) ? ep.subtitles : [], audioTracks: Array.isArray(ep.audioTracks) ? ep.audioTracks : [] };
+          } else {
+            throw fetchErr;
+          }
         }
       }
       if (reqId !== streamReqId) return;
 
       const streamRoot = payload.stream || payload.data?.stream || payload.result?.stream || payload.data || payload.result || payload;
-      const explicitList = Array.isArray(streamRoot.sources)
+      let explicitList = Array.isArray(streamRoot.sources)
         ? streamRoot.sources
         : Array.isArray(streamRoot.streams)
           ? streamRoot.streams
@@ -994,6 +1003,9 @@
           }
         }
       };
+      if (!explicitList?.length && Array.isArray(ep?.sources) && ep.sources.length) {
+        explicitList = ep.sources;
+      }
       if (explicitList && explicitList.length) {
         explicitList.forEach(item => {
           if (item && typeof item === "object") {
