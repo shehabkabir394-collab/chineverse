@@ -5,7 +5,11 @@ import {
   configureMediaSecret,
   verifyMediaToken
 } from "../../moviebox-api.js";
-import { isNonVideoPayloadHeaders, looksLikeErrorBodyBytes } from "../../lib/media-delivery.js";
+import {
+  isNonVideoPayloadHeaders,
+  looksLikeErrorBodyBytes,
+  parseClientRangeHeader
+} from "../../lib/media-delivery.js";
 
 const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
 const MAX_STREAM_CHUNK = 16 * 1024 * 1024;
@@ -71,13 +75,15 @@ async function fetchMediaWithRetry(targetUrl, method, headers, retries = 3) {
   throw lastError || new Error("Media upstream unavailable");
 }
 
-async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDownload = false, customFilename = "") {
+async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDownload = false, customFilename = "", expectedSize = 0) {
   const headers = new Headers({
     "User-Agent": MOVIEBOX_UA,
     Accept: request.headers.get("accept") || "*/*",
     ...extraHeaders
   });
-  const clientRange = request.headers.get("range");
+  const clientRange = request.headers.get("range") || "";
+  const parsedRange = parseClientRangeHeader(clientRange);
+  const isResumeRange = Boolean(parsedRange && !parsedRange.isSuffix && parsedRange.start > 0);
   if (request.method === "GET" && !forceDownload) {
     headers.set("range", buildBoundedRangeHeader(clientRange));
   } else if (clientRange) {
@@ -95,6 +101,16 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
       upstream = await fetchMediaWithRetry(targetUrl, request.method, altHeaders, 1);
       if (upstream.ok || upstream.status === 206) break;
       try { await upstream.body?.cancel(); } catch {}
+    }
+  }
+
+  if (request.method === "GET" && isResumeRange && upstream.status === 200 && ifRange) {
+    const upCl = Number(upstream.headers.get("content-length") || 0);
+    if (!expectedSize || !upCl || Math.abs(upCl - expectedSize) <= 4096) {
+      try { await upstream.body?.cancel(); } catch {}
+      const retryHeaders = new Headers(headers);
+      retryHeaders.delete("if-range");
+      upstream = await fetchMediaWithRetry(targetUrl, "GET", retryHeaders, 2);
     }
   }
 

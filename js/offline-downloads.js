@@ -292,6 +292,21 @@
 
   async function probeTotalLength(url, signal) {
     try {
+      const headRes = await fetch(
+        url,
+        fetchInitForUrl(url, {
+          method: "HEAD",
+          cache: "no-store",
+          signal
+        })
+      );
+      const hCt = headRes.headers.get("content-type") || "";
+      const hCl = Number(headRes.headers.get("content-length") || 0);
+      if (headRes.ok && !isNonVideoContentType(hCt) && hCl >= 32768) return hCl;
+    } catch (err) {
+      if (err?.name === "AbortError") throw err;
+    }
+    try {
       const rangeRes = await fetch(
         url,
         fetchInitForUrl(url, {
@@ -306,7 +321,7 @@
       try {
         await rangeRes.body?.cancel();
       } catch {}
-      if (isNonVideoContentType(ct) || !rangeRes.ok) return 0;
+      if (isNonVideoContentType(ct) || (!rangeRes.ok && rangeRes.status !== 206)) return 0;
       if (cr?.total > 0) return cr.total >= 32768 ? cr.total : 0;
       const cl = Number(rangeRes.headers.get("content-length") || 0);
       if (rangeRes.status === 200 && cl >= 32768) return cl;
@@ -381,9 +396,12 @@
         if (res.status === 416) {
           const cr = parseTotalFromContentRange(res.headers.get("content-range"));
           try { await res.body?.cancel(); } catch {}
-          if (cr?.total > 0 && offset >= cr.total) {
+          if (cr?.total >= 32768 && offset === cr.total && (totalBytes === 0 || cr.total === totalBytes)) {
             totalBytes = cr.total;
             break;
+          }
+          if (cr?.total > 0 && totalBytes > 0 && cr.total !== totalBytes) {
+            throw Object.assign(new Error(`Source file size mismatch on resume (${formatBytes(cr.total)} vs ${formatBytes(totalBytes)})`), { httpStatus: 409 });
           }
           throw Object.assign(new Error("HTTP 416 Range not satisfiable"), { httpStatus: 416 });
         }
@@ -406,8 +424,12 @@
         }
 
         const cr = parseTotalFromContentRange(res.headers.get("content-range"));
-        if (cr?.total > 0 && (totalBytes === 0 || cr.total > totalBytes)) {
-          totalBytes = cr.total;
+        if (cr?.total > 0) {
+          if (totalBytes > 0 && Math.abs(cr.total - totalBytes) > 4096) {
+            try { await res.body?.cancel(); } catch {}
+            throw Object.assign(new Error(`Source size mismatch (${formatBytes(cr.total)} vs ${formatBytes(totalBytes)})`), { httpStatus: 409 });
+          }
+          if (totalBytes === 0 || cr.total > totalBytes) totalBytes = cr.total;
         } else if (res.status === 200) {
           serverIgnoredRange = true;
           const cl = Number(res.headers.get("content-length") || 0);
@@ -415,7 +437,13 @@
             try { await res.body?.cancel(); } catch {}
             throw Object.assign(new Error("Download response was too small to be a video"), { httpStatus: 502 });
           }
-          if (cl > 0 && totalBytes === 0) totalBytes = cl;
+          if (cl >= 32768) {
+            if (totalBytes > 0 && Math.abs(cl - totalBytes) > 4096) {
+              try { await res.body?.cancel(); } catch {}
+              throw Object.assign(new Error(`Source size mismatch (${formatBytes(cl)} vs ${formatBytes(totalBytes)})`), { httpStatus: 409 });
+            }
+            if (totalBytes === 0) totalBytes = cl;
+          }
         }
 
         // If upstream sent full file (200) or earlier offset (206), skip bytes up to `offset`
@@ -426,8 +454,10 @@
           skipBytes = offset - cr.start;
         }
 
+        let streamReachedEof = false;
         if (!res.body) {
           const ab = await res.arrayBuffer();
+          streamReachedEof = true;
           let view = new Uint8Array(ab);
           if (offset === 0 && skipBytes === 0 && looksLikeErrorBytes(view)) {
             throw Object.assign(new Error("Server returned an error page instead of video"), { httpStatus: 502 });
@@ -444,7 +474,10 @@
           reader = res.body.getReader();
           while (true) {
             const { done, value } = await readWithIdleTimeout(reader, READ_IDLE_TIMEOUT_MS, signal);
-            if (done) break;
+            if (done) {
+              streamReachedEof = true;
+              break;
+            }
             if (!value || !value.byteLength) continue;
             let chunk = value;
             if (skipBytes > 0) {
@@ -481,15 +514,15 @@
           onProgress?.(offset, totalBytes, speedBps);
         }
 
-        if (serverIgnoredRange && totalBytes === 0 && progressInAttempt > 0) {
+        if (serverIgnoredRange && totalBytes === 0 && initialOffset === 0 && streamReachedEof && progressInAttempt >= 32768) {
           totalBytes = offset;
-          break;
-        }
-        if (progressInAttempt === 0 && totalBytes === 0) {
           break;
         }
         if (totalBytes > 0 && offset >= totalBytes) {
           break;
+        }
+        if (progressInAttempt === 0) {
+          throw Object.assign(new Error("Server returned an empty or truncated stream"), { httpStatus: 502 });
         }
       } catch (err) {
         clearTimeout(connectTimer);
@@ -500,18 +533,27 @@
         consecutiveErrors++;
         const st = Number(err?.httpStatus || 0);
         const immediateSwitch =
-          err instanceof TypeError || st === 401 || st === 403 || st === 404 || st === 416;
+          err instanceof TypeError || st === 401 || st === 403 || st === 404 || st === 409 || st === 416;
         if (
           fallbackUrl &&
           !switchedToFallback &&
           fallbackUrl !== activeUrl &&
           (immediateSwitch || consecutiveErrors >= 2)
         ) {
-          activeUrl = fallbackUrl;
           switchedToFallback = true;
-          consecutiveErrors = 0;
-          onUrlSwitch?.(activeUrl);
-          continue;
+          let canSwitch = true;
+          if (offset > 0 && totalBytes > 0) {
+            const fbTotal = await probeTotalLength(fallbackUrl, signal).catch(() => 0);
+            if (!fbTotal || Math.abs(fbTotal - totalBytes) > 4096) {
+              canSwitch = false;
+            }
+          }
+          if (canSwitch) {
+            activeUrl = fallbackUrl;
+            consecutiveErrors = 0;
+            onUrlSwitch?.(activeUrl);
+            continue;
+          }
         }
         if (consecutiveErrors > MAX_RETRIES) {
           throw err;
@@ -524,11 +566,11 @@
       }
     }
 
-    if (totalBytes > 0 && offset < totalBytes) {
-      throw new Error(`Incomplete download (${formatBytes(offset)} / ${formatBytes(totalBytes)})`);
+    if (totalBytes < 32768 || offset !== totalBytes) {
+      throw new Error(`Incomplete download (${formatBytes(offset)} / ${formatBytes(totalBytes) || "?"})`);
     }
 
-    return { downloadedBytes: offset, totalBytes: totalBytes || offset };
+    return { downloadedBytes: offset, totalBytes };
   }
 
   async function tryOpenDirectDiskWriter(filename) {
@@ -815,14 +857,41 @@
     emitChange({ id, deleted: true });
   }
 
-  async function loadExistingChunksTail(db, id) {
+  async function loadExistingChunksTail(db, id, existingRecord = null) {
     const tx = db.transaction("chunks", "readonly");
     const idx = tx.objectStore("chunks").index("videoId");
-    const records = await reqToPromise(idx.getAll(id));
-    const sorted = (Array.isArray(records) ? records : []).sort((a, b) => a.index - b.index);
+    const count = Number(await reqToPromise(idx.count(id))) || 0;
+    if (count === 0) {
+      return { count: 0, bytes: 0 };
+    }
+    if (
+      existingRecord &&
+      Number(existingRecord.chunkCount) === count &&
+      Number(existingRecord.downloadedBytes) > 0
+    ) {
+      return { count, bytes: Number(existingRecord.downloadedBytes) };
+    }
+
     let totalSavedBytes = 0;
-    for (const r of sorted) totalSavedBytes += Number(r.size || r.data?.byteLength || 0);
-    return { count: sorted.length, bytes: totalSavedBytes };
+    let maxIndex = -1;
+    await new Promise((resolve, reject) => {
+      const req = idx.openCursor(id);
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const val = cursor.value;
+        totalSavedBytes += Number(val?.size || val?.data?.byteLength || 0);
+        if (Number.isFinite(Number(val?.index)) && Number(val.index) > maxIndex) {
+          maxIndex = Number(val.index);
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error || new Error("Chunk cursor failed"));
+    });
+    return { count: Math.max(count, maxIndex + 1), bytes: totalSavedBytes };
   }
 
   function startDownload(opts, onProgress) {
@@ -876,7 +945,7 @@
     const promise = (async () => {
       const db = await openDb();
       const existing = await getDownload(id);
-      const { count: existingCount, bytes: existingBytes } = await loadExistingChunksTail(db, id);
+      const { count: existingCount, bytes: existingBytes } = await loadExistingChunksTail(db, id, existing);
 
       if (existing && existing.status === "complete" && existing.totalBytes > 0 && existingBytes >= existing.totalBytes) {
         emitChange({ id, status: "complete", downloadedBytes: existingBytes, totalBytes: existing.totalBytes });
@@ -900,7 +969,7 @@
         sourceUrl: String(opts.url || existing?.sourceUrl || ""),
         fallbackUrl: String(opts.fallbackUrl || existing?.fallbackUrl || ""),
         mimeType: "video/mp4",
-        totalBytes: Number(existing?.totalBytes || 0),
+        totalBytes: Number(existing?.totalBytes || opts.totalBytes || 0),
         downloadedBytes: existingBytes,
         chunkCount: existingCount,
         chunkSize: CHUNK_SIZE,
@@ -998,7 +1067,10 @@
         });
 
         await flushPending();
-        record.totalBytes = res.totalBytes || res.downloadedBytes;
+        if (res.totalBytes < 32768 || res.downloadedBytes !== res.totalBytes) {
+          throw new Error(`Incomplete download (${formatBytes(res.downloadedBytes)} / ${formatBytes(res.totalBytes) || "?"})`);
+        }
+        record.totalBytes = res.totalBytes;
         record.downloadedBytes = res.downloadedBytes;
         record.status = "complete";
         record.error = "";

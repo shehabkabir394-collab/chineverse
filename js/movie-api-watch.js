@@ -248,6 +248,7 @@
         se,
         ep: epNum,
         quality: mp4.quality || "HD",
+        totalBytes: Number(mp4.size || 0) || 0,
         url: decorateOfflineUrl(mp4.url),
         fallbackUrl: mp4.proxyUrl && mp4.proxyUrl !== mp4.url ? decorateOfflineUrl(mp4.proxyUrl) : "",
         posterUrl: safeImg(watchDetail?.poster || ""),

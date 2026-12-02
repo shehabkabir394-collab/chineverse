@@ -238,8 +238,9 @@
 
       const cpToken = extractCpTokenFromUrl(rawProxy || rawUrl);
       const coords = episodeCoords(ep, selected)[0] || { se: 0, ep: 1 };
+      const sizeParam = sizeBytes > 0 ? `&size=${encodeURIComponent(String(sizeBytes))}` : "";
       const downloadApiFallback = (activePath || detail?.path || path)
-        ? `/api/movie-api/download-file?path=${encodeURIComponent(activePath || detail?.path || path)}&title=${encodeURIComponent(detail?.title || requestedTitle || "")}&se=${encodeURIComponent(String(coords.se))}&ep=${encodeURIComponent(String(coords.ep))}&quality=${encodeURIComponent(String(qInfo.num || ""))}&filename=${encodeURIComponent(fnameHint || "MovieStreamBD-Video.mp4")}${cpToken ? `&cp=${encodeURIComponent(cpToken)}` : ""}`
+        ? `/api/movie-api/download-file?path=${encodeURIComponent(activePath || detail?.path || path)}&title=${encodeURIComponent(detail?.title || requestedTitle || "")}&se=${encodeURIComponent(String(coords.se))}&ep=${encodeURIComponent(String(coords.ep))}&quality=${encodeURIComponent(String(qInfo.num || ""))}&filename=${encodeURIComponent(fnameHint || "MovieStreamBD-Video.mp4")}${sizeParam}${cpToken ? `&cp=${encodeURIComponent(cpToken)}` : ""}`
         : "";
 
       // Never allow unsafe/protected direct hosts (e.g. okay-891h.onrender.com, hakunaymatata, api_key links) directly in client URLs
@@ -725,27 +726,61 @@
       }
 
       let totalBytes = 0;
-      try {
-        const isSameOrigin = String(activeUrl || "").startsWith("/");
-        const headRes = await fetch(activeUrl, {
-          method: "HEAD",
-          cache: "no-store",
-          credentials: isSameOrigin ? "same-origin" : "omit",
-          referrerPolicy: "no-referrer",
-          signal: outerSignal
-        });
-        const headCt = (headRes.headers.get("content-type") || "").toLowerCase();
-        const headCl = Number(headRes.headers.get("content-length") || 0);
-        if (
-          headRes.ok &&
-          !headCt.includes("json") &&
-          !headCt.includes("text/html") &&
-          !headCt.includes("text/plain") &&
-          !headCt.includes("xml") &&
-          headCl >= 32768
-        ) {
-          totalBytes = headCl;
+      const probeUrlSize = async target => {
+        const isSameOrigin = String(target || "").startsWith("/");
+        try {
+          const headRes = await fetch(target, {
+            method: "HEAD",
+            cache: "no-store",
+            credentials: isSameOrigin ? "same-origin" : "omit",
+            referrerPolicy: "no-referrer",
+            signal: outerSignal
+          });
+          const headCt = (headRes.headers.get("content-type") || "").toLowerCase();
+          const headCl = Number(headRes.headers.get("content-length") || 0);
+          if (
+            headRes.ok &&
+            !headCt.includes("json") &&
+            !headCt.includes("text/html") &&
+            !headCt.includes("text/plain") &&
+            !headCt.includes("xml") &&
+            headCl >= 32768
+          ) {
+            return headCl;
+          }
+        } catch (err) {
+          if (err?.name === "AbortError") throw err;
         }
+        try {
+          const rRes = await fetch(target, {
+            method: "GET",
+            headers: { Range: "bytes=0-0" },
+            cache: "no-store",
+            credentials: isSameOrigin ? "same-origin" : "omit",
+            referrerPolicy: "no-referrer",
+            signal: outerSignal
+          });
+          const rCt = (rRes.headers.get("content-type") || "").toLowerCase();
+          const cr = parseContentRangeSpan(rRes.headers.get("content-range"));
+          try { await rRes.body?.cancel(); } catch {}
+          if (
+            (rRes.ok || rRes.status === 206) &&
+            !rCt.includes("json") &&
+            !rCt.includes("text/html") &&
+            !rCt.includes("text/plain") &&
+            !rCt.includes("xml")
+          ) {
+            if (cr?.total >= 32768) return cr.total;
+            const rCl = Number(rRes.headers.get("content-length") || 0);
+            if (rRes.status === 200 && rCl >= 32768) return rCl;
+          }
+        } catch (err) {
+          if (err?.name === "AbortError") throw err;
+        }
+        return 0;
+      };
+      try {
+        totalBytes = await probeUrlSize(activeUrl);
       } catch (err) {
         if (err?.name === "AbortError") {
           await writable?.abort().catch(() => {});
@@ -774,6 +809,7 @@
             continue;
           }
           emptyRetries = 0;
+          const prevDownloaded = downloaded;
           if (writable) {
             await writable.write(new Uint8Array(part.buf));
           } else {
@@ -783,11 +819,11 @@
           const elapsedSec = Math.max(0.25, (Date.now() - startedAt) / 1000);
           const speedBps = downloaded / elapsedSec;
           onProgress?.(downloaded, detectedTotal, speedBps);
-          if (part.status === 200 && downloaded >= detectedTotal) break;
+          if (part.status === 200 && ((detectedTotal >= 32768 && downloaded >= detectedTotal) || (detectedTotal === 0 && prevDownloaded === 0 && downloaded >= 32768))) break;
         }
 
-        if (detectedTotal > 0 && downloaded < detectedTotal) {
-          throw new Error(`Incomplete download (${formatBytes(downloaded)} / ${formatBytes(detectedTotal)})`);
+        if (downloaded < 32768 || (detectedTotal > 0 && downloaded < detectedTotal) || (detectedTotal === 0 && emptyRetries > 3)) {
+          throw new Error(`Incomplete download (${formatBytes(downloaded)}${detectedTotal > 0 ? ` / ${formatBytes(detectedTotal)}` : ""})`);
         }
 
         if (writable) {
@@ -963,6 +999,7 @@
             se: coords.se,
             ep: coords.ep,
             quality: currentSelectedSource.quality || "HD",
+            totalBytes: Number(currentSelectedSource.size || 0) || 0,
             url: finalUrl,
             fallbackUrl,
             posterUrl: detail?.poster || "",

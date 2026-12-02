@@ -1,5 +1,28 @@
 import { MOVIEBOX_UA, configureMediaSecret } from "../../moviebox-api.js";
 import { getActiveMlbdReferer, resolveSafeMlbdToken } from "../../movielinkbd-api.js";
+import { parseClientRangeHeader } from "../../lib/media-delivery.js";
+
+function buildDownloadDisposition(rawName) {
+  const cleaned = String(rawName || "MovieStreamBD-Video.mp4")
+    .replace(/[\r\n"\\/;]+/g, " ")
+    .replace(/[<>:?*|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 140) || "MovieStreamBD-Video.mp4";
+  const withExt = /\.[a-z0-9]{2,5}$/i.test(cleaned) ? cleaned : `${cleaned}.mp4`;
+  const ascii = withExt.replace(/[^\x20-\x7E]+/g, "_").replace(/"/g, "") || "MovieStreamBD-Video.mp4";
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(withExt)}`;
+}
+
+async function fetchWithConnectTimeout(url, method, headers, timeoutMs = 30000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new DOMException("Connect timeout", "TimeoutError")), timeoutMs);
+  try {
+    return await fetch(url, { method, headers, redirect: "follow", signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function onRequest({ request, env }) {
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -24,19 +47,24 @@ export async function onRequest({ request, env }) {
     Accept: request.headers.get("accept") || "*/*",
     Referer: getActiveMlbdReferer()
   });
-  const range = request.headers.get("range");
+  const range = request.headers.get("range") || "";
+  const parsedRange = parseClientRangeHeader(range);
+  const isResumeRange = Boolean(parsedRange && !parsedRange.isSuffix && parsedRange.start > 0);
   if (range) reqHeaders.set("Range", range);
   const ifRange = request.headers.get("if-range");
   if (ifRange) reqHeaders.set("If-Range", ifRange);
 
   try {
-    const upstream = await fetch(targetUrl, {
-      method: request.method,
-      headers: reqHeaders,
-      redirect: "follow",
-      signal: AbortSignal.timeout(45000)
-    });
+    let upstream = await fetchWithConnectTimeout(targetUrl, request.method, reqHeaders, 30000);
+    if (request.method === "GET" && isResumeRange && upstream.status === 200 && ifRange) {
+      try { await upstream.body?.cancel(); } catch {}
+      const retryHeaders = new Headers(reqHeaders);
+      retryHeaders.delete("If-Range");
+      upstream = await fetchWithConnectTimeout(targetUrl, "GET", retryHeaders, 30000);
+    }
+
     if (!upstream.ok && upstream.status !== 206) {
+      try { await upstream.body?.cancel(); } catch {}
       return new Response("Media upstream unavailable", { status: upstream.status });
     }
 
@@ -55,11 +83,9 @@ export async function onRequest({ request, env }) {
       headers.set("accept-ranges", "bytes");
     }
     const forceDownload = url.searchParams.get("download") === "1";
-    const rawName = String(url.searchParams.get("filename") || "MovieStreamBD-Video.mp4")
-      .replace(/["\\\r\n;]+/g, "")
-      .trim() || "MovieStreamBD-Video.mp4";
+    const rawName = String(url.searchParams.get("filename") || "MovieStreamBD-Video.mp4");
     if (forceDownload) {
-      headers.set("content-disposition", `attachment; filename="${rawName}"`);
+      headers.set("content-disposition", buildDownloadDisposition(rawName));
       headers.set("cache-control", "private, no-store");
     } else {
       headers.set("vary", "Range");
@@ -71,6 +97,7 @@ export async function onRequest({ request, env }) {
       );
     }
     headers.set("Access-Control-Allow-Origin", "*");
+    headers.set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition");
     headers.set("X-Content-Type-Options", "nosniff");
 
     return new Response(request.method === "HEAD" ? null : upstream.body, {

@@ -22,10 +22,13 @@ import {
 } from "../../../movielinkbd-api.js";
 import { handleMockMovieApi } from "../../../mock-catalog.js";
 import {
+  computeDownloadStreamPlan,
   isKnownProtectedMediaHost,
   isNonVideoPayloadHeaders,
   looksLikeErrorBodyBytes,
-  rankDownloadSources
+  parseClientRangeHeader,
+  rankDownloadSources,
+  selectDownloadCandidatesWithResumeLock
 } from "../../../lib/media-delivery.js";
 import { normalizeCinePulsePayload } from "../../../lib/cinepulse-normalize.js";
 import {
@@ -85,37 +88,45 @@ function json(data, status = 200, cacheControl = "no-store") {
   });
 }
 
+async function fetchWithConnectTimeout(url, method, headers, timeoutMs = 30000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new DOMException("Connect timeout", "TimeoutError")), timeoutMs);
+  try {
+    return await fetch(url, { method, headers, redirect: "follow", signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchMediaRange(targetUrl, method, reqHeaders) {
   const headers = new Headers({
     "User-Agent": MOVIEBOX_UA,
     Accept: reqHeaders.get("accept") || "*/*",
     Referer: MOVIEBOX_PLAYER_REFERER
   });
-  const range = reqHeaders.get("range");
+  const range = reqHeaders.get("range") || "";
+  const parsedRange = parseClientRangeHeader(range);
+  const isResumeRange = Boolean(parsedRange && !parsedRange.isSuffix && parsedRange.start > 0);
   if (range) headers.set("range", range);
   const ifRange = reqHeaders.get("if-range");
   if (ifRange) headers.set("if-range", ifRange);
 
-  let upstream = await fetch(targetUrl, {
-    method,
-    headers,
-    redirect: "follow",
-    signal: AbortSignal.timeout(45000)
-  });
+  let upstream = await fetchWithConnectTimeout(targetUrl, method, headers, 30000);
   if (upstream.status === 403) {
     try { await upstream.body?.cancel(); } catch {}
     for (const altRef of ["https://moviebox.ph/", MOVIEBOX_REFERER]) {
       const altHeaders = new Headers(headers);
       altHeaders.set("Referer", altRef);
-      upstream = await fetch(targetUrl, {
-        method,
-        headers: altHeaders,
-        redirect: "follow",
-        signal: AbortSignal.timeout(45000)
-      });
+      upstream = await fetchWithConnectTimeout(targetUrl, method, altHeaders, 30000);
       if (upstream.ok || upstream.status === 206) break;
       try { await upstream.body?.cancel(); } catch {}
     }
+  }
+  if (method === "GET" && isResumeRange && upstream.status === 200 && ifRange) {
+    try { await upstream.body?.cancel(); } catch {}
+    const retryHeaders = new Headers(headers);
+    retryHeaders.delete("if-range");
+    upstream = await fetchWithConnectTimeout(targetUrl, "GET", retryHeaders, 30000);
   }
   return upstream;
 }
@@ -138,6 +149,10 @@ async function handleDownloadFile(request, incoming, env) {
     const reqPath = String(query.get("path") || "");
     const reqTitle = String(query.get("title") || "");
     const reqQuality = String(query.get("quality") || query.get("res") || "").match(/\d{3,4}/)?.[0] || "";
+    const expectedSize = Number(query.get("size") || 0) || 0;
+    const range = request.headers.get("range") || "";
+    const parsedClientRange = parseClientRangeHeader(range);
+    const resumeOffset = parsedClientRange && !parsedClientRange.isSuffix ? parsedClientRange.start : 0;
     const explicitCpToken = String(query.get("cp") || "").trim();
     const dubLock = query.get("dubLock") === "1";
     const mlbdMode = isMlbdPath(reqPath);
@@ -175,6 +190,7 @@ async function handleDownloadFile(request, incoming, env) {
         url: `/api/cinepulse-media?t=${encodeURIComponent(explicitCpToken)}`,
         proxyUrl: `/api/cinepulse-media?t=${encodeURIComponent(explicitCpToken)}`,
         quality: reqQuality ? `${reqQuality}p` : "HD",
+        ...(expectedSize > 0 ? { size: expectedSize } : {}),
         serverOk: true
       });
     }
@@ -182,15 +198,18 @@ async function handleDownloadFile(request, incoming, env) {
     const uniqCandidates = [...new Map(collected.map(s => [String(s.proxyUrl || s.url), s])).values()];
     const nonTrailer = uniqCandidates.filter(s => !s?.isTrailer);
     const rankedBase = rankDownloadSources(nonTrailer.length ? nonTrailer : uniqCandidates);
-    const orderedCandidates = reqQuality
-      ? [
-          ...rankedBase.filter(s => String(s.quality || "").includes(reqQuality)),
-          ...rankedBase.filter(s => !String(s.quality || "").includes(reqQuality))
-        ]
-      : rankedBase;
+    const orderedCandidates = selectDownloadCandidatesWithResumeLock({
+      candidates: rankedBase,
+      requestedQuality: reqQuality,
+      expectedSize,
+      resumeOffset
+    });
 
     if (!orderedCandidates.length) {
-      return json({ ok: false, error: "No downloadable MP4 source found" }, 404);
+      return json(
+        { ok: false, error: resumeOffset > 0 ? "Matching file size for resume unavailable" : "No downloadable MP4 source found" },
+        resumeOffset > 0 ? 409 : 404
+      );
     }
 
     const derivedTitle = String(streamPayload?.title || streamPayload?.stream?.title || reqTitle || "").trim();
@@ -198,7 +217,10 @@ async function handleDownloadFile(request, incoming, env) {
 
     for (const candidate of orderedCandidates) {
       const directCandidate = String(candidate.directUrl || (candidate.directPlayback ? candidate.url : "") || "").trim();
+      const candSize = Number(candidate.size || 0) || 0;
+      const resumeSizeMatches = !resumeOffset || !expectedSize || !candSize || Math.abs(candSize - expectedSize) <= 4096;
       if (
+        resumeSizeMatches &&
         candidate.directAttachment === true &&
         candidate.serverOk !== false &&
         /^https?:\/\//i.test(directCandidate) &&
@@ -221,7 +243,6 @@ async function handleDownloadFile(request, incoming, env) {
         "User-Agent": MOVIEBOX_UA,
         Accept: request.headers.get("accept") || "*/*"
       });
-      const range = request.headers.get("range");
       if (range) reqHeaders.set("range", range);
       const ifRange = request.headers.get("if-range");
       if (ifRange) reqHeaders.set("if-range", ifRange);
@@ -231,12 +252,13 @@ async function handleDownloadFile(request, incoming, env) {
         if (!env?.CINEPULSE_API_KEY) continue;
         targetUrl = `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`;
         reqHeaders.set("x-api-key", env.CINEPULSE_API_KEY);
-        upstream = await fetch(targetUrl, {
-          method: request.method,
-          headers: reqHeaders,
-          redirect: "follow",
-          signal: AbortSignal.timeout(45000)
-        }).catch(() => null);
+        upstream = await fetchWithConnectTimeout(targetUrl, request.method, reqHeaders, 30000).catch(() => null);
+        if (request.method === "GET" && resumeOffset > 0 && upstream?.status === 200 && ifRange) {
+          try { await upstream.body?.cancel(); } catch {}
+          const noIfRange = new Headers(reqHeaders);
+          noIfRange.delete("if-range");
+          upstream = await fetchWithConnectTimeout(targetUrl, "GET", noIfRange, 30000).catch(() => null);
+        }
       } else {
         if (parsed.pathname === "/api/mlbd-stream.mp4") {
           targetUrl = resolveSafeMlbdToken(parsed.searchParams.get("t") || "");
@@ -247,9 +269,17 @@ async function handleDownloadFile(request, incoming, env) {
         }
         if (!targetUrl) continue;
         reqHeaders.set("Referer", mlbdMode ? getActiveMlbdReferer() : MOVIEBOX_PLAYER_REFERER);
-        upstream = mlbdMode
-          ? await fetch(targetUrl, { method: request.method, headers: reqHeaders, redirect: "follow", signal: AbortSignal.timeout(45000) }).catch(() => null)
-          : await fetchMediaRange(targetUrl, request.method, request.headers).catch(() => null);
+        if (mlbdMode) {
+          upstream = await fetchWithConnectTimeout(targetUrl, request.method, reqHeaders, 30000).catch(() => null);
+          if (request.method === "GET" && resumeOffset > 0 && upstream?.status === 200 && ifRange) {
+            try { await upstream.body?.cancel(); } catch {}
+            const noIfRange = new Headers(reqHeaders);
+            noIfRange.delete("if-range");
+            upstream = await fetchWithConnectTimeout(targetUrl, "GET", noIfRange, 30000).catch(() => null);
+          }
+        } else {
+          upstream = await fetchMediaRange(targetUrl, request.method, request.headers).catch(() => null);
+        }
       }
 
       if (!upstream || (!upstream.ok && upstream.status !== 206)) {
@@ -259,7 +289,31 @@ async function handleDownloadFile(request, incoming, env) {
 
       const ct = (upstream.headers.get("content-type") || "").toLowerCase();
       const cl = Number(upstream.headers.get("content-length") || 0);
-      if (isNonVideoPayloadHeaders({ contentType: ct, status: upstream.status, contentLength: cl })) {
+      const crHeader = upstream.headers.get("content-range") || "";
+      const crMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(crHeader.trim());
+      const crParsed = crMatch
+        ? {
+            start: Number(crMatch[1]),
+            end: Number(crMatch[2]),
+            total: crMatch[3] === "*" ? 0 : Number(crMatch[3]),
+            length: Number(crMatch[2]) - Number(crMatch[1]) + 1
+          }
+        : null;
+      const plan =
+        request.method === "GET"
+          ? computeDownloadStreamPlan({
+              clientRange: range,
+              upstreamStatus: upstream.status,
+              upstreamContentRange: crParsed,
+              upstreamContentLength: cl,
+              expectedSize
+            })
+          : null;
+      if (plan && (!plan.ok || (resumeOffset > 0 && plan.upstreamResetToZero))) {
+        try { await upstream.body?.cancel(); } catch {}
+        continue;
+      }
+      if (isNonVideoPayloadHeaders({ contentType: ct, status: upstream.status, contentLength: cl, totalBytes: crParsed?.total || 0 })) {
         try { await upstream.body?.cancel(); } catch {}
         continue;
       }

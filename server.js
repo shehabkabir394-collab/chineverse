@@ -11,12 +11,15 @@ import { CHROME_SEC_HEADERS, combineAbortSignals, curlHttpRequest } from "./lib/
 import {
   applyDirectSourceMetadata,
   buildBoundedRangeHeader as buildMediaRangeHeader,
+  computeDownloadStreamPlan,
   isDirectMediaResponseSafe,
   isDirectPublicImageCdn,
   isKnownProtectedMediaHost,
   isNonVideoPayloadHeaders,
   looksLikeErrorBodyBytes,
-  rankDownloadSources
+  parseClientRangeHeader,
+  rankDownloadSources,
+  selectDownloadCandidatesWithResumeLock
 } from "./lib/media-delivery.js";
 import {
   MOVIEBOX_PLAYER_REFERER,
@@ -738,11 +741,15 @@ async function readChunkWithTimeout(reader, timeoutMs, abortSignal) {
   }
 }
 
+const DOWNLOAD_WINDOW_BYTES = 24 * 1024 * 1024; // 24 MiB sequential windows prevent CDN/proxy mid-file cutoffs
+
 // Direct MP4 media proxy with Range support, Referer header & mid-stream auto-resume
 async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDownload = false, customFilename = "", streamOpts = {}) {
   const isHlsSegment = Boolean(streamOpts?.isHlsSegment);
   const dataSaver = Boolean(streamOpts?.dataSaver);
   const throwOnInvalid = Boolean(streamOpts?.throwOnInvalid);
+  const expectedSize = Number(streamOpts?.expectedSize || req.query?.size || 0) || 0;
+  const strictResumeRange = Boolean(streamOpts?.strictResumeRange);
   const isSubtitlePath = /\/v(?:sub|seg)\//i.test(targetUrl);
   if (forceDownload) {
     try {
@@ -756,19 +763,37 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     Accept: req.get("accept") || "*/*",
     ...extraHeaders
   });
-  const clientRange = req.get("range");
+  const clientRange = req.get("range") || "";
+  const parsedClientRange = parseClientRangeHeader(clientRange);
+  const isResumeRange = Boolean(parsedClientRange && !parsedClientRange.isSuffix && parsedClientRange.start > 0);
+  let initialUpstreamReqEnd = null;
+
   if (req.method === "GET") {
     if (isHlsSegment) {
       if (clientRange) headers.set("range", clientRange);
+    } else if (forceDownload) {
+      if (parsedClientRange && !parsedClientRange.isSuffix) {
+        initialUpstreamReqEnd =
+          parsedClientRange.end != null
+            ? Math.min(parsedClientRange.end, parsedClientRange.start + DOWNLOAD_WINDOW_BYTES - 1)
+            : parsedClientRange.start + DOWNLOAD_WINDOW_BYTES - 1;
+        headers.set("range", `bytes=${parsedClientRange.start}-${initialUpstreamReqEnd}`);
+      } else if (parsedClientRange?.isSuffix) {
+        headers.set("range", clientRange);
+      } else {
+        initialUpstreamReqEnd = DOWNLOAD_WINDOW_BYTES - 1;
+        headers.set("range", `bytes=0-${initialUpstreamReqEnd}`);
+      }
     } else if (clientRange) {
-      headers.set("range", buildBoundedRangeHeader(clientRange, forceDownload, dataSaver));
-    } else if (!forceDownload) {
+      headers.set("range", buildBoundedRangeHeader(clientRange, false, dataSaver));
+    } else {
       headers.set("range", buildBoundedRangeHeader(null, false, dataSaver));
     }
   } else if (clientRange) {
     headers.set("range", clientRange);
   }
-  if (req.get("if-range")) headers.set("if-range", req.get("if-range"));
+  const clientIfRange = req.get("if-range");
+  if (clientIfRange) headers.set("if-range", clientIfRange);
 
   const abortController = new AbortController();
   const abortStream = () => {
@@ -796,6 +821,39 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
       return;
     }
     throw err;
+  }
+
+  // If browser sent stale If-Range on resume and CDN responded 200 (byte 0) instead of 206, retry without If-Range
+  if (
+    req.method === "GET" &&
+    isResumeRange &&
+    upstream.status === 200 &&
+    clientIfRange &&
+    headers.get("range")
+  ) {
+    const upCt = (upstream.headers.get("content-type") || "").toLowerCase();
+    const upCl = Number(upstream.headers.get("content-length") || 0);
+    if (!upCt.includes("html") && !upCt.includes("json") && (!expectedSize || !upCl || Math.abs(upCl - expectedSize) <= 4096)) {
+      try { await upstream.body?.cancel(); } catch {}
+      const retryHeaders = new Headers(activeHeaders);
+      retryHeaders.delete("if-range");
+      try {
+        ({ upstream, usedHeaders: activeHeaders } = await fetchUpstreamMedia(
+          targetUrl,
+          "GET",
+          retryHeaders,
+          abortController.signal,
+          2,
+          15000
+        ));
+      } catch (err) {
+        if (abortController.signal.aborted) {
+          if (!res.headersSent) res.status(499).end();
+          return;
+        }
+        throw err;
+      }
+    }
   }
 
   // Some CDNs block HEAD or omit Content-Length on HEAD; probe with GET Range: bytes=0-0
@@ -921,6 +979,51 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     }
   }
 
+  let probedTotalBytes = 0;
+  if (forceDownload && req.method === "GET" && !rangeInfo?.total && !(upstream.status === 200 && initialContentLength > 0)) {
+    try {
+      const probeHeaders = new Headers(activeHeaders);
+      probeHeaders.delete("if-range");
+      probeHeaders.delete("range");
+      const headProbe = await fetchUpstreamMedia(targetUrl, "HEAD", probeHeaders, abortController.signal, 1, 10000);
+      const hCl = Number(headProbe.upstream.headers.get("content-length") || 0);
+      try { await headProbe.upstream.body?.cancel(); } catch {}
+      if (headProbe.upstream.ok && hCl >= 32768) {
+        probedTotalBytes = hCl;
+      }
+    } catch {}
+  }
+
+  const downloadPlan =
+    forceDownload && req.method === "GET" && (!parsedClientRange || !parsedClientRange.isSuffix)
+      ? computeDownloadStreamPlan({
+          clientRange,
+          upstreamStatus: upstream.status,
+          upstreamContentRange: rangeInfo,
+          upstreamContentLength: initialContentLength,
+          probedTotalBytes,
+          expectedSize
+        })
+      : null;
+
+  if (downloadPlan && !downloadPlan.ok) {
+    try { await prefetched?.reader?.cancel(); } catch {}
+    try { await upstream.body?.cancel(); } catch {}
+    if (throwOnInvalid) {
+      throw Object.assign(new Error(downloadPlan.reason), { httpStatus: downloadPlan.conflictStatus });
+    }
+    if (downloadPlan.conflictStatus === 416 && downloadPlan.totalSize > 0) {
+      res.setHeader("content-range", `bytes */${downloadPlan.totalSize}`);
+    }
+    return res.status(downloadPlan.conflictStatus || 409).type("text/plain").send(downloadPlan.reason);
+  }
+
+  if (downloadPlan?.upstreamResetToZero && strictResumeRange && throwOnInvalid) {
+    try { await prefetched?.reader?.cancel(); } catch {}
+    try { await upstream.body?.cancel(); } catch {}
+    throw Object.assign(new Error("Upstream does not support HTTP Range resume"), { httpStatus: 416 });
+  }
+
   for (const name of [
     "content-type",
     "content-length",
@@ -932,6 +1035,18 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     const value = upstream.headers.get(name);
     if (value) res.setHeader(name, value);
   }
+
+  if (downloadPlan) {
+    res.removeHeader("content-length");
+    res.removeHeader("content-range");
+    if (downloadPlan.contentLengthHeader) {
+      res.setHeader("content-length", downloadPlan.contentLengthHeader);
+    }
+    if (downloadPlan.contentRangeHeader) {
+      res.setHeader("content-range", downloadPlan.contentRangeHeader);
+    }
+  }
+
   const ct = upstreamCt.toLowerCase();
   if (!ct || ct.includes("octet-stream") || (ct.startsWith("image/") && (/movielink/i.test(targetUrl) || isHlsSegment))) {
     res.setHeader(
@@ -961,7 +1076,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     );
   }
   res.setHeader("x-content-type-options", "nosniff");
-  res.status(upstream.status);
+  res.status(downloadPlan ? downloadPlan.responseStatus : upstream.status);
 
   if (req.method === "HEAD" || !upstream.body) {
     return res.end();
@@ -1011,23 +1126,31 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     return;
   }
 
-  // Full download mode: stream with transparent upstream Range auto-resume so CDN drops never truncate the file
-  const startOffset = rangeInfo ? rangeInfo.start : 0;
-  const expectedLength = rangeInfo
-    ? rangeInfo.length
-    : (Number.isFinite(initialContentLength) && initialContentLength > 0 ? initialContentLength : 0);
-  const targetEndByte = rangeInfo
-    ? rangeInfo.end
-    : (expectedLength > 0 ? expectedLength - 1 : null);
+  // Full download mode: sequential bounded upstream windows + transparent Range retry so partial/incomplete streams never mark complete
+  const startOffset = downloadPlan ? downloadPlan.startOffset : (rangeInfo ? rangeInfo.start : 0);
+  const expectedLength = downloadPlan
+    ? downloadPlan.expectedClientBytes
+    : (rangeInfo ? rangeInfo.length : (Number.isFinite(initialContentLength) && initialContentLength > 0 ? initialContentLength : 0));
+  const targetEndByte = downloadPlan
+    ? downloadPlan.targetEndByte
+    : (rangeInfo ? rangeInfo.end : (expectedLength > 0 ? expectedLength - 1 : null));
+  const authoritativeTotalSize = downloadPlan?.totalSize || rangeInfo?.total || 0;
 
   let bytesSent = 0;
   let currentUpstream = upstream;
   let initialPrefetched = prefetched;
   let skipInitialBytes = 0;
+  let currentPassWasBounded206 = Boolean(
+    upstream.status === 206 &&
+    ((rangeInfo && (targetEndByte == null || rangeInfo.end < targetEndByte)) || initialUpstreamReqEnd != null)
+  );
+  let currentPassRequestedLen = initialUpstreamReqEnd != null
+    ? (initialUpstreamReqEnd - startOffset + 1)
+    : (rangeInfo?.length || 0);
   let consecutiveFailures = 0;
-  let totalResumes = 0;
-  const MAX_CONSECUTIVE_FAILURES = 8;
-  const MAX_TOTAL_RESUMES = 80;
+  let totalRetries = 0;
+  const MAX_CONSECUTIVE_FAILURES = 12;
+  const MAX_TOTAL_RETRIES = 180;
 
   while (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
     let streamBroken = false;
@@ -1100,33 +1223,45 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
       return;
     }
 
-    const doneAll = expectedLength > 0 ? bytesSent >= expectedLength : !streamBroken;
-    if (doneAll) {
-      return res.end();
+    if (expectedLength > 0) {
+      if (bytesSent >= expectedLength) {
+        return res.end();
+      }
+    } else if (!streamBroken) {
+      if (!currentPassWasBounded206 || (currentPassRequestedLen > 0 && bytesInPass < currentPassRequestedLen)) {
+        return res.end();
+      }
     }
 
-    if (bytesInPass === 0) {
-      consecutiveFailures++;
+    const isPlannedNextWindow =
+      !streamBroken &&
+      bytesInPass > 0 &&
+      (expectedLength > 0 || currentPassWasBounded206);
+
+    if (isPlannedNextWindow) {
+      consecutiveFailures = 0;
     } else {
-      consecutiveFailures = 1;
-    }
-    totalResumes++;
-    if (consecutiveFailures > MAX_CONSECUTIVE_FAILURES || totalResumes > MAX_TOTAL_RESUMES) {
-      console.error(`[cinepulse-media gave up after ${totalResumes} resumes (${consecutiveFailures} consecutive) at ${bytesSent}/${expectedLength}]`);
-      return res.destroy();
+      consecutiveFailures = bytesInPass === 0 ? consecutiveFailures + 1 : 1;
+      totalRetries++;
+      if (consecutiveFailures > MAX_CONSECUTIVE_FAILURES || totalRetries > MAX_TOTAL_RETRIES) {
+        console.error(`[cinepulse-media gave up after ${totalRetries} retries (${consecutiveFailures} consecutive) at ${bytesSent}/${expectedLength}]`);
+        return res.destroy();
+      }
+      const delayMs = Math.min(8000, 650 * consecutiveFailures);
+      await new Promise(r => setTimeout(r, delayMs));
+      if (abortController.signal.aborted || res.destroyed || res.writableEnded) {
+        return;
+      }
     }
 
     const nextByte = startOffset + bytesSent;
-    const rangeEndStr = targetEndByte != null ? String(targetEndByte) : "";
+    const winEnd = targetEndByte != null
+      ? Math.min(targetEndByte, nextByte + DOWNLOAD_WINDOW_BYTES - 1)
+      : (nextByte + DOWNLOAD_WINDOW_BYTES - 1);
     const resumeHeaders = new Headers(activeHeaders);
     resumeHeaders.delete("if-range");
-    resumeHeaders.set("range", `bytes=${nextByte}-${rangeEndStr}`);
-
-    const delayMs = Math.min(8000, 650 * consecutiveFailures);
-    await new Promise(r => setTimeout(r, delayMs));
-    if (abortController.signal.aborted || res.destroyed || res.writableEnded) {
-      return;
-    }
+    resumeHeaders.set("range", `bytes=${nextByte}-${winEnd}`);
+    currentPassRequestedLen = winEnd - nextByte + 1;
 
     try {
       const resumed = await fetchUpstreamMedia(
@@ -1137,6 +1272,10 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
         2,
         30000
       );
+      if (resumed.upstream.status === 416 && expectedLength === 0 && currentPassWasBounded206 && bytesSent > 0) {
+        try { await resumed.upstream.body?.cancel(); } catch {}
+        return res.end();
+      }
       if (
         (!resumed.upstream.ok && resumed.upstream.status !== 206) ||
         isNonVideoPayloadHeaders({
@@ -1157,6 +1296,12 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
       }
 
       const resumedRange = parseContentRangeInfo(resumed.upstream.headers.get("content-range"));
+      if (authoritativeTotalSize > 0 && resumedRange?.total > 0 && Math.abs(resumedRange.total - authoritativeTotalSize) > 4096) {
+        try { await resumed.upstream.body?.cancel(); } catch {}
+        console.error(`[cinepulse-media aborted mid-stream: upstream total size changed ${authoritativeTotalSize} -> ${resumedRange.total}]`);
+        return res.destroy();
+      }
+
       if (nextByte > 0) {
         if (resumed.upstream.status === 206 && resumedRange && resumedRange.start <= nextByte && resumedRange.end >= nextByte) {
           skipInitialBytes = nextByte - resumedRange.start;
@@ -1172,6 +1317,10 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
         skipInitialBytes = 0;
       }
 
+      currentPassWasBounded206 = Boolean(
+        resumed.upstream.status === 206 &&
+        (!resumedRange || targetEndByte == null || resumedRange.end < targetEndByte)
+      );
       currentUpstream = resumed.upstream;
       activeHeaders = resumed.usedHeaders;
     } catch (resumeErr) {
@@ -1913,6 +2062,9 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     const reqPath = String(query.get("path") || "");
     const reqTitle = String(query.get("title") || "");
     const reqQuality = String(query.get("quality") || query.get("res") || "").match(/\d{3,4}/)?.[0] || "";
+    const expectedSize = Number(query.get("size") || 0) || 0;
+    const parsedClientRange = parseClientRangeHeader(req.get("range") || "");
+    const resumeOffset = parsedClientRange && !parsedClientRange.isSuffix ? parsedClientRange.start : 0;
     const explicitCpToken = String(query.get("cp") || "").trim();
     const dubLock = query.get("dubLock") === "1";
     const dataSaver = query.get("saver") === "1";
@@ -1967,6 +2119,7 @@ app.get("/api/movie-api/download-file", async (req, res) => {
         url: `/api/cinepulse-media?t=${encodeURIComponent(explicitCpToken)}`,
         proxyUrl: `/api/cinepulse-media?t=${encodeURIComponent(explicitCpToken)}`,
         quality: reqQuality ? `${reqQuality}p` : "HD",
+        ...(expectedSize > 0 ? { size: expectedSize } : {}),
         serverOk: true,
         serverLatencyMs: 250
       });
@@ -1975,15 +2128,20 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     const uniqCandidates = [...new Map(collected.map(s => [String(s.proxyUrl || s.url), s])).values()];
     const nonTrailer = uniqCandidates.filter(s => !s?.isTrailer);
     const rankedBase = rankDownloadSources(nonTrailer.length ? nonTrailer : uniqCandidates);
-    const orderedCandidates = reqQuality
-      ? [
-          ...rankedBase.filter(s => String(s.quality || "").includes(reqQuality) && s.serverOk !== false),
-          ...rankedBase.filter(s => !String(s.quality || "").includes(reqQuality) || s.serverOk === false)
-        ]
-      : rankedBase;
+    const orderedCandidates = selectDownloadCandidatesWithResumeLock({
+      candidates: rankedBase,
+      requestedQuality: reqQuality,
+      expectedSize,
+      resumeOffset
+    });
 
     if (!orderedCandidates.length) {
-      return res.status(404).json({ ok: false, error: "No downloadable MP4 source found" });
+      return res.status(resumeOffset > 0 ? 409 : 404).json({
+        ok: false,
+        error: resumeOffset > 0
+          ? "Matching file size for resume is no longer available"
+          : "No downloadable MP4 source found"
+      });
     }
 
     const derivedTitle = String(streamPayload?.title || streamPayload?.stream?.title || reqTitle || "").trim();
@@ -1995,7 +2153,10 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     for (const candidate of orderedCandidates) {
       if (res.headersSent || res.destroyed || res.writableEnded) return;
       const directCandidate = String(candidate.directUrl || (candidate.directPlayback ? candidate.url : "") || "").trim();
+      const candSize = Number(candidate.size || 0) || 0;
+      const resumeSizeMatches = !resumeOffset || !expectedSize || !candSize || Math.abs(candSize - expectedSize) <= 4096;
       if (
+        resumeSizeMatches &&
         candidate.directAttachment === true &&
         candidate.serverOk !== false &&
         /^https?:\/\//i.test(directCandidate) &&
@@ -2008,6 +2169,12 @@ app.get("/api/movie-api/download-file", async (req, res) => {
 
       const parsed = new URL(candidate.proxyUrl || candidate.url, baseUrl);
       const cpToken = parsed.pathname === "/api/cinepulse-media" ? (parsed.searchParams.get("t") || "") : "";
+      const streamOpts = {
+        dataSaver,
+        throwOnInvalid: true,
+        expectedSize,
+        strictResumeRange: resumeOffset > 0
+      };
       try {
         if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken)) {
           if (!process.env.CINEPULSE_API_KEY) continue;
@@ -2018,7 +2185,7 @@ app.get("/api/movie-api/download-file", async (req, res) => {
             { "x-api-key": process.env.CINEPULSE_API_KEY },
             true,
             customFilename,
-            { dataSaver, throwOnInvalid: true }
+            streamOpts
           );
           return;
         }
@@ -2040,7 +2207,7 @@ app.get("/api/movie-api/download-file", async (req, res) => {
           { Referer: referer },
           true,
           customFilename,
-          { dataSaver, throwOnInvalid: true }
+          streamOpts
         );
         return;
       } catch (candidateErr) {
@@ -2050,7 +2217,8 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     }
 
     if (!res.headersSent) {
-      return res.status(502).json({ ok: false, error: lastErr?.message || "All download sources returned invalid responses" });
+      const errStatus = Number(lastErr?.httpStatus || 0) === 409 || Number(lastErr?.httpStatus || 0) === 416 ? lastErr.httpStatus : 502;
+      return res.status(errStatus).json({ ok: false, error: lastErr?.message || "All download sources returned invalid responses" });
     }
   } catch (error) {
     if (!res.headersSent) {
@@ -2060,6 +2228,7 @@ app.get("/api/movie-api/download-file", async (req, res) => {
 });
 
 const cdnSpeedCache = new Map();
+const urlSizeCache = new Map();
 const CDN_SPEED_TTL_MS = 120000;
 
 function resolveProbeTargetForSource(src) {
@@ -2127,7 +2296,11 @@ async function probeSingleSourceSpeed(probe) {
   const cacheKey = `${probe.hostKey}:${probe.isPlaylist ? "hls" : "mp4"}`;
   const cached = cdnSpeedCache.get(cacheKey);
   if (cached && Date.now() - cached.checkedAt < CDN_SPEED_TTL_MS) {
-    return cached;
+    const exactSize = urlSizeCache.get(probe.targetUrl);
+    return {
+      ...cached,
+      contentLength: exactSize && Date.now() - exactSize.checkedAt < CDN_SPEED_TTL_MS ? exactSize.contentLength : 0
+    };
   }
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 2400);
@@ -2210,6 +2383,14 @@ async function probeSingleSourceSpeed(probe) {
 
     const totalMs = Math.max(1, Math.round(performance.now() - t0));
     const bps = bytes > 0 ? Math.round((bytes * 1000) / totalMs) : 0;
+    const exactBytes = directCheck.contentLength || mainLength || 0;
+    if (exactBytes > 0) {
+      if (urlSizeCache.size >= 500) {
+        const firstUrlKey = urlSizeCache.keys().next().value;
+        if (firstUrlKey) urlSizeCache.delete(firstUrlKey);
+      }
+      urlSizeCache.set(probe.targetUrl, { contentLength: exactBytes, checkedAt: Date.now() });
+    }
     const result = {
       ok: probeOk,
       status: up.status,
@@ -2218,7 +2399,6 @@ async function probeSingleSourceSpeed(probe) {
       directOk: directCheck.directOk,
       directCors: directCheck.directCors,
       directAttachment: Boolean(directCheck.directAttachment),
-      contentLength: directCheck.contentLength || mainLength || 0,
       checkedAt: Date.now()
     };
     if (cdnSpeedCache.size >= 200) {
@@ -2226,11 +2406,11 @@ async function probeSingleSourceSpeed(probe) {
       if (firstKey) cdnSpeedCache.delete(firstKey);
     }
     cdnSpeedCache.set(cacheKey, result);
-    return result;
+    return { ...result, contentLength: exactBytes };
   } catch {
-    const failRes = { ok: false, status: 0, latencyMs: 2400, bps: 0, directOk: false, directCors: false, directAttachment: false, contentLength: 0, checkedAt: Date.now() };
+    const failRes = { ok: false, status: 0, latencyMs: 2400, bps: 0, directOk: false, directCors: false, directAttachment: false, checkedAt: Date.now() };
     cdnSpeedCache.set(cacheKey, failRes);
-    return failRes;
+    return { ...failRes, contentLength: 0 };
   } finally {
     clearTimeout(timer);
   }
@@ -2283,12 +2463,17 @@ async function probeAndRankStreamPayload(payload) {
     }
     const ck = probe ? `${probe.hostKey}:${probe.isPlaylist ? "hls" : "mp4"}` : "";
     const stats = ck ? probeResults.get(ck) : null;
+    const cachedUrlSize = probe?.targetUrl ? urlSizeCache.get(probe.targetUrl) : null;
+    const exactUrlLen =
+      cachedUrlSize && Date.now() - cachedUrlSize.checkedAt < CDN_SPEED_TTL_MS
+        ? Number(cachedUrlSize.contentLength || 0)
+        : 0;
     const directStats = stats && typeof stats.directOk === "boolean"
       ? {
           directOk: stats.directOk,
           directCors: stats.directCors,
           directAttachment: Boolean(stats.directAttachment),
-          contentLength: Number(stats.contentLength || 0)
+          contentLength: exactUrlLen
         }
       : null;
     const deliveredSrc = applyDirectSourceMetadata(src, probe?.targetUrl || src?.directUrl || "", directStats);
