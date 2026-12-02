@@ -77,8 +77,8 @@
     @media(max-width:480px){.ms-download-poster{width:72px}.ms-download-card{border-radius:16px}.ms-download-meta span{font-size:11px;padding:7px 9px}}
   </style>
   <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-  <script defer src="js/offline-downloads.js?v=20261125-offline-1"></script>
-  <script defer src="js/movie-api-download.js?v=20261130-cp-2"></script>
+  <script defer src="js/offline-downloads.js?v=20261202-dl-1"></script>
+  <script defer src="js/movie-api-download.js?v=20261202-dl-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>
@@ -151,11 +151,11 @@
           <span>Multiple Quality</span>
           <span>Direct MP4 Source</span>
         </div>
-        <div class="ms-download-notice"><b>NOTICE</b>⚡ ONE CLICK DOWNLOAD বা নিচের Quality লিংকে চাপলে 4 MB Resumable Verified Engine দিয়ে ডাউনলোড হবে — মাঝপথে নেটওয়ার্ক সাময়িক কাটলেও অটো রিজিউম হয়ে ১০০% ফাইল সেভ হবে। অথবা <b>SAVE OFFLINE IN APP</b> ব্যবহার করে সরাসরি অ্যাপের ভিতরেই ইন্টারনেট ছাড়া YouTube-এর মতো প্লে করতে পারবেন।</div>
+        <div class="ms-download-notice"><b>NOTICE</b>⚡ ONE CLICK DOWNLOAD বা নিচের Quality লিংকে চাপলে সবচেয়ে Fast Server দিয়ে সরাসরি আপনার ডিভাইস স্টোরেজে (Downloads) ফুল ফাইল ডাউনলোড শুরু হবে। অথবা <b>SAVE OFFLINE IN APP</b> ব্যবহার করে সরাসরি অ্যাপের ভিতরেই ইন্টারনেট ছাড়া YouTube-এর মতো প্লে করতে পারবেন।</div>
         <div class="ms-download-form">
           <label>SELECT DOWNLOAD QUALITY<select id="downloadQuality" disabled><option>Loading available qualities…</option></select></label>
-          <div id="downloadStatus" class="ms-download-status" aria-live="polite">Checking available download sources…</div>
-          <a id="downloadAction" class="ms-download-action" href="#" aria-disabled="true"><span>⚡ ONE CLICK DOWNLOAD<small>Resumable Verified MP4 · Selected quality</small></span><b class="icon">↓</b></a>
+          <div id="downloadStatus" class="ms-download-status" aria-live="polite">Checking fastest download servers…</div>
+          <a id="downloadAction" class="ms-download-action" href="#" aria-disabled="true"><span>⚡ ONE CLICK DOWNLOAD<small>Fastest Server · Direct to Device Storage</small></span><b class="icon">↓</b></a>
           <button id="downloadOfflineBtn" class="ms-download-action offline" type="button" hidden><span>📥 SAVE OFFLINE IN APP<small>YouTube-style Offline Playback · Pause/Resume Supported</small></span><b class="icon">▶</b></button>
           <a id="downloadOfflinePlay" class="ms-download-action offline ready" href="saved.html?tab=offline" hidden><span>▶ PLAY OFFLINE NOW (NO INTERNET)<small>Saved in App Offline Library · Tap to watch</small></span><b class="icon">▶</b></a>
           <button id="downloadSafeChunked" class="ms-download-action zip" type="button" hidden style="margin-top:0"><span>🛡 VERIFIED FULL DOWNLOAD (FALLBACK)<small>৪ MB রিজিউম ডাউনলোড — মাঝপথে আটকাবে না</small></span><b class="icon">✓</b></button>

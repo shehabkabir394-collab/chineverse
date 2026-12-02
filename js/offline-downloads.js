@@ -3,9 +3,10 @@
 
   const DB_NAME = "moviestreambd_offline_v1";
   const DB_VERSION = 1;
-  const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB verified chunks: fast, zero Cloud Run 32 MiB cutoffs
+  const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB IndexedDB block granularity
+  const RANGE_FETCH_SIZE = 10 * 1024 * 1024; // 10 MiB HTTP Range spans: 2.5x fewer requests, prevents CDN 429 bursts
   const READ_IDLE_TIMEOUT_MS = 28000;
-  const MAX_RETRIES = 15;
+  const MAX_RETRIES = 12;
 
   const activeJobs = new Map(); // id -> { abortController, promise }
   let dbPromise = null;
@@ -151,13 +152,6 @@
 
   async function probeTotalLength(url, signal) {
     try {
-      const headRes = await fetch(url, fetchInitForUrl(url, { method: "HEAD", cache: "no-store", signal }));
-      const cl = Number(headRes.headers.get("content-length") || 0);
-      if (headRes.ok && cl > 0) return cl;
-    } catch (err) {
-      if (err?.name === "AbortError") throw err;
-    }
-    try {
       const rangeRes = await fetch(
         url,
         fetchInitForUrl(url, {
@@ -216,7 +210,7 @@
       if (signal?.aborted) throw new DOMException("Download aborted", "AbortError");
       await waitOnlineIfNeeded(signal);
 
-      const reqEnd = totalBytes > 0 ? Math.min(totalBytes - 1, offset + CHUNK_SIZE - 1) : offset + CHUNK_SIZE - 1;
+      const reqEnd = totalBytes > 0 ? Math.min(totalBytes - 1, offset + RANGE_FETCH_SIZE - 1) : offset + RANGE_FETCH_SIZE - 1;
       const connectCtrl = new AbortController();
       const connectTimer = setTimeout(() => {
         connectCtrl.abort(new DOMException("Connection timed out", "TimeoutError"));
@@ -525,7 +519,7 @@
         triggerBlobSave(file, filename);
         setTimeout(() => {
           opfsRoot.removeEntry(opfsName).catch(() => {});
-        }, 30000);
+        }, 600000);
         return { size: file.size || result.downloadedBytes, streamedToDisk: false };
       }
 

@@ -12,9 +12,9 @@
   const safeName = s =>
     String(s || "MovieStreamBD").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 100) || "MovieStreamBD";
 
-  const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB verified chunks: stays safely below proxy/Cloud Run body limits
+  const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MiB verified fallback chunks: avoids rate-limit storms while staying well below proxy limits
   const CHUNK_TIMEOUT_MS = 35000;
-  const CHUNK_MAX_RETRIES = 12;
+  const CHUNK_MAX_RETRIES = 10;
 
   let activePath = path;
   let episodes = [];
@@ -62,12 +62,19 @@
 
   function sourceDedupeKey(s) {
     try {
-      const u = new URL(String(s.url || ""), location.origin);
+      const candidate = s.proxyUrl || s.url || s.downloadUrl || "";
+      const u = new URL(String(candidate), location.origin);
       if (u.pathname === "/api/cinepulse-media") {
         const tok = u.searchParams.get("mb") || u.searchParams.get("t") || u.pathname;
         const res = u.searchParams.get("res") || s.quality || "";
-        return `proxy:${tok}:${res}`;
+        return `cp:${tok}:${res}`;
       }
+      if (u.pathname === "/api/mlbd-stream.mp4") {
+        const tok = u.searchParams.get("t") || u.pathname;
+        return `mlbd:${tok}`;
+      }
+      u.searchParams.delete("download");
+      u.searchParams.delete("filename");
       return u.origin + u.pathname + u.search;
     } catch {
       return `${s.quality}:${s.url}`;
@@ -94,14 +101,45 @@
     return out.filter((v, i, a) => a.findIndex(x => x.se === v.se && x.ep === v.ep) === i);
   }
 
+  function formatSpeedBadge(s) {
+    if (!s || s.serverOk === false) return "Slow/Unavailable";
+    const lat = Number(s.serverLatencyMs || 0);
+    if (lat > 0 && lat <= 300) return `Fast Server (${lat}ms)`;
+    if (lat > 0 && lat <= 700) return `Fast Server (${lat}ms)`;
+    if (s.autoFast) return "Fast Server";
+    return lat > 0 ? `Server (${lat}ms)` : "Direct Server";
+  }
+
+  function scoreSourceForDownload(s) {
+    const isHealthy = s.serverOk !== false;
+    const isTrailer = Boolean(s.isTrailer);
+    const lat = Number(s.serverLatencyMs);
+    const hasLat = Number.isFinite(lat) && lat > 0;
+    const effLat = hasLat ? lat : (s.autoFast ? 250 : 500);
+    const speedTier = !isHealthy ? 0 : effLat <= 220 ? 4 : effLat <= 450 ? 3 : effLat <= 900 ? 2 : 1;
+    let score = 0;
+    if (isHealthy) score += 1_000_000;
+    if (!isTrailer) score += 200_000;
+    if (isHealthy) {
+      score += speedTier * 20_000;
+      score += Math.max(0, 3000 - effLat) * 4;
+      score += Math.min(3000, Math.round((Number(s.serverBps) || 0) / 10000));
+      if (s.autoFast) score += 1500;
+      if (s.directAttachment) score += 1200;
+    }
+    score += (Number(s.qualityNum) || 0) * 8;
+    return score;
+  }
+
   function getSources(ep, filenameBase = "") {
     const raw = [...(Array.isArray(ep?.sources) ? ep.sources : [])];
     for (const b of Array.isArray(ep?.downloadButtons) ? ep.downloadButtons : []) {
       raw.push({ ...b, url: b.downloadUrl || b.download_url || b.url || b.link || b.fileUrl });
     }
     const rows = raw.map(s => {
-      const rawUrl = s.downloadUrl || s.download_url || s.url || s.link || s.fileUrl || s.file_url || s.proxyUrl || s.proxy_url;
-      const rawProxy = s.proxyUrl || s.proxy_url || "";
+      const rawDirect = String(s.directUrl || "").trim();
+      const rawUrl = String(s.downloadUrl || s.download_url || s.url || s.link || s.fileUrl || s.file_url || s.proxyUrl || s.proxy_url || "").trim();
+      const rawProxy = String(s.proxyUrl || s.proxy_url || (rawUrl.startsWith("/api/") ? rawUrl : "")).trim();
       const q = String(s.quality || s.resolution || s.resolutions || s.label || s.name || s.title || "").match(/\d{3,4}/)?.[0];
       const quality = q ? `${q}p` : "";
       const isTrailer = Boolean(s.isTrailer);
@@ -109,13 +147,31 @@
       const language = String(s.audioLanguage || s.audio_language || s.dubLanguage || s.language || s.lang || "");
       const type = String(s.type || s.format || s.mimeType || "");
       const fnameHint = filenameBase ? `${filenameBase}-${quality || "HD"}.mp4` : "";
-      const url = decorateMediaUrl(rawUrl, fnameHint);
-      const proxyUrl = rawProxy ? decorateMediaUrl(rawProxy, fnameHint) : "";
+
+      // For direct-to-device download, only hit external CDN directly when it forces Content-Disposition: attachment;
+      // otherwise use our same-origin attachment proxy so the browser immediately saves to Device Storage instead of playing inline.
+      const useDirectAttachment = Boolean(s.directAttachment && /^https:\/\//i.test(rawDirect || rawUrl));
+      const primaryTarget = useDirectAttachment
+        ? (rawDirect || rawUrl)
+        : (rawProxy || rawUrl);
+      const url = decorateMediaUrl(primaryTarget, fnameHint);
+      const backupCandidate = useDirectAttachment ? rawProxy : (s.directCors && /^https:\/\//i.test(rawDirect || rawUrl) ? (rawDirect || rawUrl) : "");
+      const proxyUrl = backupCandidate ? decorateMediaUrl(backupCandidate, fnameHint) : "";
+
       return {
         url,
         proxyUrl: proxyUrl && proxyUrl !== url ? proxyUrl : "",
+        directUrl: rawDirect || (/^https?:\/\//i.test(rawUrl) ? rawUrl : ""),
         directPlayback: Boolean(s.directPlayback),
         directCors: Boolean(s.directCors),
+        directAttachment: Boolean(s.directAttachment),
+        serverOk: s.serverOk !== false,
+        serverLatencyMs: Number(s.serverLatencyMs) || 0,
+        serverBps: Number(s.serverBps) || 0,
+        autoFast: Boolean(s.autoFast),
+        autoSelected: Boolean(s.autoSelected),
+        provider: String(s.provider || ""),
+        _probed: typeof s.serverOk === "boolean" || Number(s.serverLatencyMs) > 0,
         quality,
         qualityNum: q ? Number(q) : 0,
         size: sizeBytes,
@@ -130,14 +186,14 @@
       try {
         const u = new URL(s.url, location.origin);
         const allowed = u.protocol === "https:" || (u.origin === location.origin && (u.pathname === "/api/cinepulse-media" || u.pathname === "/api/mlbd-stream.mp4"));
-        return Boolean(s.quality) && allowed && !/m3u8|hls|dash/i.test(s.type) && !/\.(?:m3u8|mpd)(?:$|[?#])/i.test(s.url) && !/\/api\/mlbd-hls\.m3u8/i.test(s.url);
+        return Boolean(s.quality) && allowed && !/m3u8|hls|dash|embed/i.test(s.type) && !/\.(?:m3u8|mpd)(?:$|[?#])/i.test(s.url) && !/\/api\/mlbd-hls\.m3u8/i.test(s.url);
       } catch {
         return false;
       }
     });
 
     const uniq = [...new Map(filtered.map(s => [sourceDedupeKey(s), s])).values()];
-    return uniq.sort((a, b) => Number(a.isTrailer) - Number(b.isTrailer) || b.qualityNum - a.qualityNum);
+    return uniq.sort((a, b) => scoreSourceForDownload(b) - scoreSourceForDownload(a));
   }
 
   function currentOfflineId() {
@@ -212,10 +268,14 @@
 
     const filename = buildFilename(ep, src);
     const finalUrl = decorateMediaUrl(src.url, filename);
-    const rawFallback = src.proxyUrl ? decorateMediaUrl(src.proxyUrl, filename) : "";
+    const backupList = downloadable
+      .filter(s => s !== src && s.serverOk !== false && s.url)
+      .map(s => decorateMediaUrl(s.url, filename));
+    const rawFallback = src.proxyUrl ? decorateMediaUrl(src.proxyUrl, filename) : (backupList[0] || "");
     const fallbackUrl = rawFallback && rawFallback !== finalUrl ? rawFallback : "";
     const isExternalDirect = /^https?:\/\//i.test(finalUrl);
-    const metaLabel = [src.sizeText, src.language || detail?.language || "", src.isTrailer ? "Trailer Only" : "Full Video"].filter(Boolean).join(" · ");
+    const speedTag = formatSpeedBadge(src);
+    const metaLabel = [speedTag, src.sizeText, src.language || detail?.language || "", src.isTrailer ? "Trailer Only" : "Direct to Device Storage"].filter(Boolean).join(" · ");
 
     action.href = finalUrl;
     action.setAttribute("download", filename);
@@ -230,7 +290,7 @@
       action.removeAttribute("rel");
     }
     action.setAttribute("aria-disabled", "false");
-    action.innerHTML = `<span>⚡ ONE CLICK DOWNLOAD · ${esc(src.quality)}<small>${esc(metaLabel || "Resumable Verified MP4 · Won't cancel halfway")}</small></span><b class="icon">↓</b>`;
+    action.innerHTML = `<span>⚡ ONE CLICK DOWNLOAD · ${esc(src.quality)}<small>${esc(metaLabel)}</small></span><b class="icon">↓</b>`;
 
     if (safeBtn) {
       safeBtn.hidden = false;
@@ -265,7 +325,7 @@
     quality.innerHTML = downloadable.length
       ? downloadable
           .map((s, i) => {
-            const parts = [s.quality, s.sizeText, s.language, s.isTrailer ? "Trailer" : ""].filter(Boolean);
+            const parts = [s.quality, s._probed ? formatSpeedBadge(s) : "", s.sizeText, s.language, s.isTrailer ? "Trailer" : ""].filter(Boolean);
             return `<option value="${i}">${esc(parts.join(" · "))}</option>`;
           })
           .join("")
@@ -274,7 +334,7 @@
 
     let defaultIdx = 0;
     if (requestedQuality && downloadable.length) {
-      const matchIdx = downloadable.findIndex(s => String(s.qualityNum) === requestedQuality || s.quality === `${requestedQuality}p`);
+      const matchIdx = downloadable.findIndex(s => s.serverOk !== false && (String(s.qualityNum) === requestedQuality || s.quality === `${requestedQuality}p`));
       if (matchIdx >= 0) defaultIdx = matchIdx;
     }
     quality.value = downloadable.length ? String(defaultIdx) : "";
@@ -289,8 +349,9 @@
         const rawFb = s.proxyUrl ? decorateMediaUrl(s.proxyUrl, fname) : "";
         const fb = rawFb && rawFb !== href ? rawFb : "";
         const extAttrs = /^https?:\/\//i.test(href) ? ' referrerpolicy="no-referrer" rel="noopener noreferrer"' : "";
-        const sub = [s.sizeText || "Full MP4", s.language || "", s.isTrailer ? "Trailer" : ""].filter(Boolean).join(" · ");
-        return `<a class="ms-download-link" href="${esc(href)}" download="${esc(fname)}" data-dl-url="${esc(href)}" data-dl-fallback-url="${esc(fb)}" data-dl-filename="${esc(fname)}"${extAttrs}><span>Download ${esc(s.quality)}<small>${esc(sub)}</small></span><b>⬇</b></a>`;
+        const speedTag = s._probed ? formatSpeedBadge(s) : "";
+        const sub = [speedTag, s.sizeText || "Direct MP4", s.language || "", s.isTrailer ? "Trailer" : ""].filter(Boolean).join(" · ");
+        return `<a class="ms-download-link" href="${esc(href)}" download="${esc(fname)}" data-dl-url="${esc(href)}" data-dl-fallback-url="${esc(fb)}" data-dl-filename="${esc(fname)}" data-dl-quality="${esc(s.quality)}" data-dl-speed="${esc(speedTag)}"${extAttrs}><span>Download ${esc(s.quality)}<small>${esc(sub)}</small></span><b>⬇</b></a>`;
       })
       .join("");
 
@@ -307,9 +368,10 @@
       const picked = downloadable[defaultIdx] || downloadable[0];
       applySelectedSource(picked);
       const trailerOnly = downloadable.every(s => s.isTrailer);
+      const speedSummary = picked._probed ? ` · ${formatSpeedBadge(picked)}` : "";
       status.textContent = trailerOnly
         ? `এই টাইটেলটির শুধু Trailer পাওয়া গেছে (${downloadable.length}টি quality)।`
-        : `${downloadable.length}টি পূর্ণাঙ্গ MP4 quality পাওয়া গেছে (${picked.quality}${picked.sizeText ? ` · ${picked.sizeText}` : ""})।`;
+        : `${downloadable.length}টি MP4 লিংক প্রস্তুত (${picked.quality}${speedSummary}${picked.sizeText ? ` · ${picked.sizeText}` : ""}) — ডাউনলোডে চাপলেই সরাসরি ডিভাইস স্টোরেজে সেভ হবে।`;
     } else {
       applySelectedSource(null);
     }
@@ -322,9 +384,8 @@
     const ep = episodes[index];
     const subjectId = subjectIdOf();
     if (!subjectId && !detail?.title && !path) return;
-    if (Array.isArray(ep?.sources) && ep.sources.length) {
-      const existing = getSources(ep);
-      if (existing.length) return;
+    if (ep?._streamProbed && Array.isArray(ep.sources) && ep.sources.some(s => typeof s.serverOk === "boolean")) {
+      return;
     }
     for (const c of episodeCoords(ep, index)) {
       try {
@@ -344,10 +405,13 @@
         if (incomingSubs.length && (!Array.isArray(ep.subtitles) || !ep.subtitles.length)) {
           ep.subtitles = incomingSubs;
         }
-        const incoming = getSources(data);
-        if (incoming.length) {
-          const merged = [...(ep.sources || []), ...incoming];
+        const incomingRaw = Array.isArray(data?.sources) ? data.sources : (Array.isArray(data?.stream?.sources) ? data.stream.sources : []);
+        const incomingValid = getSources({ sources: incomingRaw });
+        if (incomingValid.length) {
+          // Put freshly probed /api/movie-api/stream sources FIRST so live server speed & attachment flags win dedupe
+          const merged = [...incomingRaw, ...(ep.sources || [])];
           ep.sources = [...new Map(merged.map(item => [sourceDedupeKey(item), item])).values()];
+          ep._streamProbed = true;
           ep.downloadButtons = [];
           return;
         }
@@ -686,10 +750,13 @@
       return;
     }
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return;
-    e.preventDefault();
-    const filename = action?.dataset.dlFilename || action?.getAttribute("download") || "MovieStreamBD-Video.mp4";
-    const fallbackUrl = action?.dataset.dlFallbackUrl || "";
-    startVerifiedSingleDownload(url, filename, fallbackUrl);
+    // Allow native browser download straight into Device Storage (/Downloads/) inside the user tap gesture.
+    const status = $("#downloadStatus");
+    if (status) {
+      const speedTxt = currentSelectedSource?._probed ? ` · ${formatSpeedBadge(currentSelectedSource)}` : "";
+      const qualTxt = currentSelectedSource?.quality || "";
+      status.textContent = `Direct Download শুরু হয়েছে (${[qualTxt, speedTxt.replace(/^\s*·\s*/, "")].filter(Boolean).join(" · ")}) — সরাসরি আপনার ডিভাইসের Downloads ফোল্ডারে সেভ হচ্ছে।`;
+    }
   });
 
   $("#downloadOfflineBtn")?.addEventListener("click", () => {
@@ -833,11 +900,13 @@
     }
     if (link.dataset.mlbdGateway === "1") return;
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return;
-    e.preventDefault();
-    const url = link.dataset.dlUrl || href;
-    const fallbackUrl = link.dataset.dlFallbackUrl || "";
-    const filename = link.dataset.dlFilename || link.getAttribute("download") || "MovieStreamBD-Video.mp4";
-    startVerifiedSingleDownload(url, filename, fallbackUrl);
+    // Native direct-to-device-storage download straight from fast server attachment URL
+    const status = $("#downloadStatus");
+    if (status) {
+      const q = link.dataset.dlQuality || "";
+      const sp = link.dataset.dlSpeed || "";
+      status.textContent = `Direct Download শুরু হয়েছে (${[q, sp].filter(Boolean).join(" · ") || "MP4"}) — সরাসরি ডিভাইসের Downloads ফোল্ডারে সেভ হচ্ছে।`;
+    }
   });
 
   async function fetchEpisodeBlobOnly(item, index) {

@@ -10,6 +10,7 @@ import { gzip } from "node:zlib";
 import { CHROME_SEC_HEADERS, combineAbortSignals, curlHttpRequest } from "./lib/http-transport.js";
 import {
   applyDirectSourceMetadata,
+  buildBoundedRangeHeader as buildMediaRangeHeader,
   isDirectMediaResponseSafe,
   isDirectPublicImageCdn,
   isKnownProtectedMediaHost
@@ -578,27 +579,12 @@ const MAX_STREAM_CHUNK_SAVER = 2 * 1024 * 1024;
 const INITIAL_STREAM_CHUNK_SAVER = 768 * 1024;
 
 function buildBoundedRangeHeader(rawRange, preserveUnbounded = false, dataSaver = false) {
-  if (preserveUnbounded) {
-    return rawRange ? String(rawRange).trim() : null;
-  }
-  const initialSpan = dataSaver ? INITIAL_STREAM_CHUNK_SAVER : INITIAL_STREAM_CHUNK;
-  const maxChunkSpan = dataSaver ? MAX_STREAM_CHUNK_SAVER : MAX_STREAM_CHUNK;
-  if (!rawRange) {
-    return `bytes=0-${initialSpan - 1}`;
-  }
-  const match = /^bytes=(\d+)-(\d*)$/i.exec(String(rawRange).trim());
-  if (!match) return rawRange;
-  const start = Number(match[1]);
-  const requestedEnd = match[2] ? Number(match[2]) : null;
-  const maxSpan = start === 0 ? initialSpan : maxChunkSpan;
-  if (!Number.isFinite(start) || start < 0) return rawRange;
-  if (requestedEnd == null || !Number.isFinite(requestedEnd)) {
-    return `bytes=${start}-${start + maxSpan - 1}`;
-  }
-  if (requestedEnd - start + 1 > maxSpan) {
-    return `bytes=${start}-${start + maxSpan - 1}`;
-  }
-  return `bytes=${start}-${requestedEnd}`;
+  return buildMediaRangeHeader(rawRange, preserveUnbounded, dataSaver, {
+    initialChunk: INITIAL_STREAM_CHUNK,
+    maxChunk: MAX_STREAM_CHUNK,
+    initialSaverChunk: INITIAL_STREAM_CHUNK_SAVER,
+    maxSaverChunk: MAX_STREAM_CHUNK_SAVER
+  });
 }
 
 function buildDownloadDisposition(rawName) {
@@ -611,6 +597,16 @@ function buildDownloadDisposition(rawName) {
   const withExt = /\.[a-z0-9]{2,5}$/i.test(cleaned) ? cleaned : `${cleaned}.mp4`;
   const ascii = withExt.replace(/[^\x20-\x7E]+/g, "_").replace(/"/g, "") || "MovieStreamBD-Video.mp4";
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(withExt)}`;
+}
+
+function parseRetryAfterMs(headers, fallbackMs = 1200) {
+  const raw = String(headers?.get?.("retry-after") || "").trim();
+  if (!raw) return fallbackMs;
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec > 0) return Math.min(12000, Math.max(400, sec * 1000));
+  const dt = Date.parse(raw);
+  if (Number.isFinite(dt)) return Math.min(12000, Math.max(400, dt - Date.now()));
+  return fallbackMs;
 }
 
 async function fetchMediaWithRetry(targetUrl, method, headers, clientAbortSignal, retries = 4, connectTimeoutMs = 15000) {
@@ -635,10 +631,13 @@ async function fetchMediaWithRetry(targetUrl, method, headers, clientAbortSignal
       });
       clearTimeout(timer);
       if ((upstream.status >= 500 || upstream.status === 429) && attempt < retries) {
+        const retryWait = upstream.status === 429
+          ? parseRetryAfterMs(upstream.headers, 1200 * (attempt + 1))
+          : Math.min(5000, 450 * (attempt + 1));
         try {
           await upstream.body?.cancel();
         } catch {}
-        await new Promise(r => setTimeout(r, 200 * (attempt + 1)));
+        await new Promise(r => setTimeout(r, retryWait));
         continue;
       }
       return upstream;
@@ -646,7 +645,7 @@ async function fetchMediaWithRetry(targetUrl, method, headers, clientAbortSignal
       clearTimeout(timer);
       lastError = err;
       if (clientAbortSignal?.aborted || attempt >= retries) throw err;
-      await new Promise(r => setTimeout(r, 200 * (attempt + 1)));
+      await new Promise(r => setTimeout(r, Math.min(5000, 450 * (attempt + 1))));
     }
   }
   throw lastError || new Error("Media upstream unavailable");
@@ -753,7 +752,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     if (isHlsSegment) {
       if (clientRange) headers.set("range", clientRange);
     } else if (clientRange) {
-      headers.set("range", buildBoundedRangeHeader(clientRange, false, dataSaver));
+      headers.set("range", buildBoundedRangeHeader(clientRange, forceDownload, dataSaver));
     } else if (!forceDownload) {
       headers.set("range", buildBoundedRangeHeader(null, false, dataSaver));
     }
@@ -885,7 +884,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     return res.end();
   }
 
-  if (!forceDownload || clientRange) {
+  if (!forceDownload) {
     const nodeStream = Readable.fromWeb(upstream.body);
     const cleanupStream = () => {
       if (!res.writableFinished) {
@@ -918,11 +917,15 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
 
   let bytesSent = 0;
   let currentUpstream = upstream;
-  let resumeAttempts = 0;
-  const MAX_RESUME_ATTEMPTS = 12;
+  let skipInitialBytes = 0;
+  let consecutiveFailures = 0;
+  let totalResumes = 0;
+  const MAX_CONSECUTIVE_FAILURES = 8;
+  const MAX_TOTAL_RESUMES = 80;
 
   while (!abortController.signal.aborted && !res.destroyed && !res.writableEnded) {
     let streamBroken = false;
+    let bytesInPass = 0;
     if (currentUpstream && currentUpstream.body) {
       let reader = null;
       try {
@@ -932,12 +935,22 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
           if (done) break;
           if (value && value.byteLength > 0) {
             let slice = value;
+            if (skipInitialBytes > 0) {
+              if (skipInitialBytes >= slice.byteLength) {
+                skipInitialBytes -= slice.byteLength;
+                continue;
+              }
+              slice = slice.subarray(skipInitialBytes);
+              skipInitialBytes = 0;
+            }
             if (expectedLength > 0 && bytesSent + slice.byteLength > expectedLength) {
               slice = slice.subarray(0, expectedLength - bytesSent);
             }
             if (slice.byteLength > 0) {
               await writeChunkWithBackpressure(res, slice, abortController.signal);
               bytesSent += slice.byteLength;
+              bytesInPass += slice.byteLength;
+              consecutiveFailures = 0;
             }
             if (expectedLength > 0 && bytesSent >= expectedLength) break;
           }
@@ -974,9 +987,14 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
       return res.end();
     }
 
-    resumeAttempts++;
-    if (resumeAttempts > MAX_RESUME_ATTEMPTS) {
-      console.error(`[cinepulse-media gave up after ${MAX_RESUME_ATTEMPTS} resume attempts at ${bytesSent}/${expectedLength}]`);
+    if (bytesInPass === 0) {
+      consecutiveFailures++;
+    } else {
+      consecutiveFailures = 1;
+    }
+    totalResumes++;
+    if (consecutiveFailures > MAX_CONSECUTIVE_FAILURES || totalResumes > MAX_TOTAL_RESUMES) {
+      console.error(`[cinepulse-media gave up after ${totalResumes} resumes (${consecutiveFailures} consecutive) at ${bytesSent}/${expectedLength}]`);
       return res.destroy();
     }
 
@@ -986,7 +1004,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     resumeHeaders.delete("if-range");
     resumeHeaders.set("range", `bytes=${nextByte}-${rangeEndStr}`);
 
-    const delayMs = Math.min(5000, 600 * resumeAttempts);
+    const delayMs = Math.min(8000, 650 * consecutiveFailures);
     await new Promise(r => setTimeout(r, delayMs));
     if (abortController.signal.aborted || res.destroyed || res.writableEnded) {
       return;
@@ -1002,6 +1020,10 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
         30000
       );
       if (!resumed.upstream.ok && resumed.upstream.status !== 206) {
+        if (resumed.upstream.status === 429) {
+          const waitMs = parseRetryAfterMs(resumed.upstream.headers, 2000);
+          await new Promise(r => setTimeout(r, waitMs));
+        }
         try {
           await resumed.upstream.body?.cancel();
         } catch {}
@@ -1009,11 +1031,19 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
       }
 
       const resumedRange = parseContentRangeInfo(resumed.upstream.headers.get("content-range"));
-      if (nextByte > 0 && (resumed.upstream.status !== 206 || !resumedRange || resumedRange.start !== nextByte)) {
-        try {
-          await resumed.upstream.body?.cancel();
-        } catch {}
-        return res.destroy();
+      if (nextByte > 0) {
+        if (resumed.upstream.status === 206 && resumedRange && resumedRange.start <= nextByte && resumedRange.end >= nextByte) {
+          skipInitialBytes = nextByte - resumedRange.start;
+        } else if (resumed.upstream.status === 200) {
+          skipInitialBytes = nextByte;
+        } else {
+          try {
+            await resumed.upstream.body?.cancel();
+          } catch {}
+          continue;
+        }
+      } else {
+        skipInitialBytes = 0;
       }
 
       currentUpstream = resumed.upstream;
@@ -1715,17 +1745,18 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     const incomingUrl = new URL(req.originalUrl, getBaseUrl(req));
     const query = new URLSearchParams(incomingUrl.search);
     const reqPath = String(query.get("path") || "");
+    const customFilename = String(query.get("filename") || query.get("title") || "");
     const rawStreamPayload = isMlbdPath(reqPath)
       ? await getMlbdStream({ path: reqPath, se: query.get("se") || 0, ep: query.get("ep") || 1 })
       : await handleMovieBoxRoute("stream", query);
     const streamPayload = await probeAndRankStreamPayload(rawStreamPayload);
     const sources = Array.isArray(streamPayload?.sources) ? streamPayload.sources : [];
-    const best = sources.find(s => s?.url && !/\.m3u8(?:$|[?#])/i.test(s.url)) || sources[0];
+    const best = sources.find(s => s?.url && !/\.m3u8(?:$|[?#])/i.test(s.url) && s?.type !== "embed" && s?.format !== "embed") || sources[0];
     if (!best?.url) {
       return res.status(404).json({ ok: false, error: "No downloadable MP4 source found" });
     }
     const directCandidate = String(best.directUrl || (best.directPlayback ? best.url : "") || "").trim();
-    if (best.directPlayback && /^https?:\/\//i.test(directCandidate) && !isKnownProtectedMediaHost(directCandidate)) {
+    if (best.directAttachment === true && /^https?:\/\//i.test(directCandidate) && !isKnownProtectedMediaHost(directCandidate)) {
       res.setHeader("Referrer-Policy", "no-referrer");
       res.setHeader("Cache-Control", "no-store");
       return res.redirect(302, directCandidate);
@@ -1738,7 +1769,8 @@ app.get("/api/movie-api/download-file", async (req, res) => {
         res,
         `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`,
         { "x-api-key": process.env.CINEPULSE_API_KEY },
-        true
+        true,
+        customFilename
       );
     }
     const token = parsed.searchParams.get("mb") || parsed.searchParams.get("t");
@@ -1746,13 +1778,8 @@ app.get("/api/movie-api/download-file", async (req, res) => {
     if (!targetUrl) {
       return res.status(404).json({ ok: false, error: "Download token unavailable" });
     }
-    if (!isKnownProtectedMediaHost(targetUrl) && best.directPlayback !== false) {
-      res.setHeader("Referrer-Policy", "no-referrer");
-      res.setHeader("Cache-Control", "no-store");
-      return res.redirect(302, targetUrl);
-    }
     const referer = isMlbdPath(reqPath) ? getActiveMlbdReferer() : MOVIEBOX_PLAYER_REFERER;
-    return await proxyMediaStream(req, res, targetUrl, { Referer: referer }, true);
+    return await proxyMediaStream(req, res, targetUrl, { Referer: referer }, true, customFilename);
   } catch (error) {
     return res.status(502).json({ ok: false, error: error?.message || "Download failed" });
   }
@@ -1829,7 +1856,7 @@ async function probeSingleSourceSpeed(probe) {
     return cached;
   }
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 1100);
+  const timer = setTimeout(() => ac.abort(), 2400);
   const t0 = performance.now();
   const canTryDirectNoReferer = !probe.isPlaylist && !isKnownProtectedMediaHost(probe.targetUrl);
   try {
@@ -1848,7 +1875,7 @@ async function probeSingleSourceSpeed(probe) {
           headers: {
             "User-Agent": MOVIEBOX_UA,
             Accept: "*/*",
-            Range: "bytes=0-255"
+            Range: "bytes=0-0"
           },
           redirect: "follow",
           signal: ac.signal
@@ -1857,6 +1884,9 @@ async function probeSingleSourceSpeed(probe) {
 
     const [up, directUp] = await Promise.all([mainFetch, directFetch]);
     const ttfbMs = Math.max(1, Math.round(performance.now() - t0));
+    const upRange = parseContentRangeInfo(up.headers.get("content-range"));
+    const mainLength = upRange?.total || Number(up.headers.get("content-length") || 0) || 0;
+    const mainAttachment = /\battachment\b/i.test(String(up.headers.get("content-disposition") || ""));
     let bytes = 0;
     if (up.ok || up.status === 206) {
       const reader = up.body?.getReader?.();
@@ -1871,13 +1901,19 @@ async function probeSingleSourceSpeed(probe) {
       try { await up.body?.cancel(); } catch {}
     }
 
-    let directCheck = { directOk: false, directCors: false };
+    let directCheck = { directOk: false, directCors: false, directAttachment: false, contentLength: mainLength };
     if (canTryDirectNoReferer && directUp) {
       directCheck = isDirectMediaResponseSafe({
         ok: directUp.ok,
         status: directUp.status,
         headers: directUp.headers
       });
+      if (!directCheck.contentLength && mainLength > 0) {
+        directCheck.contentLength = mainLength;
+      }
+      if (!directCheck.directAttachment && mainAttachment) {
+        directCheck.directAttachment = true;
+      }
       try { await directUp.body?.cancel(); } catch {}
     }
 
@@ -1890,6 +1926,8 @@ async function probeSingleSourceSpeed(probe) {
       bps,
       directOk: directCheck.directOk,
       directCors: directCheck.directCors,
+      directAttachment: Boolean(directCheck.directAttachment),
+      contentLength: directCheck.contentLength || mainLength || 0,
       checkedAt: Date.now()
     };
     if (cdnSpeedCache.size >= 200) {
@@ -1899,7 +1937,7 @@ async function probeSingleSourceSpeed(probe) {
     cdnSpeedCache.set(cacheKey, result);
     return result;
   } catch {
-    const failRes = { ok: false, status: 0, latencyMs: 1100, bps: 0, directOk: false, directCors: false, checkedAt: Date.now() };
+    const failRes = { ok: false, status: 0, latencyMs: 2400, bps: 0, directOk: false, directCors: false, directAttachment: false, contentLength: 0, checkedAt: Date.now() };
     cdnSpeedCache.set(cacheKey, failRes);
     return failRes;
   } finally {
@@ -1924,7 +1962,7 @@ async function probeAndRankStreamPayload(payload) {
   for (const item of probedTargets) {
     if (!item.probe) continue;
     const ck = `${item.probe.hostKey}:${item.probe.isPlaylist ? "hls" : "mp4"}`;
-    if (!uniqueCacheKeys.has(ck) && uniqueCacheKeys.size < 5) {
+    if (!uniqueCacheKeys.has(ck) && uniqueCacheKeys.size < 6) {
       uniqueCacheKeys.set(ck, item.probe);
     }
   }
@@ -1944,7 +1982,7 @@ async function probeAndRankStreamPayload(payload) {
     if (isEmbed) {
       return {
         idx,
-        totalScore: -2000 - idx,
+        totalScore: -20000 - idx,
         source: {
           ...src,
           serverOk: true,
@@ -1955,19 +1993,24 @@ async function probeAndRankStreamPayload(payload) {
     const ck = probe ? `${probe.hostKey}:${probe.isPlaylist ? "hls" : "mp4"}` : "";
     const stats = ck ? probeResults.get(ck) : null;
     const directStats = stats && typeof stats.directOk === "boolean"
-      ? { directOk: stats.directOk, directCors: stats.directCors }
+      ? {
+          directOk: stats.directOk,
+          directCors: stats.directCors,
+          directAttachment: Boolean(stats.directAttachment),
+          contentLength: Number(stats.contentLength || 0)
+        }
       : null;
     const deliveredSrc = applyDirectSourceMetadata(src, probe?.targetUrl || src?.directUrl || "", directStats);
     const serverOk = stats ? Boolean(stats.ok) : true;
     const latencyMs = stats ? stats.latencyMs : 500;
     const bps = stats ? stats.bps : 0;
     const isHls = /\.m3u8(?:$|[?#])/i.test(String(deliveredSrc?.url || "")) || /hls/i.test(String(deliveredSrc?.format || ""));
-    const fastBonus = serverOk ? Math.max(0, 1000 - latencyMs) + Math.min(800, Math.round(bps / 15000)) : -5000;
+    const fastBonus = serverOk ? Math.max(0, 2000 - latencyMs) + Math.min(800, Math.round(bps / 15000)) : -100000;
     const directBonus = deliveredSrc?.directPlayback && serverOk ? 250 : 0;
     const qualScore = qualityRank(deliveredSrc?.quality) || (isHls ? 720 : 480);
-    // Keep fast servers on top; among fast servers (<450ms), favor crisp quality & adaptive HLS
-    const speedTier = !serverOk ? 0 : latencyMs <= 160 ? 3 : latencyMs <= 380 ? 2 : latencyMs <= 750 ? 1 : 0;
-    const totalScore = speedTier * 10000 + fastBonus + directBonus + (speedTier >= 1 ? qualScore * 2 : 0);
+    // Keep healthy fast servers strictly on top; among fast servers, favor crisp quality & direct access
+    const speedTier = !serverOk ? 0 : latencyMs <= 220 ? 4 : latencyMs <= 450 ? 3 : latencyMs <= 900 ? 2 : 1;
+    const totalScore = speedTier * 10000 + fastBonus + directBonus + (serverOk ? qualScore * 2 : 0);
     return {
       idx,
       totalScore,
