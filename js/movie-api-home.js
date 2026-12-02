@@ -2042,7 +2042,13 @@
       const incoming = (Array.isArray(d?.items) ? d.items : []).filter(x => x && !isNigerian(x));
       const merged = dedupeList([...existingItems, ...incoming]);
       const items = sortNewestFirst(merged);
-      const hasMore = Boolean(d?.hasMore || (d?.maxPage && appendPage < Number(d.maxPage)) || incoming.length >= 18);
+      const newlyAdded = merged.length - existingItems.length;
+      const explicitHasMore = typeof d?.hasMore === "boolean" ? d.hasMore : null;
+      const hasMore = newlyAdded > 0 && (
+        explicitHasMore !== null
+          ? explicitHasMore
+          : Boolean((d?.maxPage && appendPage < Number(d.maxPage)) || incoming.length >= 18)
+      );
       if (appendPage === 1 && items.length) {
         writeTabCache(tabKey, items, hasMore);
       }

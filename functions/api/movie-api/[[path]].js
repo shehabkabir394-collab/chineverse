@@ -12,6 +12,7 @@ import {
   getMlbdCatalog,
   getMlbdCategories,
   getMlbdDetails,
+  getMlbdFilteredCatalog,
   getMlbdHomeFeed,
   getMlbdStream,
   isMlbdDirectPlaybackAvailable,
@@ -21,12 +22,17 @@ import {
 import { handleMockMovieApi } from "../../../mock-catalog.js";
 import { isKnownProtectedMediaHost } from "../../../lib/media-delivery.js";
 import {
+  CATALOG_PAGE_SIZE,
   isBdOrIndiaContent,
   isFilipinoOrPinoyContent,
+  isGlobalChartRankingList,
   isMusicOrClipSubject,
   isNigerianContent,
+  isPlaceholderTotalCount,
   isUpcomingUnreleased,
-  normalizeCatalogTitleKey
+  normalizeCatalogTitleKey,
+  paginateCatalogItems,
+  resolveRankingCategoryPath
 } from "../../../lib/catalog-rules.js";
 
 const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
@@ -409,10 +415,129 @@ export async function onRequest({ request, env, params }) {
       }
       return json({
         ok: true,
-        items: merged,
+        items: merged.slice(0, CATALOG_PAGE_SIZE),
+        page,
+        perPage: CATALOG_PAGE_SIZE,
         totalCount: merged.length,
+        totalPages: Boolean(mbRes.value?.hasMore || mlbdRes.value?.hasMore) ? page + 1 : page,
+        maxPage: Boolean(mbRes.value?.hasMore || mlbdRes.value?.hasMore) ? page + 1 : page,
         hasMore: Boolean(mbRes.value?.hasMore || mlbdRes.value?.hasMore)
       }, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
+    }
+
+    if (legacy === "ranking") {
+      const rList = String(query.get("list") || "top").trim().toLowerCase();
+      const rSource = String(query.get("source") || "all").trim().toLowerCase() || "all";
+      const rPage = Math.max(1, Math.min(400, Math.floor(Number(query.get("page")) || 1)));
+      const catPath = resolveRankingCategoryPath(rList);
+      const mbQuery = new URLSearchParams(query);
+      mbQuery.set("page", String(rPage));
+      mbQuery.set("list", rList);
+      if (!isGlobalChartRankingList(rList)) {
+        mbQuery.set("category", catPath);
+        if (!mbQuery.get("sort")) mbQuery.set("sort", "Hottest");
+      }
+      const [mbRank, mlRank] = await Promise.allSettled([
+        rSource === "movielinkbd"
+          ? Promise.resolve(null)
+          : handleMovieBoxRoute(isGlobalChartRankingList(rList) ? "ranking" : "catalog", mbQuery),
+        rSource === "moviebox"
+          ? Promise.resolve(null)
+          : getMlbdCatalog({ path: catPath, page: rPage })
+      ]);
+      const mbPayload = mbRank.status === "fulfilled" ? mbRank.value : null;
+      const mlPayload = mlRank.status === "fulfilled" ? mlRank.value : null;
+      const mbItems = Array.isArray(mbPayload?.items) ? mbPayload.items : [];
+      const mlItems = Array.isArray(mlPayload?.items) ? mlPayload.items : [];
+      const interleaved = [];
+      const maxLen = Math.max(mlItems.length, mbItems.length);
+      for (let i = 0; i < maxLen; i++) {
+        if (mlItems[i]) interleaved.push(mlItems[i]);
+        if (mbItems[i]) interleaved.push(mbItems[i]);
+      }
+      const seen = new Set();
+      const merged = [];
+      for (const item of interleaved) {
+        if (!item || isNigerianContent(item) || isMusicOrClipSubject(item)) continue;
+        const kind = item?.isSeries ? "s" : "m";
+        const titleKey = normalizeCatalogTitleKey(item?.title || "", { preserveSeason: true });
+        const key = (titleKey.length >= 3 ? `${kind}:${titleKey}` : "") || item?.path || String(item?.title || "").trim().toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        merged.push(item);
+      }
+      const slice = merged.slice(0, CATALOG_PAGE_SIZE);
+      const mbPages = Math.max(1, Number(mbPayload?.totalPages || mbPayload?.maxPage || 1));
+      const mlPages = Math.max(1, Number(mlPayload?.maxPage || mlPayload?.totalPages || 1));
+      const upstreamHasMore = slice.length > 0 && Boolean(mbPayload?.hasMore || mlPayload?.hasMore || rPage < Math.max(mbPages, mlPages));
+      const totalPages = slice.length > 0 ? Math.max(rPage, mbPages, mlPages, upstreamHasMore ? rPage + 1 : rPage) : rPage;
+      return json({
+        ok: true,
+        list: rList,
+        source: rSource,
+        page: rPage,
+        perPage: CATALOG_PAGE_SIZE,
+        total: slice.length,
+        totalCount: slice.length + (upstreamHasMore ? CATALOG_PAGE_SIZE : 0),
+        totalPages,
+        maxPage: totalPages,
+        hasMore: upstreamHasMore,
+        items: slice
+      }, 200, slice.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+    }
+
+    if (legacy === "filter") {
+      const fSource = String(query.get("source") || "all").trim().toLowerCase() || "all";
+      const fCat = String(query.get("cat") || "").trim();
+      const fGenre = String(query.get("genre") || "").trim();
+      const fCountry = String(query.get("country") || "").trim();
+      const fYear = String(query.get("year") || "").trim();
+      const fSort = String(query.get("sort") || "").trim();
+      const fPage = Math.max(1, Math.min(400, Math.floor(Number(query.get("page")) || 1)));
+      if (fSource === "movielinkbd") {
+        const mlFiltered = await getMlbdFilteredCatalog({ cat: fCat, genre: fGenre, country: fCountry, year: fYear, sort: fSort, page: fPage });
+        return json(mlFiltered, 200, mlFiltered?.items?.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+      }
+      const [mbRes, mlRes] = await Promise.allSettled([
+        handleMovieBoxRoute("filter", query),
+        fSource === "moviebox"
+          ? Promise.resolve({ ok: true, items: [], hasMore: false })
+          : getMlbdFilteredCatalog({ cat: fCat, genre: fGenre, country: fCountry, year: fYear, sort: fSort, page: fPage })
+      ]);
+      const mbVal = mbRes.status === "fulfilled" && mbRes.value?.ok ? mbRes.value : { items: [], hasMore: false };
+      const mlVal = mlRes.status === "fulfilled" && mlRes.value?.ok ? mlRes.value : { items: [], hasMore: false };
+      const mbItems = Array.isArray(mbVal.items) ? mbVal.items : [];
+      const mlItems = Array.isArray(mlVal.items) ? mlVal.items : [];
+      const seen = new Set();
+      const merged = [];
+      const maxLen = Math.max(mlItems.length, mbItems.length);
+      for (let i = 0; i < maxLen; i++) {
+        for (const item of [mlItems[i], mbItems[i]]) {
+          if (!item || isNigerianContent(item) || isMusicOrClipSubject(item)) continue;
+          const kind = item?.isSeries ? "s" : "m";
+          const titleKey = normalizeCatalogTitleKey(item?.title || "", { preserveSeason: true });
+          const key = (titleKey.length >= 3 ? `${kind}:${titleKey}` : "") || item?.path || String(item?.title || "").trim().toLowerCase();
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          merged.push(item);
+        }
+      }
+      const slice = merged.slice(0, CATALOG_PAGE_SIZE);
+      const mbMax = Math.max(1, Number(mbVal.totalPages || mbVal.maxPage || 1));
+      const mlMax = Math.max(1, Number(mlVal.totalPages || mlVal.maxPage || 1));
+      const hasMore = slice.length > 0 && Boolean(mbVal.hasMore || mlVal.hasMore || fPage < Math.max(mbMax, mlMax));
+      const totalPages = slice.length > 0 ? Math.max(fPage, isPlaceholderTotalCount(mbMax * 30) ? mlMax : mbMax, mlMax, hasMore ? fPage + 1 : fPage) : fPage;
+      return json({
+        ok: true,
+        source: fSource,
+        page: fPage,
+        perPage: CATALOG_PAGE_SIZE,
+        totalCount: slice.length,
+        totalPages,
+        maxPage: totalPages,
+        hasMore,
+        items: slice
+      }, 200, slice.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
     }
 
     if (legacy === "catalog") {
@@ -442,7 +567,7 @@ export async function onRequest({ request, env, params }) {
             }
           } catch {}
         }
-        return json({ ok: true, items: [], maxPage: 1, page }, 200, "no-store");
+        return json({ ok: true, items: [], maxPage: 1, page, hasMore: false }, 200, "no-store");
       }
       const [mbRes, mlbdRes] = await Promise.allSettled([
         reqSource === "movielinkbd" ? Promise.resolve({ ok: true, items: [] }) : handleMovieBoxRoute("catalog", query),
@@ -464,15 +589,23 @@ export async function onRequest({ request, env, params }) {
       }
       const normCat = catPath.toLowerCase().replace(/\/+$/, "") || "/";
       const preserveOrder = normCat === "/mostwatch/7d" || normCat === "/mostwatch" || normCat === "/popular" || normCat === "/top10" || normCat === "/top-rated";
+      const paged = paginateCatalogItems(preserveOrder ? merged : sortByReleaseNewest(merged), 1, CATALOG_PAGE_SIZE, {
+        upstreamHasMore: merged.length > 0 && Boolean(mbPayload?.hasMore || (mlbdRes.status === "fulfilled" && mlbdRes.value?.hasMore)),
+        estimatedTotalCount: Math.max(
+          merged.length,
+          (Math.max(Number(mbPayload?.maxPage || 1), Number(mlbdRes.status === "fulfilled" ? mlbdRes.value?.maxPage || 1 : 1))) * CATALOG_PAGE_SIZE
+        )
+      });
       return json({
         ...mbPayload,
         ok: true,
-        items: preserveOrder ? merged : sortByReleaseNewest(merged),
-        maxPage: Math.max(
-          Number(mbPayload?.maxPage || 1),
-          Number(mlbdRes.status === "fulfilled" ? mlbdRes.value?.maxPage || 1 : 1)
-        )
-      }, 200, merged.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+        items: paged.items,
+        page,
+        perPage: CATALOG_PAGE_SIZE,
+        totalPages: Math.max(page, paged.totalPages),
+        maxPage: Math.max(page, paged.maxPage),
+        hasMore: paged.items.length > 0 && Boolean(mbPayload?.hasMore || (mlbdRes.status === "fulfilled" && mlbdRes.value?.hasMore))
+      }, 200, paged.items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
     }
 
     const payload = await handleMovieBoxRoute(legacy, query);

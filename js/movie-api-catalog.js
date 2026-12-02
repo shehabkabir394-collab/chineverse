@@ -34,7 +34,7 @@
  const readLocal=(k,ttl)=>{try{const r=JSON.parse(localStorage.getItem(k)||"null");if(r&&r.ts&&Date.now()-r.ts<ttl)return r.val;}catch{}return null;};
  const writeLocal=(k,val)=>{try{localStorage.setItem(k,JSON.stringify({ts:Date.now(),val}));}catch{}};
  const readCatalogCache=key=>{try{const m=JSON.parse(localStorage.getItem(CATALOG_CACHE_KEY)||"{}");const e=m[key];if(e&&e.ts&&Date.now()-e.ts<CATALOG_TTL&&Array.isArray(e.items))return e;}catch{}return null;};
- const writeCatalogCache=(key,payload)=>{if(!payload||!Array.isArray(payload.items)||!payload.items.length)return;try{const m=JSON.parse(localStorage.getItem(CATALOG_CACHE_KEY)||"{}");delete m[key];const perPage=Math.max(1,Math.min(pageSize,Number(payload.perPage||payload.pageSize)||pageSize));m[key]={ts:Date.now(),items:payload.items.slice(0,perPage),perPage,pageSize:perPage,totalCount:Number(payload.totalCount||payload.totalItems||0),totalItems:Number(payload.totalItems||payload.totalCount||0),totalPages:Number(payload.totalPages||payload.maxPage||1),maxPage:Number(payload.maxPage||payload.totalPages||1),isExactTotal:Boolean(payload.isExactTotal),hasMore:Boolean(payload.hasMore)};const keys=Object.keys(m);while(keys.length>10)delete m[keys.shift()];localStorage.setItem(CATALOG_CACHE_KEY,JSON.stringify(m));}catch{}};
+ const writeCatalogCache=(key,payload)=>{if(!payload||!Array.isArray(payload.items)||!payload.items.length)return;try{const m=JSON.parse(localStorage.getItem(CATALOG_CACHE_KEY)||"{}");delete m[key];const perPage=Math.max(1,Math.min(pageSize,Number(payload.perPage||payload.pageSize)||pageSize));const rawTotal=Number(payload.totalCount||payload.totalItems||0);const safeTotal=rawTotal>0&&rawTotal<900000?rawTotal:0;m[key]={ts:Date.now(),items:payload.items.slice(0,perPage),perPage,pageSize:perPage,totalCount:safeTotal,totalItems:safeTotal,totalPages:Number(payload.totalPages||payload.maxPage||1),maxPage:Number(payload.maxPage||payload.totalPages||1),isExactTotal:Boolean(payload.isExactTotal),hasMore:Boolean(payload.hasMore)};const keys=Object.keys(m);while(keys.length>10)delete m[keys.shift()];localStorage.setItem(CATALOG_CACHE_KEY,JSON.stringify(m));}catch{}};
  const isNigerian=(item,sectionTitle="")=>{
   const sec=String(sectionTitle||"").trim();
   if(sec&&/\b(?:nollywood|must-watch\s*black\s*shows?|black\s*cinema|black\s*shows?|nigeria|nigerian|ghana)\b|bet\+/i.test(sec))return true;
@@ -424,10 +424,15 @@
   const effectivePageSize=apiCatalogMode
    ? Math.max(1,Math.min(pageSize,Number(apiMeta?.perPage||apiMeta?.pageSize)||pageSize))
    : pageSize;
-  const apiTotalCount=Math.max(0,Number(apiMeta?.totalCount||apiMeta?.totalItems||0));
-  const pages=apiCatalogMode
+  const rawApiTotal=Math.max(0,Number(apiMeta?.totalCount||apiMeta?.totalItems||0));
+  const apiTotalCount=rawApiTotal>0&&rawApiTotal<900000?rawApiTotal:0;
+  let pages=apiCatalogMode
    ? Math.max(1,Number(apiMeta?.maxPage||apiMeta?.totalPages||apiMeta?.pages)||(apiTotalCount>0?Math.ceil(apiTotalCount/effectivePageSize):1))
    : Math.max(1,Math.ceil(filtered.length/effectivePageSize));
+  if(apiCatalogMode){
+   if(apiMeta?.hasMore===true&&pages<=page)pages=page+1;
+   else if(apiMeta?.hasMore===false&&filtered.length>0&&pages>page)pages=page;
+  }
   const safePage=Math.max(1,Math.min(page,pages));
   const start=(safePage-1)*effectivePageSize;
   const items=apiCatalogMode
@@ -465,7 +470,7 @@
    html+='<a class="btn '+(n===safePage?"primary":"ghost")+'" href="'+esc(link({page:n}))+'">'+n+'</a>';
    previous=n;
   });
-  if(safePage<pages)html+='<a class="btn ghost" href="'+esc(link({page:safePage+1}))+'">Next ›</a>';
+  if(safePage<pages&&(!apiCatalogMode||apiMeta?.hasMore!==false))html+='<a class="btn ghost" href="'+esc(link({page:safePage+1}))+'">Next ›</a>';
   pager.innerHTML=html;
  }
  function setAllCatsOpen(open){
@@ -625,6 +630,8 @@
      if(key&&!unique.has(key))unique.set(key,{...item,_sections:[],_sources:["search"],_hindiCatalog:isHindiDubbed(item)});
     });
     all=[...unique.values()];
+    apiCatalogMode=true;
+    apiMeta=payload;
     apiSearchQuery=norm(q);
     if(!all.length)status.textContent="No matching movies or dramas found.";
    }else if(rankingParam){

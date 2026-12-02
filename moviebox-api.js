@@ -1,4 +1,5 @@
 import {
+  CATALOG_PAGE_SIZE,
   isNigerianContent,
   isBdOrIndiaContent,
   isFilipinoOrPinoyContent,
@@ -9,7 +10,12 @@ import {
   splitSearchTitleVariants,
   expandSearchQueryVariants,
   scoreSearchMatch,
-  collectTitleSuggestions
+  collectTitleSuggestions,
+  isGlobalChartRankingList,
+  isPlaceholderTotalCount,
+  resolveRankingCategoryPath,
+  countBatchUnseenItems,
+  paginateCatalogItems
 } from "./lib/catalog-rules.js";
 import { curlHttpRequest, isCurlPreferredForHost, markCurlPreferredForHost } from "./lib/http-transport.js";
 import { isDirectPublicImageCdn } from "./lib/media-delivery.js";
@@ -1348,6 +1354,97 @@ export async function getHomeFeed() {
   return result;
 }
 
+const mbTrendingPools = new Map();
+
+async function buildPaginatedMovieBoxTrending(page = 1, perPage = 24) {
+  const safePage = Math.max(1, Math.floor(Number(page) || 1));
+  const safePerPage = Math.min(60, Math.max(1, Math.floor(Number(perPage) || 24)));
+  const now = Date.now();
+  let pool = mbTrendingPools.get("global");
+  if (!pool || now - pool.createdAt > 180000) {
+    pool = {
+      createdAt: now,
+      items: [],
+      seenKeys: new Set(),
+      fetchedUpstreamPage: 0,
+      exhausted: false,
+      inFlight: null
+    };
+    mbTrendingPools.set("global", pool);
+  }
+
+  const runInPool = async fn => {
+    while (pool.inFlight) {
+      await pool.inFlight.catch(() => null);
+    }
+    const p = fn();
+    pool.inFlight = p;
+    try {
+      return await p;
+    } finally {
+      if (pool.inFlight === p) pool.inFlight = null;
+    }
+  };
+
+  const targetCount = safePage * safePerPage;
+  await runInPool(async () => {
+    let steps = 0;
+    while (pool.items.length < targetCount && !pool.exhausted && steps < 6) {
+      const nextUp = pool.fetchedUpstreamPage + 1;
+      const j = await mbFetch(
+        `${MOVIEBOX_API}/wefeed-h5api-bff/subject/trending?page=${nextUp}&perPage=28`,
+        {},
+        180000
+      );
+      pool.fetchedUpstreamPage = nextUp;
+      const batch = indexList(j?.data?.subjectList).filter(x => x && x.hasResource !== false);
+      const { validCount, isDuplicatePage } = countBatchUnseenItems(
+        pool.seenKeys,
+        batch,
+        it => String(it?.subjectId || it?.path || "").trim()
+      );
+      if (validCount === 0 || isDuplicatePage) {
+        pool.exhausted = true;
+        break;
+      }
+      for (const it of batch) {
+        const k = String(it?.subjectId || it?.path || "").trim();
+        if (!k || pool.seenKeys.has(k)) continue;
+        pool.seenKeys.add(k);
+        pool.items.push(it);
+      }
+      if (j?.data?.pager?.hasMore === false) {
+        pool.exhausted = true;
+        break;
+      }
+      steps++;
+    }
+  });
+
+  const paged = paginateCatalogItems(pool.items, safePage, safePerPage, {
+    upstreamHasMore: !pool.exhausted,
+    estimatedTotalCount: pool.exhausted ? pool.items.length : Math.max(pool.items.length + safePerPage, safePage * safePerPage + safePerPage)
+  });
+
+  return {
+    ok: true,
+    items: paged.items,
+    page: paged.page,
+    perPage: paged.perPage,
+    totalCount: paged.totalCount,
+    totalPages: paged.totalPages,
+    maxPage: paged.maxPage,
+    hasMore: paged.hasMore,
+    pager: {
+      page: String(paged.page),
+      perPage: paged.perPage,
+      totalCount: paged.totalCount,
+      totalPages: paged.totalPages,
+      hasMore: paged.hasMore
+    }
+  };
+}
+
 export async function handleMovieBoxRoute(legacy, query) {
   switch (legacy) {
     case "home":
@@ -1358,32 +1455,48 @@ export async function handleMovieBoxRoute(legacy, query) {
 
     case "trending": {
       const page = Math.max(1, Number(query.get("page") || 1));
-      const perPage = Math.min(28, Math.max(1, Number(query.get("perPage") || 24)));
-      const j = await mbFetch(
-        `${MOVIEBOX_API}/wefeed-h5api-bff/subject/trending?page=${page}&perPage=${perPage}`,
-        {},
-        180000
-      );
-      const items = sortByReleaseNewest(indexList(j?.data?.subjectList));
-      return {
-        ok: true,
-        items,
-        pager: j?.data?.pager || {},
-        totalPages: Number(j?.data?.pager?.totalCount ? Math.ceil(j.data.pager.totalCount / perPage) : 5)
-      };
+      const perPage = Math.min(60, Math.max(1, Number(query.get("perPage") || 24)));
+      return await buildPaginatedMovieBoxTrending(page, perPage);
     }
 
     case "ranking": {
       const page = Math.max(1, Number(query.get("page") || 1));
-      const perPage = Math.min(24, Math.max(1, Number(query.get("perPage") || 20)));
-      const id = String(query.get("id") || "872031290915189720");
+      const perPage = Math.min(30, Math.max(1, Number(query.get("perPage") || 24)));
+      const rList = String(query.get("list") || "top").trim().toLowerCase();
+      const explicitId = String(query.get("id") || "").trim();
+      if (!explicitId && query.get("list") && !isGlobalChartRankingList(rList)) {
+        const catPath = resolveRankingCategoryPath(rList);
+        const rankQ = new URLSearchParams(query);
+        rankQ.set("category", catPath);
+        rankQ.set("page", String(page));
+        if (!rankQ.get("sort")) rankQ.set("sort", "Hottest");
+        const catRes = await handleMovieBoxRoute("catalog", rankQ);
+        return { ...catRes, list: rList };
+      }
+      const id = explicitId || "872031290915189720";
       const j = await mbFetch(
-        `${MOVIEBOX_API}/wefeed-h5api-bff/ranking-list/content?id=${encodeURIComponent(id)}&page=${page}&perPage=${perPage}`,
+        `${MOVIEBOX_API}/wefeed-h5api-bff/ranking-list/content?id=${encodeURIComponent(id)}&page=${page}&perPage=${Math.min(24, perPage)}`,
         {},
         180000
       );
       const items = indexList(j?.data?.subjectList);
-      return { ok: true, title: j?.data?.title || "Top Charts", items, pager: j?.data?.pager || {} };
+      const rawTotal = Number(j?.data?.pager?.totalCount || 0);
+      const validTotal = isPlaceholderTotalCount(rawTotal) ? 0 : rawTotal;
+      const hasMore = items.length > 0 && Boolean(j?.data?.pager?.hasMore);
+      const totalPages = validTotal > 0 ? Math.max(1, Math.ceil(validTotal / perPage)) : (hasMore ? page + 1 : page);
+      return {
+        ok: true,
+        list: rList,
+        title: j?.data?.title || "Top Charts",
+        items,
+        page,
+        perPage,
+        totalCount: validTotal || items.length,
+        totalPages,
+        maxPage: totalPages,
+        hasMore,
+        pager: j?.data?.pager || {}
+      };
     }
 
     case "search": {
@@ -1426,7 +1539,7 @@ export async function handleMovieBoxRoute(legacy, query) {
           { body: { page, perPage: 24, channelId: 1, genre: "Erotic", sort: "Latest" }, extra: { isAdult: true } },
           { body: { page, perPage: 24, channelId: 1, genre: "Hot", sort: "Latest" }, extra: { isAdult: true } },
           { body: { page, perPage: 20, channelId: 2, genre: "Adult", sort: "Latest" }, extra: { isAdult: true } },
-          { body: { page: 1, perPage: 16, channelId: 1, genre: "18+", sort: "Hottest" }, extra: { isAdult: true } }
+          { body: { page, perPage: 16, channelId: 1, genre: "18+", sort: "Hottest" }, extra: { isAdult: true } }
         );
         searchTerms.add("erotic");
         searchTerms.add("adult");
@@ -1569,7 +1682,7 @@ export async function handleMovieBoxRoute(legacy, query) {
       if (platformMatch && !(safeMode && /vivamax/i.test(platformMatch[1]))) {
         const pName = mapPlatformName(platformMatch[1]);
         tasks.push(
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/platform/play-list?page=1&perPage=6&platform=${encodeURIComponent(pName)}`, {}, 180000)
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/platform/play-list?page=${page}&perPage=6&platform=${encodeURIComponent(pName)}`, {}, 180000)
             .then(r => {
               const months = Array.isArray(r?.data?.monthList) ? r.data.monthList : [];
               return { kind: "filter", items: indexList(months.flatMap(m => Array.isArray(m.subjects) ? m.subjects : []), { platform: pName }) };
@@ -1577,7 +1690,7 @@ export async function handleMovieBoxRoute(legacy, query) {
         );
       } else if (isAdultIntent && !safeMode) {
         tasks.push(
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/platform/play-list?page=1&perPage=6&platform=Vivamax`, {}, 180000)
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/platform/play-list?page=${page}&perPage=6&platform=Vivamax`, {}, 180000)
             .then(r => {
               const months = Array.isArray(r?.data?.monthList) ? r.data.monthList : [];
               return { kind: "filter", items: indexList(months.flatMap(m => Array.isArray(m.subjects) ? m.subjects : []), { platform: "Vivamax", isAdult: true }) };
@@ -1607,8 +1720,8 @@ export async function handleMovieBoxRoute(legacy, query) {
         }
       }
 
-      // If user typed 2-3 chars/words and direct search has few results, resolve top autocomplete suggestion word via Bearer search
-      if (suggestTerms.length && uniq.size < 6 && keyword.length >= 2) {
+      // If user typed 2-3 chars/words on page 1 and direct search has few results, resolve top autocomplete suggestion word via Bearer search
+      if (page === 1 && suggestTerms.length && uniq.size < 6 && keyword.length >= 2) {
         const extraSuggestSearches = suggestTerms
           .filter(w => w.toLowerCase() !== lower && !searchTerms.has(w))
           .slice(0, 2);
@@ -1630,13 +1743,15 @@ export async function handleMovieBoxRoute(legacy, query) {
         }
       }
 
-      // Warm local index only if results are still sparse (< 6)
-      if (uniq.size < 6) {
-        await warmSubjectIndexIfNeeded();
-      }
-      for (const item of subjectIndex.values()) {
-        if (isNigerianContent(item)) continue;
-        addCandidate(item, 0, { fromFilterIntent: false, fromDirectSearch: false });
+      // Only blend local subjectIndex on page 1 so page 2+ never repeats cached page 1 hits
+      if (page === 1) {
+        if (uniq.size < 6) {
+          await warmSubjectIndexIfNeeded();
+        }
+        for (const item of subjectIndex.values()) {
+          if (isNigerianContent(item)) continue;
+          addCandidate(item, 0, { fromFilterIntent: false, fromDirectSearch: false });
+        }
       }
 
       const list = [...uniq.values()]
@@ -1749,7 +1864,15 @@ export async function handleMovieBoxRoute(legacy, query) {
     case "catalog":
     case "filter": {
       const page = Math.max(1, Number(query.get("page") || 1));
-      const cat = String(query.get("category") || query.get("path") || "");
+      const rawCat = String(query.get("category") || query.get("path") || "");
+      const qCat = String(query.get("cat") || "").trim().toLowerCase();
+      const cat = rawCat || (
+        qCat === "series" || qCat === "tv" ? "/type/series"
+          : qCat === "anime" ? "/anime"
+            : qCat === "drama" ? "/drama"
+              : qCat === "movies" || qCat === "movie" ? "/type/movies"
+                : ""
+      );
       const lower = cat.toLowerCase();
 
       if (lower === "/upcoming") {
@@ -1769,10 +1892,11 @@ export async function handleMovieBoxRoute(legacy, query) {
         return await handleMovieBoxRoute("platform", pQuery);
       }
       if (lower === "/new" || lower === "/popular") {
+        const sortMode = String(query.get("sort") || "").trim().toLowerCase() === "popular" ? "Hottest" : "Latest";
         const [mRes, sRes, aRes] = await Promise.allSettled([
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 1, sort: "Latest" }) }, 120000),
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 2, sort: "Latest" }) }, 120000),
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 20, channelId: 2, genre: "Anime", sort: "Latest" }) }, 120000)
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 1, sort: sortMode }) }, 120000),
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 2, sort: sortMode }) }, 120000),
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 20, channelId: 2, genre: "Anime", sort: sortMode }) }, 120000)
         ]);
         const merged = [
           ...(mRes.status === "fulfilled" ? indexList(mRes.value?.data?.items) : []),
@@ -1780,25 +1904,29 @@ export async function handleMovieBoxRoute(legacy, query) {
           ...(aRes.status === "fulfilled" ? indexList(aRes.value?.data?.items, { isAnime: true, _animeCatalog: true }) : [])
         ].filter(x => x.hasResource !== false);
         const uniq = [...new Map(merged.map(x => [x.subjectId || x.path, x])).values()];
-        const items = sortByReleaseNewest(uniq);
-        const hasMore = [mRes, sRes].some(r => r.status === "fulfilled" && r.value?.data?.pager?.hasMore);
-        const totalPages = hasMore ? Math.max(page + 1, 20) : page;
+        const items = sortMode === "Hottest" ? uniq : sortByReleaseNewest(uniq);
+        const hasMore = items.length > 0 && [mRes, sRes].some(r => r.status === "fulfilled" && r.value?.data?.pager?.hasMore);
+        const totalPages = hasMore ? Math.max(page + 1, 10) : page;
         return { ok: true, items, page, totalPages, maxPage: totalPages, hasMore };
       }
       if (lower === "/mostwatch/7d") {
         const [tRes, mRes, sRes] = await Promise.allSettled([
           handleMovieBoxRoute("trending", query),
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 30, channelId: 1, sort: "Latest" }) }, 120000),
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 30, channelId: 2, sort: "Latest" }) }, 120000)
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 30, channelId: 1, sort: "Hottest" }) }, 120000),
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 30, channelId: 2, sort: "Hottest" }) }, 120000)
         ]);
         const merged = [
+          ...(tRes.status === "fulfilled" && Array.isArray(tRes.value?.items) ? tRes.value.items : []),
           ...(mRes.status === "fulfilled" ? indexList(mRes.value?.data?.items) : []),
-          ...(sRes.status === "fulfilled" ? indexList(sRes.value?.data?.items) : []),
-          ...(tRes.status === "fulfilled" && Array.isArray(tRes.value?.items) ? tRes.value.items : [])
+          ...(sRes.status === "fulfilled" ? indexList(sRes.value?.data?.items) : [])
         ].filter(x => x.hasResource !== false);
         const uniq = [...new Map(merged.map(x => [x.subjectId || x.path, x])).values()];
-        const totalPages = Math.max(page + 1, 5);
-        return { ok: true, items: sortByReleaseNewest(uniq), page, totalPages, maxPage: totalPages, hasMore: true };
+        const hasMore = uniq.length > 0 && Boolean(
+          (tRes.status === "fulfilled" && tRes.value?.hasMore) ||
+          [mRes, sRes].some(r => r.status === "fulfilled" && r.value?.data?.pager?.hasMore)
+        );
+        const totalPages = hasMore ? Math.max(page + 1, 5) : page;
+        return { ok: true, items: uniq, page, totalPages, maxPage: totalPages, hasMore };
       }
       if (lower === "/top10") {
         const home = await getHomeFeed();
@@ -1807,14 +1935,14 @@ export async function handleMovieBoxRoute(legacy, query) {
             ? home.curated.top10
             : (home?.trending || []).slice(0, 10)
         );
-        return { ok: true, items, page: 1, totalPages: 1 };
+        return { ok: true, items, page: 1, totalCount: items.length, totalPages: 1, maxPage: 1, hasMore: false };
       }
       if (lower === "/top-rated") {
         const home = await getHomeFeed();
         const items = Array.isArray(home?.curated?.imdbTopRated) && home.curated.imdbTopRated.length
           ? home.curated.imdbTopRated
           : [...(home?.trending || [])].sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0) || parseReleaseTs(b) - parseReleaseTs(a));
-        return { ok: true, items, page: 1, totalPages: 1 };
+        return { ok: true, items, page: 1, totalCount: items.length, totalPages: 1, maxPage: 1, hasMore: false };
       }
       if (lower.includes("adult18plus") || lower === "/midnight" || lower === "/18+" || lower === "/genre/18+") {
         const calls = [
@@ -1845,14 +1973,51 @@ export async function handleMovieBoxRoute(legacy, query) {
         const merged = results.flatMap(r => (r.status === "fulfilled" && Array.isArray(r.value) ? r.value : []));
         const uniq = [...new Map(merged.filter(x => x && (x.subjectId || x.path)).map(x => [x.subjectId || x.path, x])).values()];
         const items = sortByReleaseNewest(uniq);
-        return { ok: true, items, page, totalPages: items.length >= 12 ? page + 1 : page };
+        const hasMore = items.length >= 12;
+        const totalPages = hasMore ? page + 1 : page;
+        return { ok: true, items, page, totalPages, maxPage: totalPages, hasMore };
       }
       if (lower === "" || lower === "/" || lower === "/all") {
+        const sortParamLow = String(query.get("sort") || "").trim().toLowerCase();
+        const sortMode = sortParamLow === "popular" || sortParamLow === "hottest" ? "Hottest" : "Latest";
+        const extraBody = {};
+        if (qCat === "short") extraBody.channelId = 7;
+        if (query.get("genre")) extraBody.genre = query.get("genre");
+        if (query.get("country")) extraBody.country = query.get("country");
+        if (query.get("year")) extraBody.year = query.get("year");
+        const hasFilterConstraints = Object.keys(extraBody).length > 0;
+        if (hasFilterConstraints) {
+          const ch1 = await mbFetch(
+            `${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`,
+            { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: extraBody.channelId || 1, sort: sortMode, ...extraBody }) },
+            120000
+          ).catch(() => null);
+          const ch2 = extraBody.channelId
+            ? null
+            : await mbFetch(
+                `${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`,
+                { method: "POST", body: JSON.stringify({ page, perPage: 24, channelId: 2, sort: sortMode, ...extraBody }) },
+                120000
+              ).catch(() => null);
+          const merged = [
+            ...indexList(ch1?.data?.items),
+            ...(ch2 ? indexList(ch2?.data?.items) : [])
+          ].filter(x => x.hasResource !== false);
+          const uniq = [...new Map(merged.map(x => [x.subjectId || x.path, x])).values()];
+          const items = sortParamLow === "rating"
+            ? [...uniq].sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0) || parseReleaseTs(b) - parseReleaseTs(a))
+            : sortMode === "Hottest" ? uniq : sortByReleaseNewest(uniq);
+          const hasMore = items.length > 0 && Boolean(ch1?.data?.pager?.hasMore || ch2?.data?.pager?.hasMore);
+          const rawTotal = Number(ch1?.data?.pager?.totalCount || 0);
+          const validTotal = isPlaceholderTotalCount(rawTotal) ? 0 : rawTotal;
+          const totalPages = validTotal > 0 ? Math.max(1, Math.ceil(validTotal / 30)) : (hasMore ? page + 1 : page);
+          return { ok: true, items, page, totalCount: validTotal || items.length, totalPages, maxPage: totalPages, hasMore };
+        }
         const [mRes, sRes, aRes, shRes] = await Promise.allSettled([
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 1, sort: "Latest" }) }, 120000),
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 2, sort: "Latest" }) }, 120000),
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 20, channelId: 2, genre: "Anime", sort: "Latest" }) }, 120000),
-          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 20, channelId: 7, sort: "Latest" }) }, 120000)
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 1, sort: sortMode }) }, 120000),
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 36, channelId: 2, sort: sortMode }) }, 120000),
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 20, channelId: 2, genre: "Anime", sort: sortMode }) }, 120000),
+          mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/filter`, { method: "POST", body: JSON.stringify({ page, perPage: 20, channelId: 7, sort: sortMode }) }, 120000)
         ]);
         const merged = [
           ...(mRes.status === "fulfilled" ? indexList(mRes.value?.data?.items) : []),
@@ -1861,9 +2026,9 @@ export async function handleMovieBoxRoute(legacy, query) {
           ...(shRes.status === "fulfilled" ? indexList(shRes.value?.data?.items) : [])
         ].filter(x => x.hasResource !== false);
         const uniq = [...new Map(merged.map(x => [x.subjectId || x.path, x])).values()];
-        const items = sortByReleaseNewest(uniq);
-        const hasMore = [mRes, sRes].some(r => r.status === "fulfilled" && r.value?.data?.pager?.hasMore);
-        const totalPages = hasMore ? Math.max(page + 1, 20) : page;
+        const items = sortMode === "Hottest" ? uniq : sortByReleaseNewest(uniq);
+        const hasMore = items.length > 0 && [mRes, sRes].some(r => r.status === "fulfilled" && r.value?.data?.pager?.hasMore);
+        const totalPages = hasMore ? Math.max(page + 1, 10) : page;
         return { ok: true, items, page, totalPages, maxPage: totalPages, hasMore };
       }
       if (lower.includes("southindian") || lower.includes("south-indian")) {
@@ -1876,7 +2041,7 @@ export async function handleMovieBoxRoute(legacy, query) {
           ...(sRes.status === "fulfilled" ? indexList(sRes.value?.data?.items) : [])
         ].filter(x => x.hasResource !== false);
         const uniq = [...new Map(merged.map(x => [x.subjectId || x.path, x])).values()];
-        const hasMore = [mRes, sRes].some(r => r.status === "fulfilled" && r.value?.data?.pager?.hasMore);
+        const hasMore = uniq.length > 0 && [mRes, sRes].some(r => r.status === "fulfilled" && r.value?.data?.pager?.hasMore);
         const totalPages = hasMore ? page + 1 : page;
         return { ok: true, items: sortByReleaseNewest(uniq), page, totalPages, maxPage: totalPages, hasMore };
       }
@@ -1886,7 +2051,11 @@ export async function handleMovieBoxRoute(legacy, query) {
       if (query.get("genre")) body.genre = query.get("genre");
       if (query.get("country")) body.country = query.get("country");
       if (query.get("year")) body.year = query.get("year");
-      if (query.get("sort")) body.sort = query.get("sort");
+      const rawSort = String(query.get("sort") || "").trim();
+      if (rawSort) {
+        const lowSort = rawSort.toLowerCase();
+        body.sort = (lowSort === "popular" || lowSort === "hottest") ? "Hottest" : "Latest";
+      }
       if (query.get("classify")) body.classify = query.get("classify");
 
       const extra = {
@@ -1978,11 +2147,29 @@ export async function handleMovieBoxRoute(legacy, query) {
         const home = await getHomeFeed();
         items = [...home.trending, ...home.sections.flatMap(s => s.items)].filter(i => /bengali|bangla/i.test(i.language + " " + i.title)).slice(0, 24);
       }
-      items = sortByReleaseNewest(items);
-      const totalCount = Number(j?.data?.pager?.totalCount || 0);
-      const hasMore = Boolean(j?.data?.pager?.hasMore || jAlt?.data?.pager?.hasMore);
-      const totalPages = totalCount > 0 ? Math.max(1, Math.ceil(totalCount / 30)) : (hasMore ? page + 1 : page);
-      return { ok: true, items, page, totalPages, maxPage: totalPages, hasMore: hasMore || page < totalPages, pager: j?.data?.pager || {} };
+      const lowSortTail = String(query.get("sort") || "").trim().toLowerCase();
+      if (lowSortTail === "rating") {
+        items = [...items].sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0) || parseReleaseTs(b) - parseReleaseTs(a));
+      } else if (body.sort !== "Hottest") {
+        items = sortByReleaseNewest(items);
+      }
+      const rawTotalCount = Number(j?.data?.pager?.totalCount || 0);
+      const validTotalCount = isPlaceholderTotalCount(rawTotalCount) ? 0 : rawTotalCount;
+      const pagerHasMore = Boolean(j?.data?.pager?.hasMore || jAlt?.data?.pager?.hasMore);
+      const hasMore = items.length > 0 && pagerHasMore;
+      const totalPages = validTotalCount > 0
+        ? Math.max(1, Math.ceil(validTotalCount / 30))
+        : (hasMore ? page + 1 : page);
+      return {
+        ok: true,
+        items,
+        page,
+        totalCount: validTotalCount || items.length,
+        totalPages,
+        maxPage: totalPages,
+        hasMore: items.length > 0 && (hasMore || page < totalPages),
+        pager: j?.data?.pager || {}
+      };
     }
 
     case "platform": {

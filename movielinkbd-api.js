@@ -6,6 +6,7 @@ import {
   normalizeCinePulsePayload
 } from "./lib/cinepulse-api.js";
 import {
+  CATALOG_PAGE_SIZE,
   isNigerianContent,
   isUpcomingUnreleased,
   isMusicOrClipSubject,
@@ -18,7 +19,9 @@ import {
   expandSearchQueryVariants,
   cleanYoutubeTrailerTitle,
   scoreSearchMatch,
-  collectTitleSuggestions
+  collectTitleSuggestions,
+  countBatchUnseenItems,
+  paginateCatalogItems
 } from "./lib/catalog-rules.js";
 
 import {
@@ -2870,7 +2873,7 @@ async function getMlbdComCatalog({ path = "/", q = "", page = 1, fastMode = fals
     );
     liveItems = scored.map(x => x.it);
   } else if (!isTrendingFallback && !isLatestFallback) {
-    const targetPages = pageNum === 1 ? mapCategoryToMlbdComUrls(path).slice(0, 3) : [];
+    const targetPages = mapCategoryToMlbdComUrls(path).slice(0, 3);
     if (targetPages.length) {
       const settled = await Promise.allSettled(
         targetPages.map(async tp => ({ tp, html: await fetchMlbdComPage(tp) }))
@@ -4881,9 +4884,42 @@ export function rewriteMlbdHlsPlaylist(rawText, playlistUrl) {
     .join("\n");
 }
 
+const mlbdFilteredPools = new Map();
+const MLBD_FILTER_POOL_TTL_MS = 300000;
+const MLBD_FILTER_POOL_MAX = 40;
+
+function getOrCreateMlbdFilteredPool(poolKey) {
+  const now = Date.now();
+  const existing = mlbdFilteredPools.get(poolKey);
+  if (existing && now - existing.createdAt < MLBD_FILTER_POOL_TTL_MS) {
+    mlbdFilteredPools.delete(poolKey);
+    mlbdFilteredPools.set(poolKey, existing);
+    return existing;
+  }
+  if (existing) mlbdFilteredPools.delete(poolKey);
+  while (mlbdFilteredPools.size >= MLBD_FILTER_POOL_MAX) {
+    const oldest = mlbdFilteredPools.keys().next().value;
+    if (!oldest) break;
+    mlbdFilteredPools.delete(oldest);
+  }
+  const fresh = {
+    createdAt: now,
+    items: [],
+    seenKeys: new Set(),
+    rawSeenKeys: new Set(),
+    fetchedUpstreamPage: 0,
+    upstreamExhausted: false,
+    upstreamMaxPage: 1,
+    archiveMerged: false,
+    inFlight: null
+  };
+  mlbdFilteredPools.set(poolKey, fresh);
+  return fresh;
+}
+
 export async function getMlbdFilteredCatalog({ cat = "", genre = "", country = "", year = "", sort = "", page = 1 } = {}) {
   await ensureMlbdArchiveLoaded();
-  const pageNum = Math.max(1, Number(page) || 1);
+  const pageNum = Math.max(1, Math.floor(Number(page) || 1));
   const fCat = String(cat || "").trim().toLowerCase();
   const fGenre = String(genre || "").trim().toLowerCase();
   const fCountry = String(country || "").trim().toLowerCase();
@@ -4962,63 +4998,103 @@ export async function getMlbdFilteredCatalog({ cat = "", genre = "", country = "
     return true;
   };
 
-  const liveBatches = [];
-  const pagesToFetch = (fYear || (fCat && fGenre) || (fCat && fCountry)) && pageNum === 1 ? [1, 2] : [pageNum];
-  const liveSettled = await Promise.allSettled(
-    pagesToFetch.map(p => getMlbdCatalog({ path: targetPath, page: p }))
-  );
-  let mlbdHasMore = false;
-  for (const r of liveSettled) {
-    if (r.status !== "fulfilled" || !r.value) continue;
-    if (r.value.hasMore) mlbdHasMore = true;
-    if (Array.isArray(r.value.items)) {
-      liveBatches.push(...r.value.items);
+  const sortBatch = arr => {
+    if (fSort === "popular") return orderMlbdTrendingItems(arr);
+    if (fSort === "rating") {
+      return [...arr].sort((a, b) => (Number(b.rating || 0) - Number(a.rating || 0)) || (Number(b.views || 0) - Number(a.views || 0)));
     }
-  }
-  const filteredLive = liveBatches.filter(matchesAllFilters);
+    return sortMlbdNewestFirst(arr);
+  };
 
-  let pool = filteredLive;
-  if (filteredLive.length < 18) {
-    const archivePool = queryMlbdArchive({
-      category: targetPath,
-      includeAdult: fGenre === "adult" || fGenre === "erotic" || fGenre === "hot",
-      sort: fSort || "latest",
-      offset: 0,
-      limit: 600
-    }).items.filter(matchesAllFilters);
-    const seen = new Set(pool.map(x => x.path || x.title));
-    for (const a of archivePool) {
-      const k = a.path || a.title;
-      if (k && !seen.has(k)) {
-        seen.add(k);
-        pool.push(a);
+  const poolKey = `mlbd:${targetPath}|${fCat}|${fGenre}|${fCountry}|${fYear}|${fSort}`;
+  const pool = getOrCreateMlbdFilteredPool(poolKey);
+  const perPage = CATALOG_PAGE_SIZE;
+  const targetCount = pageNum * perPage;
+
+  while (pool.inFlight) {
+    await pool.inFlight.catch(() => null);
+  }
+  const workPromise = (async () => {
+    let steps = 0;
+    while (pool.items.length < targetCount && !pool.upstreamExhausted && steps < 4) {
+      const nextUp = pool.fetchedUpstreamPage + 1;
+      const res = await getMlbdCatalog({ path: targetPath, page: nextUp }).catch(() => null);
+      pool.fetchedUpstreamPage = nextUp;
+      const rawItems = Array.isArray(res?.items) ? res.items : [];
+      if (!rawItems.length) {
+        pool.upstreamExhausted = true;
+        break;
+      }
+      const { isDuplicatePage } = countBatchUnseenItems(
+        pool.rawSeenKeys,
+        rawItems,
+        it => String(it?.path || it?.title || "").trim()
+      );
+      if (isDuplicatePage) {
+        pool.upstreamExhausted = true;
+        break;
+      }
+      for (const raw of rawItems) {
+        const rk = String(raw?.path || raw?.title || "").trim();
+        if (rk) pool.rawSeenKeys.add(rk);
+      }
+      const maxP = Math.max(1, Number(res?.maxPage || res?.totalPages || 1));
+      pool.upstreamMaxPage = Math.max(pool.upstreamMaxPage, maxP);
+      if (!res?.hasMore && nextUp >= maxP) {
+        pool.upstreamExhausted = true;
+      }
+      const matched = sortBatch(rawItems.filter(matchesAllFilters));
+      for (const m of matched) {
+        const k = String(m.path || normalizeCatalogTitleKey(m.title || "")).trim();
+        if (!k || pool.seenKeys.has(k)) continue;
+        pool.seenKeys.add(k);
+        pool.items.push(m);
+      }
+      steps++;
+    }
+
+    if (pool.items.length < targetCount && pool.upstreamExhausted && !pool.archiveMerged) {
+      pool.archiveMerged = true;
+      const archivePool = sortBatch(
+        queryMlbdArchive({
+          category: targetPath,
+          includeAdult: fGenre === "adult" || fGenre === "erotic" || fGenre === "hot",
+          sort: fSort || "latest",
+          offset: 0,
+          limit: 600
+        }).items.filter(matchesAllFilters)
+      );
+      for (const a of archivePool) {
+        const k = String(a.path || normalizeCatalogTitleKey(a.title || "")).trim();
+        if (!k || pool.seenKeys.has(k)) continue;
+        pool.seenKeys.add(k);
+        pool.items.push(a);
       }
     }
+  })();
+
+  pool.inFlight = workPromise;
+  try {
+    await workPromise;
+  } finally {
+    if (pool.inFlight === workPromise) pool.inFlight = null;
   }
 
-  if (fSort === "popular") {
-    pool = orderMlbdTrendingItems(pool);
-  } else if (fSort === "rating") {
-    pool = [...pool].sort((a, b) => (Number(b.rating || 0) - Number(a.rating || 0)) || (Number(b.views || 0) - Number(a.views || 0)));
-  } else {
-    pool = sortMlbdNewestFirst(pool);
-  }
+  const upstreamHasMore = !pool.upstreamExhausted;
+  const remPages = upstreamHasMore ? Math.max(1, pool.upstreamMaxPage - pool.fetchedUpstreamPage) : 0;
+  const estTotal = upstreamHasMore
+    ? pool.items.length + Math.max(perPage, remPages * 24)
+    : pool.items.length;
 
-  const perPage = 30;
-  const startIdx = (pagesToFetch.length > 1 ? 0 : (pageNum - 1) * perPage);
-  const sliced = (liveBatches.length && pagesToFetch.length === 1 && filteredLive.length === liveBatches.length)
-    ? pool.slice(0, perPage)
-    : pool.slice(startIdx, startIdx + perPage);
+  const paged = paginateCatalogItems(pool.items, pageNum, perPage, {
+    upstreamHasMore,
+    estimatedTotalCount: estTotal
+  });
 
   return {
     ok: true,
     source: "movielinkbd",
-    page: pageNum,
-    perPage,
-    totalCount: Math.max(pool.length, sliced.length),
-    totalPages: mlbdHasMore ? Math.max(pageNum + 1, 5) : Math.max(1, Math.ceil(pool.length / perPage)),
-    hasMore: mlbdHasMore || startIdx + sliced.length < pool.length,
-    items: sliced
+    ...paged
   };
 }
 
