@@ -557,6 +557,12 @@ export async function onRequest({ request, env, params }) {
       }
       const hasMb = Boolean((payload.sections?.length || 0) >= 2 && (payload.trending?.length || 0) >= 4);
       const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) >= 2);
+      if (!hasMb && !hasLiveMlbd && env?.CINEPULSE_API_KEY) {
+        const cpHome = await tryCinePulseFallback("home", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+        if (cpHome && ((cpHome.sections?.length || 0) > 0 || (cpHome.mlbdSections?.length || 0) > 0 || (cpHome.trending?.length || 0) > 0)) {
+          return json(cpHome, 200, "public, max-age=30, s-maxage=0, must-revalidate");
+        }
+      }
       return json(payload, 200, hasMb && hasLiveMlbd ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
     }
 
@@ -753,6 +759,12 @@ export async function onRequest({ request, env, params }) {
             }
           } catch {}
         }
+        if (env?.CINEPULSE_API_KEY) {
+          const cpCat = await tryCinePulseFallback("catalog", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+          if (cpCat?.items?.length) {
+            return json(cpCat, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
+          }
+        }
         return json({ ok: true, items: [], maxPage: 1, page, hasMore: false }, 200, "no-store");
       }
       const [mbRes, mlbdRes] = await Promise.allSettled([
@@ -782,6 +794,12 @@ export async function onRequest({ request, env, params }) {
           (Math.max(Number(mbPayload?.maxPage || 1), Number(mlbdRes.status === "fulfilled" ? mlbdRes.value?.maxPage || 1 : 1))) * CATALOG_PAGE_SIZE
         )
       });
+      if (!paged.items.length && env?.CINEPULSE_API_KEY) {
+        const cpCat = await tryCinePulseFallback("catalog", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+        if (cpCat?.items?.length) {
+          return json(cpCat, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
+        }
+      }
       return json({
         ...mbPayload,
         ok: true,
@@ -797,6 +815,20 @@ export async function onRequest({ request, env, params }) {
     const payload = await handleMovieBoxRoute(legacy, query);
     if (payload && payload.ok === false && /^Unknown MovieBox API endpoint/i.test(payload.error || "")) {
       return json(payload, 404);
+    }
+    const needsCpFallback = Boolean(
+      env?.CINEPULSE_API_KEY &&
+      (
+        payload?.ok === false ||
+        (legacy === "sports" && (!Array.isArray(payload?.channels) || !payload.channels.length)) ||
+        (legacy === "stream" && (!Array.isArray(payload?.sources) || !payload.sources.length) && payload?.isUpcoming !== true)
+      )
+    );
+    if (needsCpFallback) {
+      const cpPayload = await tryCinePulseFallback(legacy, query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+      if (cpPayload) {
+        return json(cpPayload, 200, "no-store");
+      }
     }
     const statusCode = payload?.ok === false ? 502 : 200;
     const cacheControl = legacy === "stream"

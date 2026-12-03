@@ -5436,7 +5436,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     return out;
   };
   if (shouldPreferCloudflareRelay(null)) {
-    const cfHome = await fetchJsonFromCloudflareRelay(homePath, { timeoutMs: 15000 });
+    const cfHome = await fetchJsonFromCloudflareRelay(homePath, { timeoutMs: 6500 });
     if (cfHome?.ok && cfHome.data) {
       const payload = normalizeRelayedHome(cfHome.data);
       const jsonStr = JSON.stringify(payload);
@@ -5760,7 +5760,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     payload.trending.length
   );
   if (!hasAnyHomeItems || !isCompleteHomePayload(payload)) {
-    const cfHome = await fetchJsonFromCloudflareRelay(homePath, { timeoutMs: 14000 }).catch(() => null);
+    const cfHome = await fetchJsonFromCloudflareRelay(homePath, { timeoutMs: 6000 }).catch(() => null);
     if (cfHome?.ok && cfHome.data) {
       const cfPayload = normalizeRelayedHome(cfHome.data);
       if (homeCompletenessScore(cfPayload) > homeCompletenessScore(payload) || !hasAnyHomeItems) {
