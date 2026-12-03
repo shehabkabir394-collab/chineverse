@@ -2388,7 +2388,7 @@
       const r = await fetch(`/api/movie-api/reels?type=all&page=1&lang=${encodeURIComponent(lang)}`, { priority: "low" });
       const d = await r.json();
       if (r.ok && d?.ok && Array.isArray(d.items) && d.items.length) {
-        reelsPreviewItems = d.items.filter(x => x && (x.playUrl || x.videoUrl || x.directVideoUrl));
+        reelsPreviewItems = d.items.filter(x => x && (x.playUrl || x.videoUrl || x.directVideoUrl || x.path || x.subjectId));
         renderReelsPreview();
       }
     } catch {}

@@ -821,10 +821,10 @@ app.get("/api/sports-hls/:file", async (req, res) => {
   }
 });
 
-const MAX_STREAM_CHUNK = 24 * 1024 * 1024;
+const MAX_STREAM_CHUNK = 16 * 1024 * 1024;
 const INITIAL_STREAM_CHUNK = 12 * 1024 * 1024;
 const MAX_STREAM_CHUNK_SAVER = 12 * 1024 * 1024;
-const INITIAL_STREAM_CHUNK_SAVER = 6 * 1024 * 1024;
+const INITIAL_STREAM_CHUNK_SAVER = 9 * 1024 * 1024;
 
 function buildBoundedRangeHeader(rawRange, preserveUnbounded = false, dataSaver = false) {
   return buildMediaRangeHeader(rawRange, preserveUnbounded, dataSaver, {
@@ -2550,7 +2550,7 @@ app.all("/api/mlbd-stream.mp4", async (req, res) => {
       { isHlsSegment, dataSaver, throwOnInvalid: canFallbackToCf }
     );
   } catch (err) {
-    if (!res.headersSent && canFallbackToCf && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000 }))) return;
+    if (!res.headersSent && canFallbackToCf && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000, onlySuccess: Boolean(targetUrl) }))) return;
     if (!res.headersSent) {
       return res.status(502).type("text/plain").send(
         err?.name === "TimeoutError" ? "MovieStreamBD stream timed out" : "MovieStreamBD stream unavailable"

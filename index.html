@@ -46,7 +46,7 @@
   <script>
     window.__cvHomePreload=(function(){try{if(window.__CV_INITIAL_HOME__)return Promise.resolve(window.__CV_INITIAL_HOME__);var l="";try{l=localStorage.getItem("cv_api_lang_v1")||"";}catch(e){}var qs=(l&&l!=="en")?("?lang="+encodeURIComponent(l)):"";return fetch("/api/movie-api/home"+qs,{headers:{Accept:"application/json"},cache:"no-store"}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
   </script>
-  <script defer src="js/movie-api-home.js?v=20261202-pg-1"></script>
+  <script defer src="js/movie-api-home.js?v=20261203-fix-2"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>

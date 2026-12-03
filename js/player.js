@@ -315,7 +315,10 @@
     let stallWatchTimer = 0;
     let hlsNetRetries = 0;
     let sourceHasPlayed = false;
-    let playAttemptInFlight = false;
+    let playAttemptSeq = 0;
+    let inFlightAutoToken = -1;
+    let pendingUserPlay = false;
+    let hlsWorkerDisabled = false;
     let isSeekingVideo = false;
     let lastKnownTime = 0;
     let lastProgressTime = 0;
@@ -488,8 +491,13 @@
     wrap.appendChild(unmuteBtn);
     unmuteBtn.addEventListener("click", () => {
       video.muted = false;
-      if (video.volume === 0) video.volume = 1;
+      userMutedByToggle = false;
+      if (video.volume === 0) {
+        video.volume = 1;
+        volume.value = "1";
+      }
       unmuteBtn.hidden = true;
+      if (video.paused) safePlayWithFallback(sourceToken, { userInitiated: true });
       syncSound();
     });
 
@@ -788,13 +796,15 @@
       "position:absolute;z-index:16;left:8%;right:8%;top:50%;transform:translateY(-50%);padding:14px 18px;border-radius:12px;background:rgba(12,18,30,.95);border:1px solid rgba(255,255,255,.16);color:#fff;text-align:center;font:600 14px/1.5 system-ui;";
     wrap.appendChild(errorNotice);
 
-    async function handleMediaError() {
+    async function handleMediaError(opts = {}) {
       const failed = activeSource;
       const token = sourceToken;
-      if (!failed || !video.getAttribute("src")) return;
+      const forceFallback = Boolean(opts?.forceFallback);
+      if (!failed) return;
+      if (!forceFallback && !video.getAttribute("src") && !activeHls) return;
       const resumeAt = Math.max(video.currentTime || 0, lastKnownTime || 0, lastProgressTime || 0);
       const code = video.error?.code || 0;
-      const message = video.error?.message || "";
+      const message = video.error?.message || opts?.hlsData?.details || "";
       if (failed.proxyUrl && failed.proxyUrl !== failed.url && !failedSources.has(failed.proxyUrl)) {
         failedSources.add(failed.url);
         writeClientServerScore(sourceServerKey(failed.url), 9999, false);
@@ -840,8 +850,8 @@
       if (!remaining.length) remaining = rankAllCandidates(allSources, failedSources);
       const sameQ = remaining.find(x => x.quality === failed.quality);
       const next = sameQ || remaining[0];
-      if (next) {
-        console.warn("Video source failed; switching to fastest backup server", { quality: failed.quality, code, probeInfo, resumeAt });
+      if (next && (!failedSources.has(next.url) || next.url !== failed.url)) {
+        console.warn("Video source failed; switching to backup server", { quality: failed.quality, code, probeInfo, resumeAt });
         setSource(next, true, true, resumeAt);
         return;
       }
@@ -885,7 +895,7 @@
         if (typeof onRetryStream === "function") {
           onRetryStream();
         } else {
-          setSource(best() || ordered[0], false, true);
+          setSource(best() || ordered[0], false, true, Math.max(0, lastKnownTime));
         }
       });
       $(".cv-buffer").hidden = true;
@@ -902,8 +912,18 @@
       window.__odHlsPromise = new Promise((resolve, reject) => {
         const script = document.createElement("script");
         script.src = "https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js";
-        script.onload = () => resolve(window.Hls);
-        script.onerror = reject;
+        script.crossOrigin = "anonymous";
+        script.onload = () => {
+          if (window.Hls) resolve(window.Hls);
+          else {
+            window.__odHlsPromise = null;
+            reject(new Error("HLS library unavailable"));
+          }
+        };
+        script.onerror = err => {
+          window.__odHlsPromise = null;
+          reject(err || new Error("Failed to load hls.js"));
+        };
         document.head.appendChild(script);
       });
       return window.__odHlsPromise;
@@ -939,10 +959,31 @@
       }
     }
 
-    async function safePlayWithFallback(tok = sourceToken) {
+    async function safePlayWithFallback(tok = sourceToken, opts = {}) {
+      const userInitiated = Boolean(opts?.userInitiated);
       if (tok !== sourceToken) return;
-      if (!video.paused && video.readyState >= 2) return;
-      if (playAttemptInFlight) return;
+      if (!activeSource && !video.getAttribute("src") && !activeHls) {
+        if (userInitiated) {
+          pendingUserPlay = true;
+          const fallbackStart = best() || ordered[0] || allSources[0];
+          if (fallbackStart) setSource(fallbackStart, false, true);
+        }
+        return;
+      }
+      if (!video.paused && video.readyState >= 2) {
+        if (userInitiated && video.muted && !userMutedByToggle) {
+          video.muted = false;
+          unmuteBtn.hidden = true;
+          syncSound();
+        }
+        return;
+      }
+      if (!userInitiated && inFlightAutoToken === tok) return;
+
+      const attemptSeq = ++playAttemptSeq;
+      if (!userInitiated) inFlightAutoToken = tok;
+
+      centerPlay.classList.remove("visible");
       if (!userMutedByToggle) {
         video.muted = false;
         if (video.volume === 0) {
@@ -950,20 +991,41 @@
           volume.value = "1";
         }
       }
-      playAttemptInFlight = true;
+
+      let playPromise;
       try {
-        await video.play();
-        if (tok !== sourceToken) return;
-        unmuteBtn.hidden = true;
+        playPromise = video.play();
+      } catch (syncErr) {
+        playPromise = Promise.reject(syncErr);
+      }
+
+      try {
+        await playPromise;
+        if (tok !== sourceToken || attemptSeq !== playAttemptSeq) return;
+        pendingUserPlay = false;
+        unmuteBtn.hidden = !video.muted;
         syncSound();
       } catch (err) {
-        if (tok !== sourceToken) return;
+        if (tok !== sourceToken || attemptSeq !== playAttemptSeq) return;
         if (err && err.name === "AbortError") {
           return;
         }
         if (err && err.name === "NotAllowedError") {
-          // Never mute by default; show prominent Play button so a tap starts unmuted audio immediately
-          video.muted = false;
+          if (!userInitiated && !userMutedByToggle) {
+            video.muted = true;
+            try {
+              await video.play();
+              if (tok !== sourceToken || attemptSeq !== playAttemptSeq) return;
+              pendingUserPlay = false;
+              unmuteBtn.hidden = false;
+              syncSound();
+              return;
+            } catch (muteErr) {
+              if (tok !== sourceToken || attemptSeq !== playAttemptSeq) return;
+              if (muteErr && muteErr.name === "AbortError") return;
+            }
+          }
+          video.muted = userMutedByToggle;
           syncSound();
           centerPlay.innerHTML = "<span>▶</span>";
           centerPlay.setAttribute("aria-label", "Play video with sound");
@@ -971,8 +1033,8 @@
           wrap.classList.add("cv-ui-visible");
         }
       } finally {
-        if (tok === sourceToken) {
-          playAttemptInFlight = false;
+        if (inFlightAutoToken === tok && tok === sourceToken) {
+          inFlightAutoToken = -1;
         }
       }
     }
@@ -1149,11 +1211,18 @@
 
     async function setSource(src, keep = true, autoplay = false, seekOverride = null) {
       const token = ++sourceToken;
-      playAttemptInFlight = false;
+      playAttemptSeq++;
+      inFlightAutoToken = -1;
       const fallbackPos = Math.max(video.currentTime || 0, lastKnownTime || 0, lastProgressTime || 0);
       const t = seekOverride != null ? Math.max(0, Number(seekOverride) || 0) : keep ? fallbackPos : 0;
       const was = !video.paused;
+      const shouldStartPlay = Boolean(was || autoplay || pendingUserPlay);
       errorNotice.hidden = true;
+      const bufEl = $(".cv-buffer");
+      if (bufEl) {
+        bufEl.textContent = "Loading video…";
+        bufEl.hidden = false;
+      }
       clearTimeout(pauseStopTimer);
       clearTimeout(stallWatchTimer);
       activeHlsStopped = false;
@@ -1214,7 +1283,9 @@
           applyTrackSelection(activeSubtitleIdx);
         }
         emitState();
-        if ((was || autoplay) && video.paused) safePlayWithFallback(token);
+        if ((was || autoplay || pendingUserPlay) && video.paused) {
+          safePlayWithFallback(token, { userInitiated: pendingUserPlay });
+        }
       };
 
       lastProgressAt = Date.now();
@@ -1228,72 +1299,96 @@
             if (token !== sourceToken) return;
             if (Hls && Hls.isSupported()) {
               const isSaver = playbackMode === "data-saver";
-              activeHls = new Hls({
-                enableWorker: true,
-                lowLatencyMode: false,
-                startLevel: -1,
-                startPosition: t > 0.5 ? t : -1,
-                maxBufferLength: isSaver ? 12 : 45,
-                maxMaxBufferLength: isSaver ? 24 : 120,
-                maxBufferHole: 0.5,
-                backBufferLength: isSaver ? 30 : 90,
-                capLevelToPlayerSize: isSaver,
-                nudgeMaxRetry: 8,
-                fragLoadingTimeOut: 20000,
-                fragLoadingMaxRetry: 5,
-                fragLoadingRetryDelay: 800,
-                manifestLoadingTimeOut: 15000,
-                manifestLoadingMaxRetry: 3,
-                abrBandWidthFactor: 0.85,
-                abrBandWidthUpFactor: 0.7,
-                abrEwmaDefaultEstimate: isSaver ? 400000 : 2500000
-              });
-              activeHls.on(Hls.Events.MEDIA_ATTACHED, () => {
-                if (token === sourceToken) activeHls.loadSource(src.url);
-              });
-              activeHls.on(Hls.Events.MANIFEST_PARSED, ready);
-              activeHls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
-                if (token === sourceToken) {
-                  autoSelectHindiAudio();
-                  emitState();
+              let manifestParsed = false;
+              const initHls = useWorker => {
+                if (activeHls) {
+                  try { activeHls.destroy(); } catch {}
+                  activeHls = null;
                 }
-              });
-              activeHls.on(Hls.Events.AUDIO_TRACK_SWITCHED, () => {
-                if (token === sourceToken) emitState();
-              });
-              activeHls.on(Hls.Events.ERROR, (_, data) => {
-                if (token !== sourceToken) return;
-                if (!data.fatal) {
-                  if (data.details === "bufferStalledError" || data.details === "fragLoadTimeOut" || data.details === "fragLoadError") {
-                    if (activeHls && activeHls.currentLevel > 0) {
-                      activeHls.nextLevel = activeHls.currentLevel - 1;
-                    }
+                activeHls = new Hls({
+                  enableWorker: Boolean(useWorker),
+                  lowLatencyMode: false,
+                  startLevel: -1,
+                  startPosition: t > 0.5 ? t : -1,
+                  maxBufferLength: isSaver ? 12 : 45,
+                  maxMaxBufferLength: isSaver ? 24 : 120,
+                  maxBufferHole: 0.5,
+                  backBufferLength: isSaver ? 30 : 90,
+                  capLevelToPlayerSize: isSaver,
+                  nudgeMaxRetry: 8,
+                  fragLoadingTimeOut: 20000,
+                  fragLoadingMaxRetry: 5,
+                  fragLoadingRetryDelay: 800,
+                  manifestLoadingTimeOut: 15000,
+                  manifestLoadingMaxRetry: 3,
+                  abrBandWidthFactor: 0.85,
+                  abrBandWidthUpFactor: 0.7,
+                  abrEwmaDefaultEstimate: isSaver ? 400000 : 2500000
+                });
+                activeHls.on(Hls.Events.MEDIA_ATTACHED, () => {
+                  if (token === sourceToken) activeHls.loadSource(src.url);
+                });
+                activeHls.on(Hls.Events.MANIFEST_PARSED, () => {
+                  manifestParsed = true;
+                  ready();
+                });
+                activeHls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+                  if (token === sourceToken) {
+                    autoSelectHindiAudio();
+                    emitState();
                   }
-                  return;
-                }
-                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetRetries < 2) {
-                  hlsNetRetries += 1;
-                  try {
-                    activeHls.startLoad(Math.max(-1, video.currentTime || lastKnownTime || -1));
+                });
+                activeHls.on(Hls.Events.AUDIO_TRACK_SWITCHED, () => {
+                  if (token === sourceToken) emitState();
+                });
+                activeHls.on(Hls.Events.ERROR, (_, data) => {
+                  if (token !== sourceToken) return;
+                  if (!data.fatal) {
+                    if (data.details === "bufferStalledError" || data.details === "fragLoadTimeOut" || data.details === "fragLoadError") {
+                      if (activeHls && activeHls.currentLevel > 0) {
+                        activeHls.nextLevel = activeHls.currentLevel - 1;
+                      }
+                    }
                     return;
-                  } catch {}
-                }
-                if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsNetRetries < 2) {
-                  hlsNetRetries += 1;
-                  try {
-                    activeHls.recoverMediaError();
+                  }
+                  if (!manifestParsed && !hlsWorkerDisabled) {
+                    hlsWorkerDisabled = true;
+                    console.warn("HLS worker/manifest failed; retrying without Web Worker");
+                    initHls(false);
                     return;
-                  } catch {}
-                }
-                $(".cv-buffer").hidden = true;
-                video.dispatchEvent(new Event("error"));
-              });
-              activeHls.attachMedia(video);
+                  }
+                  if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetRetries < 2) {
+                    hlsNetRetries += 1;
+                    try {
+                      activeHls.startLoad(Math.max(-1, video.currentTime || lastKnownTime || -1));
+                      return;
+                    } catch {}
+                  }
+                  if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsNetRetries < 2) {
+                    hlsNetRetries += 1;
+                    try {
+                      activeHls.recoverMediaError();
+                      return;
+                    } catch {}
+                  }
+                  $(".cv-buffer").hidden = true;
+                  handleMediaError({ forceFallback: true, hlsData: data });
+                });
+                activeHls.attachMedia(video);
+              };
+              initHls(!hlsWorkerDisabled);
               return;
             }
           } catch (e) {
-            console.warn("hls.js unavailable; trying native HLS", e);
+            console.warn("hls.js unavailable; checking native HLS", e);
           }
+        }
+        if (token !== sourceToken) return;
+        const canNativeHls = Boolean(video.canPlayType("application/vnd.apple.mpegurl") || video.canPlayType("application/x-mpegurl"));
+        if (!canNativeHls) {
+          console.warn("Browser cannot play HLS natively and hls.js unavailable; switching to MP4 backup");
+          handleMediaError({ forceFallback: true });
+          return;
         }
       }
 
@@ -1306,7 +1401,14 @@
           return false;
         }
       })();
-      if (isCrossOriginMedia && src.directCors === true) {
+      const hasCrossOriginSubtitles = subtitleItems.some(s => {
+        try {
+          return /^https?:\/\//i.test(s?.url || "") && new URL(s.url, location.origin).origin !== location.origin;
+        } catch {
+          return false;
+        }
+      });
+      if (isCrossOriginMedia && src.directCors === true && (soundBoostPct > 100 || hasCrossOriginSubtitles)) {
         video.crossOrigin = "anonymous";
       } else {
         video.removeAttribute("crossorigin");
@@ -1318,21 +1420,36 @@
       }
       video.src = nextMediaUrl;
       video.addEventListener("loadedmetadata", ready, { once: true });
-      if (autoplay && t <= 0.5) {
-        safePlayWithFallback(token);
+      if (shouldStartPlay && t <= 0.5) {
+        safePlayWithFallback(token, { userInitiated: pendingUserPlay });
       }
     }
 
+    const shouldSkipPreRace = (src, poolLength) => {
+      if (!src || poolLength <= 1 || playbackMode === "data-saver") return true;
+      const clientScores = readClientServerScores();
+      const cs = clientScores[sourceServerKey(src.url)];
+      if (cs && cs.ok && cs.latencyMs <= 900) return true;
+      if (src.serverOk === true && Number(src.serverLatencyMs || 0) <= 900) return true;
+      return false;
+    };
+
     if (initial) {
-      if (allSources.length > 1 && playbackMode !== "data-saver") {
+      const initialPool = rankAllCandidates(allSources);
+      if (shouldSkipPreRace(initial, initialPool.length)) {
+        setSource(initial, false, true);
+      } else {
+        const mountBuf = $(".cv-buffer");
+        if (mountBuf) {
+          mountBuf.textContent = "Loading video…";
+          mountBuf.hidden = false;
+        }
         const mountTok = ++sourceToken;
-        raceFastestServerSource(rankAllCandidates(allSources), initial).then(win => {
+        raceFastestServerSource(initialPool, initial).then(win => {
           if (mountTok === sourceToken && !activeSource) {
             setSource(win || initial, false, true);
           }
         });
-      } else {
-        setSource(initial, false, true);
       }
     }
     quality.value = "auto";
@@ -1387,11 +1504,11 @@
     });
 
     play.addEventListener("click", () => {
-      if (video.paused) safePlayWithFallback();
+      if (video.paused) safePlayWithFallback(sourceToken, { userInitiated: true });
       else video.pause();
     });
     centerPlay.addEventListener("click", () => {
-      if (video.paused) safePlayWithFallback();
+      if (video.paused) safePlayWithFallback(sourceToken, { userInitiated: true });
       else video.pause();
     });
 
@@ -1434,7 +1551,7 @@
         return;
       }
       if (video.paused) {
-        safePlayWithFallback();
+        safePlayWithFallback(sourceToken, { userInitiated: true });
         return;
       }
       if (uiVisibleAtPointerDown) {
@@ -1699,12 +1816,14 @@
     });
 
     const onBufferingEvent = () => {
+      const buf = $(".cv-buffer");
       if (video.paused || video.ended || !activeSource) {
-        $(".cv-buffer").hidden = true;
+        if (buf) buf.hidden = true;
         return;
       }
-      if (video.readyState < 3) {
-        $(".cv-buffer").hidden = false;
+      if (video.readyState < 3 && buf) {
+        buf.textContent = "Buffering…";
+        buf.hidden = false;
       }
       // Once the chosen fast server has started playing, NEVER auto-switch servers on buffering;
       // let the stream buffer and continue smoothly at the current timestamp.
@@ -1751,7 +1870,7 @@
           () => {
             video.currentTime = saved;
             resume.remove();
-            safePlayWithFallback();
+            safePlayWithFallback(sourceToken, { userInitiated: true });
           },
           { once: true }
         );
@@ -1766,7 +1885,7 @@
       if (["INPUT", "SELECT", "BUTTON"].includes(e.target.tagName)) return;
       if (e.code === "Space") {
         e.preventDefault();
-        video.paused ? safePlayWithFallback() : video.pause();
+        video.paused ? safePlayWithFallback(sourceToken, { userInitiated: true }) : video.pause();
       } else if (e.key === "ArrowRight") video.currentTime += 10;
       else if (e.key === "ArrowLeft") video.currentTime -= 10;
       else if (e.key.toLowerCase() === "f") $(".cv-full").click();
@@ -1817,7 +1936,7 @@
         '</div><button type="button" class="cv-end-replay">↻ Replay</button>';
       panel.querySelector(".cv-end-replay").addEventListener("click", () => {
         video.currentTime = 0;
-        safePlayWithFallback();
+        safePlayWithFallback(sourceToken, { userInitiated: true });
       });
       if (video.ended) wrap.classList.add("cv-ended");
     }
@@ -1856,7 +1975,12 @@
           preferredQuality !== "auto"
             ? ranked.find(x => x.quality === preferredQuality) || best() || ranked[0]
             : best() || ranked[0];
-        if (preferredQuality === "auto" && ranked.length > 1 && playbackMode !== "data-saver") {
+        if (preferredQuality === "auto" && !shouldSkipPreRace(chosen, ranked.length)) {
+          const buf = $(".cv-buffer");
+          if (buf) {
+            buf.textContent = "Loading video…";
+            buf.hidden = false;
+          }
           const raceTok = ++sourceToken;
           raceFastestServerSource(ranked, chosen).then(win => {
             if (raceTok !== sourceToken) return;
