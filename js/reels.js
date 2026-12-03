@@ -17,6 +17,7 @@
   let activeIndex = 0;
   let isMuted = true;
   let hasMore = false;
+  let reelSelectSeq = 0;
 
   const statusEl = $("#reelsStatus");
   const shellEl = $("#reelsShell");
@@ -64,23 +65,48 @@
     muteBtn.textContent = isMuted ? "🔇 Unmute" : "🔊 Sound On";
   }
 
-  function selectReel(idx) {
+  function pickReelStreamUrl(streamPayload) {
+    const list = Array.isArray(streamPayload?.sources)
+      ? streamPayload.sources
+      : Array.isArray(streamPayload?.stream?.sources)
+        ? streamPayload.stream.sources
+        : [];
+    const valid = list.filter(s => s && s.url && !/\.m3u8(?:$|[?#])/i.test(String(s.url)));
+    if (!valid.length) return safeUrl(list[0]?.url || "");
+    const scoreQ = s => {
+      const n = Number(String(s?.quality || "").match(/\d+/)?.[0] || 0);
+      if (n === 720) return 4000;
+      if (n === 480) return 3500;
+      if (n === 1080) return 3000;
+      if (n === 360) return 2500;
+      return n > 1080 ? 500 : 1000 + n;
+    };
+    valid.sort((a, b) => scoreQ(b) - scoreQ(a));
+    return safeUrl(valid[0]?.url || "");
+  }
+
+  async function selectReel(idx) {
     if (!items.length) return;
+    const seq = ++reelSelectSeq;
     activeIndex = Math.max(0, Math.min(items.length - 1, idx));
     const item = items[activeIndex];
-    const playUrl = safeUrl(item.playUrl || item.videoUrl || item.directVideoUrl);
+    let playUrl = safeUrl(item.playUrl || item.videoUrl || item.directVideoUrl);
     const posterUrl = safeUrl(item.poster || item.previewImage);
 
     titleEl.textContent = item.title || "Untitled Reel";
-    const metaParts = [
-      item.reelType === "shorttv" ? "ShortTV Drama" : "HD Trailer",
-      item.episode ? `Ep ${item.episode}` : "",
-      item.year || "",
-      formatDuration(item.durationSec),
-      item.rating && Number(item.rating) > 0 ? `★ ${item.rating}` : "",
-      item.genre || ""
-    ].filter(Boolean);
-    metaEl.textContent = metaParts.join(" · ");
+    const buildMetaText = extra =>
+      [
+        item.reelType === "shorttv" ? "ShortTV Drama" : "HD Trailer",
+        item.episode ? `Ep ${item.episode}` : "",
+        item.year || "",
+        formatDuration(item.durationSec),
+        item.rating && Number(item.rating) > 0 ? `★ ${item.rating}` : "",
+        item.genre || "",
+        extra || ""
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    metaEl.textContent = buildMetaText(!playUrl ? "Loading stream…" : "");
     badgeEl.textContent = item.reelType === "shorttv" ? "SHORTTV" : "HD TRAILER";
     counterEl.textContent = `${activeIndex + 1} / ${items.length}`;
 
@@ -104,13 +130,43 @@
     activeCard?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
 
     if (videoEl) {
+      delete videoEl.dataset.triedDirect;
       videoEl.poster = posterUrl || "";
       syncMuteUi();
-      if (playUrl && videoEl.getAttribute("src") !== playUrl) {
+    }
+
+    if (!playUrl && (item.path || item.subjectId)) {
+      if (videoEl && !videoEl.paused) {
+        try { videoEl.pause(); } catch {}
+      }
+      try {
+        const targetPath = item.path || `/mb/title-${String(item.subjectId).replace(/[^a-zA-Z0-9_-]/g, "")}`;
+        const sq = new URLSearchParams({
+          path: targetPath,
+          se: String(item.season || 0),
+          ep: String(item.episode || 1)
+        });
+        if (item.title) sq.set("title", item.title);
+        const sr = await fetch(`/api/movie-api/stream?${sq.toString()}`, { headers: { Accept: "application/json" } });
+        if (seq !== reelSelectSeq) return;
+        const sdata = await sr.json().catch(() => null);
+        playUrl = pickReelStreamUrl(sdata);
+        if (playUrl) {
+          item.playUrl = playUrl;
+        }
+      } catch {}
+    }
+    if (seq !== reelSelectSeq) return;
+
+    metaEl.textContent = buildMetaText(!playUrl ? "Stream unavailable — tap Watch Full" : "");
+
+    if (videoEl && playUrl) {
+      if (videoEl.getAttribute("src") !== playUrl) {
         videoEl.src = playUrl;
         videoEl.load();
       }
-      videoEl.play().catch(() => {
+      videoEl.play().catch(err => {
+        if (seq !== reelSelectSeq || err?.name === "AbortError") return;
         isMuted = true;
         syncMuteUi();
         videoEl.play().catch(() => {});
@@ -168,7 +224,9 @@
         if (!r.ok || data?.ok === false) throw new Error(data?.error || `HTTP ${r.status}`);
       }
 
-      const incoming = (Array.isArray(data?.items) ? data.items : []).filter(x => x && (x.playUrl || x.videoUrl || x.directVideoUrl));
+      const incoming = (Array.isArray(data?.items) ? data.items : []).filter(
+        x => x && (x.playUrl || x.videoUrl || x.directVideoUrl || x.path || x.subjectId)
+      );
       if (!append) {
         items = incoming;
       } else {

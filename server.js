@@ -235,6 +235,10 @@ async function relayStreamToExpress(req, res, pathAndQuery, opts = {}) {
 
     const upstream = relayed.response;
     const loc = upstream.headers.get("location");
+    if (opts.onlySuccess && !upstream.ok && upstream.status !== 206 && !(upstream.status >= 300 && upstream.status < 400 && loc)) {
+      try { await upstream.body?.cancel(); } catch {}
+      return false;
+    }
     if (upstream.status >= 300 && upstream.status < 400 && loc) {
       try { await upstream.body?.cancel(); } catch {}
       res.setHeader("X-Content-Relay", "cloudflare-pages");
@@ -709,7 +713,7 @@ app.get("/api/moviebox-subtitle/:file", async (req, res) => {
 app.get("/api/sports-hls/:file", async (req, res) => {
   const targetUrl = verifyMediaToken(req.query.t);
   if (!targetUrl || shouldPreferCloudflareRelay(req)) {
-    if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000 })) return;
+    if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000, onlySuccess: Boolean(targetUrl) })) return;
     if (!targetUrl || isCloudflareStrictOnly()) {
       return res.status(targetUrl ? 502 : 400).send(targetUrl ? "Live sports stream unavailable" : "Invalid or missing sports stream token");
     }
@@ -729,7 +733,7 @@ app.get("/api/sports-hls/:file", async (req, res) => {
       signal: AbortSignal.timeout(20000)
     });
     if (!upstream.ok && upstream.status !== 206) {
-      if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000 })) return;
+      if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000, onlySuccess: true })) return;
       return res.status(upstream.status).send("Live sports stream unavailable");
     }
     const ct = (upstream.headers.get("content-type") || "").toLowerCase();
@@ -812,15 +816,15 @@ app.get("/api/sports-hls/:file", async (req, res) => {
     });
     nodeStream.pipe(res);
   } catch (error) {
-    if (!res.headersSent && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000 }))) return;
+    if (!res.headersSent && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000, onlySuccess: Boolean(targetUrl) }))) return;
     if (!res.headersSent) return res.status(502).send(error?.message || "Sports stream proxy error");
   }
 });
 
-const MAX_STREAM_CHUNK = 12 * 1024 * 1024;
-const INITIAL_STREAM_CHUNK = 3 * 1024 * 1024;
-const MAX_STREAM_CHUNK_SAVER = 2 * 1024 * 1024;
-const INITIAL_STREAM_CHUNK_SAVER = 768 * 1024;
+const MAX_STREAM_CHUNK = 24 * 1024 * 1024;
+const INITIAL_STREAM_CHUNK = 12 * 1024 * 1024;
+const MAX_STREAM_CHUNK_SAVER = 12 * 1024 * 1024;
+const INITIAL_STREAM_CHUNK_SAVER = 6 * 1024 * 1024;
 
 function buildBoundedRangeHeader(rawRange, preserveUnbounded = false, dataSaver = false) {
   return buildMediaRangeHeader(rawRange, preserveUnbounded, dataSaver, {
@@ -1322,17 +1326,17 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
   }
   res.setHeader("access-control-allow-origin", "*");
   res.setHeader("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition");
+  res.setHeader("x-accel-buffering", "no");
   if (forceDownload) {
     res.setHeader("content-disposition", buildDownloadDisposition(customFilename));
     res.setHeader("cache-control", "private, no-store");
-    res.setHeader("x-accel-buffering", "no");
   } else {
     res.setHeader("vary", "Range");
     res.setHeader(
       "cache-control",
       isHlsSegment
         ? "public, max-age=3600, s-maxage=21600, stale-while-revalidate=3600, no-transform"
-        : "public, max-age=1800, s-maxage=3600, stale-while-revalidate=600, no-transform"
+        : "private, max-age=300, no-transform"
     );
   }
   res.setHeader("x-content-type-options", "nosniff");
@@ -3074,9 +3078,10 @@ async function probeAndRankStreamPayload(payload) {
     const fastBonus = serverOk ? Math.max(0, 2000 - latencyMs) + Math.min(800, Math.round(bps / 15000)) : -100000;
     const directBonus = deliveredSrc?.directPlayback && serverOk ? 250 : 0;
     const qualScore = qualityRank(deliveredSrc?.quality) || (isHls ? 720 : 480);
-    // Keep healthy fast servers strictly on top; among fast servers, favor crisp quality & direct access
+    // Keep healthy fast servers strictly on top; favor 1080p/720p over heavy 4K (2160p) for smooth Auto playback
+    const autoQualScore = qualScore > 1080 ? 600 : qualScore;
     const speedTier = !serverOk ? 0 : latencyMs <= 220 ? 4 : latencyMs <= 450 ? 3 : latencyMs <= 900 ? 2 : 1;
-    const totalScore = speedTier * 10000 + fastBonus + directBonus + (serverOk ? qualScore * 2 : 0);
+    const totalScore = speedTier * 10000 + fastBonus + directBonus + (serverOk ? autoQualScore * 2 : 0);
     return {
       idx,
       totalScore,

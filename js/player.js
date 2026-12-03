@@ -250,16 +250,18 @@
 
       const fastTier = lat <= 420 ? 3 : lat <= 850 ? 2 : 1;
       let sc = fastTier * 10000 + Math.max(0, 1200 - lat);
-      if (s.autoSelected && !cs) sc += 600;
+      if (s.autoSelected && !cs && (qNum <= 1080 || isHls)) sc += 600;
       if (moderateSlow) {
         // On slower mobile connections, adaptive HLS or 720p/480p avoids buffering
         if (isHls) sc += 2600;
         else if (qNum > 0 && qNum <= 720) sc += 2200 + qNum;
-        else sc += 800;
+        else if (qNum <= 1080) sc += 800;
+        else sc += 200;
       } else {
-        if (qNum >= 1080) sc += 1800;
+        if (qNum > 720 && qNum <= 1080) sc += 1800;
         else if (isHls) sc += 1650;
-        else if (qNum >= 720) sc += 1400;
+        else if (qNum >= 720 && qNum < 1080) sc += 1400;
+        else if (qNum > 1080) sc += 700;
         else sc += qNum;
       }
       return sc;
@@ -313,6 +315,7 @@
     let stallWatchTimer = 0;
     let hlsNetRetries = 0;
     let sourceHasPlayed = false;
+    let playAttemptInFlight = false;
     let isSeekingVideo = false;
     let lastKnownTime = 0;
     let lastProgressTime = 0;
@@ -885,6 +888,7 @@
           setSource(best() || ordered[0], false, true);
         }
       });
+      $(".cv-buffer").hidden = true;
       errorNotice.hidden = false;
       console.error("All video sources failed", { code, message, networkState: video.networkState, readyState: video.readyState, probeInfo });
     }
@@ -935,7 +939,10 @@
       }
     }
 
-    async function safePlayWithFallback() {
+    async function safePlayWithFallback(tok = sourceToken) {
+      if (tok !== sourceToken) return;
+      if (!video.paused && video.readyState >= 2) return;
+      if (playAttemptInFlight) return;
       if (!userMutedByToggle) {
         video.muted = false;
         if (video.volume === 0) {
@@ -943,11 +950,17 @@
           volume.value = "1";
         }
       }
+      playAttemptInFlight = true;
       try {
         await video.play();
+        if (tok !== sourceToken) return;
         unmuteBtn.hidden = true;
         syncSound();
       } catch (err) {
+        if (tok !== sourceToken) return;
+        if (err && err.name === "AbortError") {
+          return;
+        }
         if (err && err.name === "NotAllowedError") {
           // Never mute by default; show prominent Play button so a tap starts unmuted audio immediately
           video.muted = false;
@@ -956,6 +969,10 @@
           centerPlay.setAttribute("aria-label", "Play video with sound");
           centerPlay.classList.add("visible");
           wrap.classList.add("cv-ui-visible");
+        }
+      } finally {
+        if (tok === sourceToken) {
+          playAttemptInFlight = false;
         }
       }
     }
@@ -1030,7 +1047,26 @@
       if (!Array.isArray(candidates) || candidates.length < 2 || playbackMode === "data-saver") {
         return fallbackSrc || candidates?.[0] || null;
       }
-      const pool = candidates.slice(0, 3);
+      const distinctByHost = [];
+      const seenHosts = new Set();
+      for (const cand of candidates) {
+        if (!cand?.url) continue;
+        let hostSig = "";
+        try {
+          const u = new URL(String(cand.url), location.origin);
+          hostSig = `${u.origin === location.origin ? u.pathname : u.hostname}:${isHlsSource(cand) ? "hls" : "mp4"}`;
+        } catch {
+          hostSig = String(cand.provider || cand.url).slice(0, 32);
+        }
+        if (seenHosts.has(hostSig)) continue;
+        seenHosts.add(hostSig);
+        distinctByHost.push(cand);
+        if (distinctByHost.length >= 3) break;
+      }
+      if (distinctByHost.length < 2) {
+        return fallbackSrc || candidates[0] || null;
+      }
+      const pool = distinctByHost;
       const clientScores = readClientServerScores();
       const firstScore = clientScores[sourceServerKey(pool[0].url)];
       if ((firstScore && firstScore.ok && firstScore.latencyMs <= 320) || (pool[0]?.serverOk && Number(pool[0]?.serverLatencyMs || 999) <= 280)) {
@@ -1091,22 +1127,29 @@
 
     function restorePlaybackPosition(targetSec, tok) {
       if (!Number.isFinite(targetSec) || targetSec <= 0.5) return;
+      let seekDone = false;
       const applySeek = () => {
-        if (tok !== sourceToken) return;
+        if (seekDone || tok !== sourceToken || sourceHasPlayed) return;
         const dur = Number.isFinite(video.duration) && video.duration > 2 ? video.duration : 0;
         const clamped = dur ? Math.min(targetSec, Math.max(0, dur - 2)) : targetSec;
         if (Math.abs((video.currentTime || 0) - clamped) > 1.2) {
           try {
             video.currentTime = clamped;
+            seekDone = true;
           } catch {}
+        } else {
+          seekDone = true;
         }
       };
       applySeek();
-      video.addEventListener("canplay", applySeek, { once: true });
+      if (!seekDone) {
+        video.addEventListener("canplay", applySeek, { once: true });
+      }
     }
 
     async function setSource(src, keep = true, autoplay = false, seekOverride = null) {
       const token = ++sourceToken;
+      playAttemptInFlight = false;
       const fallbackPos = Math.max(video.currentTime || 0, lastKnownTime || 0, lastProgressTime || 0);
       const t = seekOverride != null ? Math.max(0, Number(seekOverride) || 0) : keep ? fallbackPos : 0;
       const was = !video.paused;
@@ -1171,7 +1214,7 @@
           applyTrackSelection(activeSubtitleIdx);
         }
         emitState();
-        if (was || autoplay) safePlayWithFallback();
+        if ((was || autoplay) && video.paused) safePlayWithFallback(token);
       };
 
       lastProgressAt = Date.now();
@@ -1275,8 +1318,8 @@
       }
       video.src = nextMediaUrl;
       video.addEventListener("loadedmetadata", ready, { once: true });
-      if (autoplay) {
-        safePlayWithFallback();
+      if (autoplay && t <= 0.5) {
+        safePlayWithFallback(token);
       }
     }
 
@@ -1423,6 +1466,8 @@
       }
     });
     video.addEventListener("pause", () => {
+      clearTimeout(stallWatchTimer);
+      $(".cv-buffer").hidden = true;
       play.textContent = "▶";
       centerPlay.innerHTML = "<span>▶</span>";
       centerPlay.setAttribute("aria-label", "Play video");
@@ -1457,6 +1502,8 @@
       if (!video.paused && !isDraggingControl && !activeSelect) hideControls();
     });
     video.addEventListener("ended", () => {
+      clearTimeout(stallWatchTimer);
+      $(".cv-buffer").hidden = true;
       centerPlay.classList.add("visible");
       wrap.classList.add("cv-ui-visible");
       wrap.classList.add("cv-ended");
@@ -1652,8 +1699,13 @@
     });
 
     const onBufferingEvent = () => {
-      $(".cv-buffer").hidden = false;
-      if (video.paused || video.ended || !activeSource) return;
+      if (video.paused || video.ended || !activeSource) {
+        $(".cv-buffer").hidden = true;
+        return;
+      }
+      if (video.readyState < 3) {
+        $(".cv-buffer").hidden = false;
+      }
       // Once the chosen fast server has started playing, NEVER auto-switch servers on buffering;
       // let the stream buffer and continue smoothly at the current timestamp.
       if (sourceHasPlayed || isSeekingVideo || video.seeking) return;
@@ -1679,6 +1731,10 @@
       }
     });
     video.addEventListener("canplay", () => {
+      clearTimeout(stallWatchTimer);
+      $(".cv-buffer").hidden = true;
+    });
+    video.addEventListener("canplaythrough", () => {
       clearTimeout(stallWatchTimer);
       $(".cv-buffer").hidden = true;
     });
