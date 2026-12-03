@@ -1,5 +1,5 @@
-const ALLOWED_HOSTS = new Set(["cloudflare.pages.dev", "chineverse.pages.dev", "chineverse4k.pages.dev", "moviestreambd.fun", "www.moviestreambd.fun"]);
-const ALLOWED_ORIGINS = new Set(["https://cloudflare.pages.dev", "https://chineverse.pages.dev", "https://chineverse4k.pages.dev", "https://moviestreambd.fun", "https://www.moviestreambd.fun"]);
+const ALLOWED_HOSTS = new Set(["chinevarse.pages.dev", "chineverse.pages.dev", "chineverse4k.pages.dev", "moviestreambd.fun", "www.moviestreambd.fun"]);
+const ALLOWED_ORIGINS = new Set(["https://chinevarse.pages.dev", "https://chineverse.pages.dev", "https://chineverse4k.pages.dev", "https://moviestreambd.fun", "https://www.moviestreambd.fun"]);
 
 function blocked(status, message) {
   return new Response(JSON.stringify({ error: message }), {
