@@ -7,7 +7,14 @@ import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
-import { CHROME_SEC_HEADERS, combineAbortSignals, curlHttpRequest } from "./lib/http-transport.js";
+import {
+  CHROME_SEC_HEADERS,
+  combineAbortSignals,
+  curlFetchMediaResponse,
+  curlHttpRequest,
+  getConfiguredMlbdProxyUrl,
+  isMlbdUpstreamUrl
+} from "./lib/http-transport.js";
 import {
   applyDirectSourceMetadata,
   buildBoundedRangeHeader as buildMediaRangeHeader,
@@ -392,6 +399,25 @@ app.get("/api/moviebox-image/:file", async (req, res) => {
           };
           upstream = await fetchMediaWithRetry(targetUrl, "GET", secHeaders, null, 0, 3500);
         }
+        if (!upstream.ok && getConfiguredMlbdProxyUrl() && (isMlbdUpstreamUrl(targetUrl) || /movielink/i.test(referer) || upstream.status === 403)) {
+          try { await upstream.body?.cancel(); } catch {}
+          const cImg = await curlHttpRequest(targetUrl, {
+            method: "GET",
+            headers: useReferer ? { ...baseHeaders, Referer: referer } : baseHeaders,
+            timeoutMs: 8000,
+            responseType: "buffer",
+            useMlbdProxy: true
+          });
+          if (cImg?.ok && Buffer.isBuffer(cImg.buffer) && cImg.buffer.length > 0) {
+            const rawCt = String(cImg.contentType || "").toLowerCase();
+            if (!rawCt || rawCt.startsWith("image/") || rawCt.includes("octet-stream")) {
+              const ct = rawCt.startsWith("image/") ? rawCt : "image/jpeg";
+              const saved = setCachedImageEntry(targetUrl, ct, cImg.buffer);
+              const etag = saved?.etag || `"${createHash("sha1").update(cImg.buffer).digest("hex").slice(0, 20)}"`;
+              return { ok: true, contentType: ct, body: cImg.buffer, etag };
+            }
+          }
+        }
         if (!upstream.ok) {
           try { await upstream.body?.cancel(); } catch {}
           return { ok: false, status: upstream.status };
@@ -450,17 +476,33 @@ app.get("/api/moviebox-subtitle/:file", async (req, res) => {
   }
   try {
     const subReferer = /movielink/i.test(targetUrl) ? getActiveMlbdReferer() : MOVIEBOX_PLAYER_REFERER;
-    const upstream = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": MOVIEBOX_UA,
-        Referer: subReferer
-      },
-      signal: AbortSignal.timeout(20000)
-    });
-    if (!upstream.ok) {
-      return res.status(upstream.status).send("Subtitle unavailable");
+    let rawText = "";
+    let lastStatus = 502;
+    if (getConfiguredMlbdProxyUrl() && (isMlbdUpstreamUrl(targetUrl) || /movielink/i.test(targetUrl))) {
+      const cSub = await curlHttpRequest(targetUrl, {
+        headers: { "User-Agent": MOVIEBOX_UA, Referer: subReferer },
+        timeoutMs: 20000,
+        useMlbdProxy: true
+      });
+      if (cSub?.ok && cSub.text) {
+        rawText = cSub.text;
+      } else if (cSub?.status) {
+        lastStatus = cSub.status;
+      }
     }
-    const rawText = await upstream.text();
+    if (!rawText) {
+      const upstream = await fetch(targetUrl, {
+        headers: {
+          "User-Agent": MOVIEBOX_UA,
+          Referer: subReferer
+        },
+        signal: AbortSignal.timeout(20000)
+      });
+      if (!upstream.ok) {
+        return res.status(upstream.status || lastStatus).send("Subtitle unavailable");
+      }
+      rawText = await upstream.text();
+    }
     const wantVtt = req.query.vtt === "1" || /\.vtt$/i.test(req.params.file);
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=3600");
@@ -620,6 +662,16 @@ function parseRetryAfterMs(headers, fallbackMs = 1200) {
 }
 
 async function fetchMediaWithRetry(targetUrl, method, headers, clientAbortSignal, retries = 4, connectTimeoutMs = 15000) {
+  if (getConfiguredMlbdProxyUrl() && isMlbdUpstreamUrl(targetUrl)) {
+    try {
+      return await curlFetchMediaResponse(targetUrl, method, headers, clientAbortSignal, {
+        connectTimeoutMs,
+        useMlbdProxy: true
+      });
+    } catch (err) {
+      if (clientAbortSignal?.aborted) throw err;
+    }
+  }
   let lastError = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (clientAbortSignal?.aborted) {
@@ -678,6 +730,21 @@ async function fetchUpstreamMedia(targetUrl, method, headers, clientAbortSignal,
         await upstream.body?.cancel();
       } catch {}
     }
+  }
+  if (upstream.status === 403 && getConfiguredMlbdProxyUrl() && /movielink/i.test(String(headers.get("Referer") || ""))) {
+    try {
+      await upstream.body?.cancel();
+    } catch {}
+    try {
+      const proxied = await curlFetchMediaResponse(targetUrl, method, headers, clientAbortSignal, {
+        connectTimeoutMs,
+        useMlbdProxy: true
+      });
+      if (proxied && (proxied.ok || proxied.status === 206)) {
+        return { upstream: proxied, usedHeaders: headers };
+      }
+      try { await proxied?.body?.cancel(); } catch {}
+    } catch {}
   }
   return { upstream, usedHeaders: headers };
 }
@@ -1463,6 +1530,7 @@ app.get("/api/health", (_req, res) => {
     startedAt: SERVER_STARTED_AT,
     runtimeMode: IS_PORT_NUMBER ? "port" : "cpanel-socket",
     apiKeyConfigured: isCinePulseConfigured(),
+    mlbdProxyConfigured: Boolean(getConfiguredMlbdProxyUrl()),
     activeMlbdMirror: getActiveMlbdReferer(),
     checkedAt: new Date().toISOString()
   });
@@ -2020,27 +2088,43 @@ app.get("/api/mlbd-hls.m3u8", async (req, res) => {
     let rawText = "";
     let finalUrl = targetUrl;
     let lastStatus = 502;
-    try {
-      const upstream = await fetchMediaWithRetry(
-        targetUrl,
-        "GET",
-        hlsHeaders,
-        null,
-        2,
-        20000
-      );
-      lastStatus = upstream.status || 502;
-      if (upstream.ok) {
-        rawText = await upstream.text();
-        finalUrl = upstream.url || targetUrl;
-      } else {
-        try { await upstream.body?.cancel(); } catch {}
+    if (getConfiguredMlbdProxyUrl() && isMlbdUpstreamUrl(targetUrl)) {
+      const curlRes = await curlHttpRequest(targetUrl, {
+        headers: hlsHeaders,
+        timeoutMs: 20000,
+        useMlbdProxy: true
+      });
+      if (curlRes?.ok && curlRes.text) {
+        rawText = curlRes.text;
+        finalUrl = curlRes.finalUrl || targetUrl;
+      } else if (curlRes?.status) {
+        lastStatus = curlRes.status;
       }
-    } catch {}
+    }
+    if (!rawText) {
+      try {
+        const upstream = await fetchMediaWithRetry(
+          targetUrl,
+          "GET",
+          hlsHeaders,
+          null,
+          2,
+          20000
+        );
+        lastStatus = upstream.status || 502;
+        if (upstream.ok) {
+          rawText = await upstream.text();
+          finalUrl = upstream.url || targetUrl;
+        } else {
+          try { await upstream.body?.cancel(); } catch {}
+        }
+      } catch {}
+    }
     if (!rawText) {
       const curlRes = await curlHttpRequest(targetUrl, {
         headers: hlsHeaders,
-        timeoutMs: 20000
+        timeoutMs: 20000,
+        useMlbdProxy: Boolean(getConfiguredMlbdProxyUrl())
       });
       if (curlRes?.ok && curlRes.text) {
         rawText = curlRes.text;
@@ -4703,7 +4787,11 @@ async function buildPooledSearchPayload({ q = "", page = 1, safeMode = false, su
       pool.updatedAt = Date.now();
 
       const mbItems = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.items) ? mbRes.value.items : [];
-      const mlbdRawItems = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.items) ? mlbdRes.value.items : [];
+      const mlbdLiveItems = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.items) ? mlbdRes.value.items : [];
+      const mlbdArchItems = mlbdLiveItems.length < 10 && mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.archiveItems)
+        ? mlbdRes.value.archiveItems
+        : [];
+      const mlbdRawItems = mlbdArchItems.length ? [...mlbdLiveItems, ...mlbdArchItems] : mlbdLiveItems;
       const mlbdBanglaItems = banglaCatRes.status === "fulfilled" && Array.isArray(banglaCatRes.value?.items) ? banglaCatRes.value.items : [];
       const mlbdItems = mlbdBanglaItems.length ? [...mlbdRawItems, ...mlbdBanglaItems] : mlbdRawItems;
       if (nextUp === 1) {

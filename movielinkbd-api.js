@@ -27,7 +27,9 @@ import {
 import {
   CHROME_SEC_HEADERS,
   curlHttpRequest,
+  getConfiguredMlbdProxyUrl,
   isCurlPreferredForHost,
+  isMlbdUpstreamUrl,
   markCurlPreferredForHost
 } from "./lib/http-transport.js";
 import {
@@ -873,9 +875,13 @@ async function fetchMirrorOnce(baseUrl, pathWithQuery, extraHeaders = {}, timeou
     };
   };
 
-  if (isCurlPreferredForHost(currentUrl)) {
+  const mlbdProxyActive = Boolean(getConfiguredMlbdProxyUrl()) && isMlbdUpstreamUrl(currentUrl);
+  if (mlbdProxyActive || isCurlPreferredForHost(currentUrl)) {
     const curlOut = await tryCurl(currentUrl);
     if (curlOut && !curlOut.blockedRedirect && curlOut.res.ok && !isCloudflareBlockedResponse(curlOut.res.status, curlOut.res.headers, curlOut.text)) {
+      return curlOut;
+    }
+    if (mlbdProxyActive && curlOut) {
       return curlOut;
     }
   }
@@ -1993,8 +1999,20 @@ async function fetchMlbdComPage(pagePath = "/") {
     ...CHROME_SEC_HEADERS,
     "User-Agent": MOVIEBOX_UA
   };
+  const targetUrl = `https://movielinkbd.com${clean}`;
+  if (getConfiguredMlbdProxyUrl()) {
+    const cRes = await curlHttpRequest(targetUrl, {
+      method: "GET",
+      headers,
+      timeoutMs: 12000,
+      useMlbdProxy: true
+    });
+    if (cRes?.ok && cRes.text) {
+      return setCached(cacheKey, cRes.text, 180000);
+    }
+  }
   try {
-    const res = await fetch(`https://movielinkbd.com${clean}`, {
+    const res = await fetch(targetUrl, {
       headers,
       redirect: "follow",
       signal: AbortSignal.timeout(12000)
@@ -2005,7 +2023,7 @@ async function fetchMlbdComPage(pagePath = "/") {
     }
   } catch {}
 
-  const cRes = await curlHttpRequest(`https://movielinkbd.com${clean}`, {
+  const cRes = await curlHttpRequest(targetUrl, {
     method: "GET",
     headers,
     timeoutMs: 12000
@@ -2606,13 +2624,23 @@ async function getMlbdComSitemapPaths() {
   if (cached) return cached;
   try {
     let xml = "";
-    try {
-      const res = await fetch("https://movielinkbd.com/sitemap.xml", {
+    if (getConfiguredMlbdProxyUrl()) {
+      const cRes = await curlHttpRequest("https://movielinkbd.com/sitemap.xml", {
         headers: { ...CHROME_SEC_HEADERS, "User-Agent": MOVIEBOX_UA, Accept: "application/xml,text/xml,*/*" },
-        signal: AbortSignal.timeout(8000)
+        timeoutMs: 8000,
+        useMlbdProxy: true
       });
-      if (res.ok) xml = await res.text();
-    } catch {}
+      if (cRes?.ok && cRes.text) xml = cRes.text;
+    }
+    if (!xml) {
+      try {
+        const res = await fetch("https://movielinkbd.com/sitemap.xml", {
+          headers: { ...CHROME_SEC_HEADERS, "User-Agent": MOVIEBOX_UA, Accept: "application/xml,text/xml,*/*" },
+          signal: AbortSignal.timeout(8000)
+        });
+        if (res.ok) xml = await res.text();
+      } catch {}
+    }
     if (!xml) {
       const cRes = await curlHttpRequest("https://movielinkbd.com/sitemap.xml", {
         headers: { ...CHROME_SEC_HEADERS, "User-Agent": MOVIEBOX_UA, Accept: "application/xml,text/xml,*/*" },
