@@ -2462,9 +2462,9 @@
       statusEl.textContent = "Loading featured movies and dramas…";
     }
 
-    loadSportsPreview(renderedFromCache ? 0 : 250);
-    setTimeout(() => loadReelsPreview(), renderedFromCache ? 200 : 350);
-    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 280 : 450);
+    loadSportsPreview(renderedFromCache ? 0 : 900);
+    setTimeout(() => loadReelsPreview(), renderedFromCache ? 200 : 1300);
+    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 280 : 1700);
 
     try {
       let d = null;
@@ -2899,5 +2899,5 @@
   setTimeout(() => {
     loadNotifications(false);
     connectLiveEvents();
-  }, 600);
+  }, 2400);
 })();

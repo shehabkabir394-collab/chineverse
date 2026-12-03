@@ -75,56 +75,37 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261202-4";
-const API_CACHE = "moviestreambd-api-v20261202-4";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261203-1";
+const API_CACHE = "moviestreambd-api-v20261203-1";
 const PRECACHE_URLS = [
   "/",
-  "/index.html",
-  "/saved.html",
-  "/watch.html",
-  "/catalog.html",
-  "/download.html",
-  "/sports.html",
-  "/reels.html",
-  "/platform.html",
-  "/privacy.html",
   "/manifest.webmanifest",
   "/favicon.svg",
-  "/images/moviestreambd-logo.svg",
-  "/images/pwa-192x192.png",
-  "/images/pwa-512x512.png",
-  "/images/pwa-maskable-512x512.png",
-  "/images/apple-touch-icon.png",
   "/css/cineverse-app-redesign.css",
   "/css/movie-api-account.css",
   "/css/liquid-glass-theme.css",
-  "/css/watch-enhancements.css",
-  "/css/style.css",
-  "/css/movie-api.css",
   "/js/movie-api-home.js",
   "/js/movie-api-discovery.js",
-  "/js/movie-api-account.js",
-  "/js/offline-downloads.js",
-  "/js/saved.js",
-  "/js/player.js",
-  "/js/movie-api-watch.js",
-  "/js/movie-api-catalog.js",
-  "/js/movie-api-download.js"
+  "/js/movie-api-account.js"
 ];
 
 async function precacheAppShell() {
   try {
+    await new Promise(resolve => setTimeout(resolve, 1200));
     const cache = await caches.open(APP_SHELL_CACHE);
-    await Promise.allSettled(
-      PRECACHE_URLS.map(async url => {
-        try {
-          const res = await fetch(url, { cache: "no-cache" });
-          if (res && res.ok && !res.redirected && new URL(res.url).origin === self.location.origin) {
-            await cache.put(url, res);
-          }
-        } catch {}
-      })
-    );
+    for (let i = 0; i < PRECACHE_URLS.length; i += 2) {
+      const batch = PRECACHE_URLS.slice(i, i + 2);
+      await Promise.allSettled(
+        batch.map(async url => {
+          try {
+            const res = await fetch(url, { cache: "default" });
+            if (res && res.ok && !res.redirected && new URL(res.url).origin === self.location.origin) {
+              await cache.put(url, res);
+            }
+          } catch {}
+        })
+      );
+    }
   } catch {}
 }
 

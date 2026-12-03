@@ -274,10 +274,17 @@
         })
         .catch(() => {});
     };
+    const scheduleRegister = () => {
+      if (typeof window.requestIdleCallback === "function") {
+        window.requestIdleCallback(() => setTimeout(registerNow, 1800), { timeout: 4000 });
+      } else {
+        setTimeout(registerNow, 3000);
+      }
+    };
     if (document.readyState === "complete") {
-      registerNow();
+      scheduleRegister();
     } else {
-      window.addEventListener("load", registerNow, { once: true });
+      window.addEventListener("load", scheduleRegister, { once: true });
     }
   }
 
