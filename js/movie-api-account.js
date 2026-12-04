@@ -232,7 +232,14 @@
     if (e.key === SCROLL_PROGRESS_KEY) scheduleScrollProgressUpdate();
   });
   if (typeof ResizeObserver === "function" && document.body) {
-    new ResizeObserver(scheduleScrollProgressUpdate).observe(document.body);
+    let bodyResizeTimer = 0;
+    new ResizeObserver(() => {
+      if (bodyResizeTimer) clearTimeout(bodyResizeTimer);
+      bodyResizeTimer = setTimeout(() => {
+        bodyResizeTimer = 0;
+        scheduleScrollProgressUpdate();
+      }, 180);
+    }).observe(document.body);
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", scheduleScrollProgressUpdate, { once: true });

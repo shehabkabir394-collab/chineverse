@@ -749,8 +749,30 @@
         fetch(`/api/movie-api/catalog?category=${encodeURIComponent(cat)}&page=${pg}`, { priority: "low" }).catch(() => {});
       }
     };
-    document.addEventListener("pointerdown", e => maybePrefetch(e.target), { passive: true, capture: true });
-    document.addEventListener("mouseenter", e => maybePrefetch(e.target), { passive: true, capture: true });
+    let hoverPrefetchTimer = 0;
+    let hoverPrefetchLink = null;
+    const triggerBoundedPrefetch = target => {
+      if (prefetched.size >= 12) return;
+      maybePrefetch(target);
+    };
+    document.addEventListener("pointerdown", e => triggerBoundedPrefetch(e.target), { passive: true, capture: true });
+    document.addEventListener("pointerover", e => {
+      const a = e.target?.closest?.("a[href]");
+      if (!a || a === hoverPrefetchLink || prefetched.size >= 12) return;
+      hoverPrefetchLink = a;
+      clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = setTimeout(() => {
+        if (hoverPrefetchLink === a) triggerBoundedPrefetch(a);
+      }, 180);
+    }, { passive: true, capture: true });
+    document.addEventListener("pointerout", e => {
+      if (!hoverPrefetchLink) return;
+      const a = e.target?.closest?.("a[href]");
+      if (a === hoverPrefetchLink && !a.contains(e.relatedTarget)) {
+        clearTimeout(hoverPrefetchTimer);
+        hoverPrefetchLink = null;
+      }
+    }, { passive: true, capture: true });
   }
 
   bindTriggers();

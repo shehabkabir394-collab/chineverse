@@ -382,9 +382,9 @@ function convertSrtToVtt(rawText) {
   return `WEBVTT\n\n${cues.join("\n\n")}\n`;
 }
 
-const IMAGE_CACHE_MAX_ENTRIES = 200;
+const IMAGE_CACHE_MAX_ENTRIES = 900;
 const IMAGE_CACHE_MAX_BYTES = 1024 * 1024;
-const IMAGE_CACHE_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+const IMAGE_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 const IMAGE_CACHE_TTL_MS = 12 * 3600 * 1000;
 const IMAGE_ERR_TTL_MS = 45 * 1000;
 const IMAGE_CACHE_CONTROL = "public, max-age=604800, s-maxage=2592000, stale-while-revalidate=86400";
@@ -821,10 +821,10 @@ app.get("/api/sports-hls/:file", async (req, res) => {
   }
 });
 
-const MAX_STREAM_CHUNK = 16 * 1024 * 1024;
-const INITIAL_STREAM_CHUNK = 12 * 1024 * 1024;
-const MAX_STREAM_CHUNK_SAVER = 12 * 1024 * 1024;
-const INITIAL_STREAM_CHUNK_SAVER = 9 * 1024 * 1024;
+const MAX_STREAM_CHUNK = 4 * 1024 * 1024;
+const INITIAL_STREAM_CHUNK = 2 * 1024 * 1024;
+const MAX_STREAM_CHUNK_SAVER = 1536 * 1024;
+const INITIAL_STREAM_CHUNK_SAVER = 1 * 1024 * 1024;
 
 function buildBoundedRangeHeader(rawRange, preserveUnbounded = false, dataSaver = false) {
   return buildMediaRangeHeader(rawRange, preserveUnbounded, dataSaver, {
@@ -2885,6 +2885,31 @@ function resolveProbeTargetForSource(src) {
   return null;
 }
 
+const streamResolutionCache = new Map();
+const STREAM_RES_CACHE_TTL_MS = 45000;
+const STREAM_RES_CACHE_MAX = 120;
+
+function getCachedStreamResolution(key) {
+  const hit = streamResolutionCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > STREAM_RES_CACHE_TTL_MS) {
+    streamResolutionCache.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function setCachedStreamResolution(key, payload) {
+  if (!key || !payload || !Array.isArray(payload.sources) || !payload.sources.length) return;
+  if (streamResolutionCache.has(key)) streamResolutionCache.delete(key);
+  streamResolutionCache.set(key, { at: Date.now(), payload });
+  while (streamResolutionCache.size > STREAM_RES_CACHE_MAX) {
+    const oldest = streamResolutionCache.keys().next().value;
+    if (!oldest) break;
+    streamResolutionCache.delete(oldest);
+  }
+}
+
 async function probeSingleSourceSpeed(probe) {
   if (!probe?.targetUrl || !probe?.hostKey) return null;
   const cacheKey = `${probe.hostKey}:${probe.isPlaylist ? "hls" : "mp4"}`;
@@ -2897,7 +2922,7 @@ async function probeSingleSourceSpeed(probe) {
     };
   }
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 2400);
+  const timer = setTimeout(() => ac.abort(), 1200);
   const t0 = performance.now();
   const canTryDirectNoReferer = !probe.isPlaylist && !isKnownProtectedMediaHost(probe.targetUrl);
   try {
@@ -3075,22 +3100,30 @@ async function probeAndRankStreamPayload(payload) {
     const latencyMs = stats ? stats.latencyMs : 500;
     const bps = stats ? stats.bps : 0;
     const isHls = /\.m3u8(?:$|[?#])/i.test(String(deliveredSrc?.url || "")) || /hls/i.test(String(deliveredSrc?.format || ""));
+    const severelyThrottledMp4 = !isHls && serverOk && bps > 0 && bps < 12000;
+    const slowFor1080 = !isHls && serverOk && bps > 0 && bps < 380000;
     const fastBonus = serverOk ? Math.max(0, 2000 - latencyMs) + Math.min(800, Math.round(bps / 15000)) : -100000;
-    const directBonus = deliveredSrc?.directPlayback && serverOk ? 250 : 0;
+    const directBonus = deliveredSrc?.directPlayback && serverOk && !severelyThrottledMp4 ? 250 : 0;
     const qualScore = qualityRank(deliveredSrc?.quality) || (isHls ? 720 : 480);
-    // Keep healthy fast servers strictly on top; favor 1080p/720p over heavy 4K (2160p) for smooth Auto playback
-    const autoQualScore = qualScore > 1080 ? 600 : qualScore;
-    const speedTier = !serverOk ? 0 : latencyMs <= 220 ? 4 : latencyMs <= 450 ? 3 : latencyMs <= 900 ? 2 : 1;
+    // Prefer adaptive HLS and healthy 720p/1080p streams; avoid forcing heavy 1080p MP4s when CDN throughput is limited
+    const autoQualScore = isHls
+      ? 1250
+      : qualScore > 1080
+        ? 550
+        : (qualScore >= 1080 && slowFor1080)
+          ? 640
+          : qualScore;
+    const speedTier = (!serverOk || severelyThrottledMp4) ? 0 : latencyMs <= 220 ? 4 : latencyMs <= 450 ? 3 : latencyMs <= 900 ? 2 : 1;
     const totalScore = speedTier * 10000 + fastBonus + directBonus + (serverOk ? autoQualScore * 2 : 0);
     return {
       idx,
       totalScore,
       source: {
         ...deliveredSrc,
-        serverOk,
+        serverOk: serverOk && !severelyThrottledMp4,
         serverLatencyMs: latencyMs,
         ...(bps > 0 ? { serverBps: bps } : {}),
-        ...(serverOk && latencyMs <= 450 ? { autoFast: true } : {})
+        ...(serverOk && !severelyThrottledMp4 && latencyMs <= 450 ? { autoFast: true } : {})
       }
     };
   });
@@ -3156,15 +3189,20 @@ app.all("/api/movie-api/*", async (req, res) => {
     }
 
     if (legacy === "stream" && isMlbdPath(reqPath)) {
-      const payload = await probeAndRankStreamPayload(
-        await getMlbdStream({
-          path: reqPath,
-          se: query.get("se") || 0,
-          ep: query.get("ep") || 1,
-          title: String(query.get("title") || ""),
-          dubLock: query.get("dubLock") === "1"
-        })
-      );
+      const mlCacheKey = `mlbd:${reqPath}:${query.get("se") || 0}:${query.get("ep") || 1}:${query.get("dubLock") === "1" ? 1 : 0}`;
+      let payload = getCachedStreamResolution(mlCacheKey);
+      if (!payload) {
+        payload = await probeAndRankStreamPayload(
+          await getMlbdStream({
+            path: reqPath,
+            se: query.get("se") || 0,
+            ep: query.get("ep") || 1,
+            title: String(query.get("title") || ""),
+            dubLock: query.get("dubLock") === "1"
+          })
+        );
+        setCachedStreamResolution(mlCacheKey, payload);
+      }
       recordStreamEvent({
         title: query.get("title") || reqPath,
         subjectId: reqPath,
@@ -3949,6 +3987,16 @@ app.all("/api/movie-api/*", async (req, res) => {
       return sendPreGzipped(req, res, out, hasItems ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
     }
 
+    let mbCacheKey = "";
+    if (legacy === "stream") {
+      mbCacheKey = `mb:${query.get("subjectId") || ""}:${query.get("path") || ""}:${query.get("se") || 0}:${query.get("ep") || 0}:${query.get("dubLock") === "1" ? 1 : 0}`;
+      const cachedMbStream = getCachedStreamResolution(mbCacheKey);
+      if (cachedMbStream) {
+        res.setHeader("Cache-Control", "no-store");
+        return res.status(200).json(cachedMbStream);
+      }
+    }
+
     let payload = await handleMovieBoxRoute(legacy, query);
     if (
       isCinePulseConfigured() &&
@@ -3979,7 +4027,7 @@ app.all("/api/movie-api/*", async (req, res) => {
           ? payload.stream.sources
           : [];
       let sourceCount = curSources.length;
-      const topSourceSlowOrBad = sourceCount > 0 && (!curSources[0]?.serverOk || Number(curSources[0]?.serverLatencyMs || 0) > 700);
+      const topSourceSlowOrBad = sourceCount > 0 && (!curSources[0]?.serverOk || Number(curSources[0]?.serverLatencyMs || 0) > 1400);
       const reqTitle = String(query.get("title") || "").trim();
       if ((sourceCount === 0 || topSourceSlowOrBad) && reqTitle) {
         try {
@@ -4071,6 +4119,9 @@ app.all("/api/movie-api/*", async (req, res) => {
         message: payload?.message || payload?.error || "",
         durationMs: Date.now() - startedAt
       };
+      if (sourceCount > 0) {
+        setCachedStreamResolution(mbCacheKey, payload);
+      }
       recordStreamEvent(evt);
       if (sourceCount === 0 || evt.status >= 400) {
         console.warn("[MovieBox stream empty/error]", JSON.stringify(evt));
@@ -6096,7 +6147,7 @@ const startPeriodicAutoSync = () => {
     } catch {} finally {
       liveFeatures.syncState.syncing = false;
     }
-  }, 60_000);
+  }, 180_000);
   autoSyncInterval.unref?.();
 };
 

@@ -917,7 +917,7 @@
     if (video) {
       video.controls = false;
       video.style.opacity = "0";
-      video.style.visibility = "hidden";
+      video.style.visibility = "";
     }
 
     root.querySelectorAll("[data-watch-ep]").forEach(b => b.classList.toggle("active", Number(b.dataset.watchEp) === idx));

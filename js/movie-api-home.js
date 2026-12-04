@@ -1901,7 +1901,7 @@
       return;
     }
 
-    const initialCount = 6;
+    const initialCount = 3;
     const firstBatch = allShelves.slice(0, initialCount);
     const restBatch = allShelves.slice(initialCount);
     sectionsRoot.innerHTML = firstBatch.map((s, idx) => buildShelfHtml(s, idx)).join("");
@@ -1909,7 +1909,7 @@
 
     if (restBatch.length) {
       let cursor = 0;
-      const chunkSize = 4;
+      const chunkSize = 3;
       const sentinel = document.createElement("div");
       sentinel.id = "cvShelfSentinel";
       sentinel.style.height = "1px";
@@ -1939,7 +1939,7 @@
           if (entries.some(en => en.isIntersecting)) {
             appendNextChunk();
           }
-        }, { rootMargin: "1600px 0px" });
+        }, { rootMargin: "550px 0px" });
         shelfObserver.observe(sentinel);
       } else {
         const scheduleNext = () => {
@@ -2462,9 +2462,9 @@
       statusEl.textContent = "Loading featured movies and dramas…";
     }
 
-    loadSportsPreview(renderedFromCache ? 0 : 900);
-    setTimeout(() => loadReelsPreview(), renderedFromCache ? 200 : 1300);
-    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 280 : 1700);
+    loadSportsPreview(renderedFromCache ? 500 : 1100);
+    setTimeout(() => loadReelsPreview(), renderedFromCache ? 900 : 1600);
+    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 1300 : 2100);
 
     try {
       let d = null;

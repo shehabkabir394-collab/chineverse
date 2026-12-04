@@ -2751,7 +2751,7 @@ export async function handleMovieBoxRoute(legacy, query) {
       const subtitles = sources.length
         ? await Promise.race([
             loadSubtitlesSafe(),
-            new Promise(resolve => setTimeout(() => resolve([]), 1800))
+            new Promise(resolve => setTimeout(() => resolve([]), 900))
           ])
         : [];
 
