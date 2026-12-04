@@ -138,7 +138,8 @@ const liveFeatures = createLiveFeaturesService({
   movieboxPlayerReferer: MOVIEBOX_PLAYER_REFERER,
   movieboxUa: MOVIEBOX_UA,
   cinepulseUpstream: CINEPULSE_UPSTREAM,
-  getCinepulseApiKey: () => process.env.CINEPULSE_API_KEY
+  getCinepulseApiKey: () => process.env.CINEPULSE_API_KEY,
+  openUpstreamResponse: (...args) => openMediaUpstreamForHls(...args)
 });
 
 app.set("trust proxy", true);
@@ -235,7 +236,22 @@ async function relayStreamToExpress(req, res, pathAndQuery, opts = {}) {
 
     const upstream = relayed.response;
     const loc = upstream.headers.get("location");
-    if (opts.onlySuccess && !upstream.ok && upstream.status !== 206 && !(upstream.status >= 300 && upstream.status < 400 && loc)) {
+    const relayCt = upstream.headers.get("content-type") || "";
+    const relayCl = Number(upstream.headers.get("content-length") || 0);
+    const relayInvalidBody =
+      opts.onlySuccess &&
+      !opts.allowNonVideo &&
+      isNonVideoPayloadHeaders({
+        contentType: relayCt,
+        status: upstream.status,
+        contentLength: relayCl,
+        isHlsSegment: Boolean(opts.isHlsSegment),
+        isSubtitle: Boolean(opts.isSubtitle)
+      });
+    if (
+      opts.onlySuccess &&
+      (relayInvalidBody || (!upstream.ok && upstream.status !== 206 && !(upstream.status >= 300 && upstream.status < 400 && loc)))
+    ) {
       try { await upstream.body?.cancel(); } catch {}
       return false;
     }
@@ -910,39 +926,126 @@ async function fetchMediaWithRetry(targetUrl, method, headers, clientAbortSignal
 }
 
 async function fetchUpstreamMedia(targetUrl, method, headers, clientAbortSignal, retries = 4, connectTimeoutMs = 30000) {
-  let upstream = await fetchMediaWithRetry(targetUrl, method, headers, clientAbortSignal, retries, connectTimeoutMs);
-  if (upstream.status === 403 && headers.get("Referer") === MOVIEBOX_PLAYER_REFERER) {
-    try {
-      await upstream.body?.cancel();
-    } catch {}
-    for (const altRef of ["https://moviebox.ph/", "https://movie-box.co/", MOVIEBOX_REFERER]) {
+  const movieboxReferers = [MOVIEBOX_PLAYER_REFERER, "https://moviebox.ph/", "https://movie-box.co/", MOVIEBOX_REFERER, "https://aoneroom.com/"];
+  const initialRef = String(headers.get("Referer") || "");
+  const isMovieboxReq = movieboxReferers.includes(initialRef) || /aoneroom\.com|hakunaymatata\.com|moviebox|movie-box/i.test(targetUrl);
+
+  let upstream = null;
+  let fetchErr = null;
+  try {
+    upstream = await fetchMediaWithRetry(targetUrl, method, headers, clientAbortSignal, retries, connectTimeoutMs);
+  } catch (err) {
+    if (clientAbortSignal?.aborted) throw err;
+    fetchErr = err;
+  }
+
+  if (upstream && (upstream.status === 403 || upstream.status === 429) && isMovieboxReq) {
+    try { await upstream.body?.cancel(); } catch {}
+    for (const altRef of movieboxReferers) {
+      if (altRef === initialRef) continue;
       const altHeaders = new Headers(headers);
       altHeaders.set("Referer", altRef);
-      upstream = await fetchMediaWithRetry(targetUrl, method, altHeaders, clientAbortSignal, 1, connectTimeoutMs);
-      if (upstream.ok || upstream.status === 206) {
-        return { upstream, usedHeaders: altHeaders };
-      }
       try {
-        await upstream.body?.cancel();
-      } catch {}
+        const altUp = await fetchMediaWithRetry(targetUrl, method, altHeaders, clientAbortSignal, 0, connectTimeoutMs);
+        if (altUp.ok || altUp.status === 206) {
+          return { upstream: altUp, usedHeaders: altHeaders };
+        }
+        try { await altUp.body?.cancel(); } catch {}
+        upstream = altUp;
+      } catch (err) {
+        if (clientAbortSignal?.aborted) throw err;
+      }
     }
   }
-  if (upstream.status === 403 && getConfiguredMlbdProxyUrl() && /movielink/i.test(String(headers.get("Referer") || ""))) {
-    try {
-      await upstream.body?.cancel();
-    } catch {}
-    try {
-      const proxied = await curlFetchMediaResponse(targetUrl, method, headers, clientAbortSignal, {
-        connectTimeoutMs,
-        useMlbdProxy: true
-      });
-      if (proxied && (proxied.ok || proxied.status === 206)) {
-        return { upstream: proxied, usedHeaders: headers };
+
+  const shouldTryCurlFallback =
+    Boolean(isMovieboxReq || /movielink/i.test(initialRef) || isMlbdUpstreamUrl(targetUrl)) &&
+    (!upstream || upstream.status === 403 || upstream.status === 429);
+  if (shouldTryCurlFallback) {
+    try { await upstream?.body?.cancel(); } catch {}
+    const useMlbdProxy = Boolean(getConfiguredMlbdProxyUrl() && (/movielink/i.test(initialRef) || isMlbdUpstreamUrl(targetUrl)));
+    const curlRefs = isMovieboxReq ? [initialRef || MOVIEBOX_PLAYER_REFERER, "https://moviebox01.com/", "https://movie-box.co/"] : [initialRef];
+    for (const cRef of [...new Set(curlRefs)]) {
+      const curlHeaders = new Headers(headers);
+      if (cRef) curlHeaders.set("Referer", cRef);
+      try {
+        const proxied = await curlFetchMediaResponse(targetUrl, method, curlHeaders, clientAbortSignal, {
+          connectTimeoutMs,
+          useMlbdProxy
+        });
+        if (proxied && (proxied.ok || proxied.status === 206)) {
+          return { upstream: proxied, usedHeaders: curlHeaders };
+        }
+        try { await proxied?.body?.cancel(); } catch {}
+      } catch (err) {
+        if (clientAbortSignal?.aborted) throw err;
       }
-      try { await proxied?.body?.cancel(); } catch {}
-    } catch {}
+    }
+  }
+
+  if (!upstream) {
+    throw fetchErr || new Error("Media upstream unavailable");
   }
   return { upstream, usedHeaders: headers };
+}
+
+async function openMediaUpstreamForHls({ targetUrl, headers = {}, method = "GET", range = "", rawSourcePath = "", signal = null } = {}) {
+  const reqHeaders = new Headers({
+    "User-Agent": MOVIEBOX_UA,
+    Accept: "*/*",
+    ...headers
+  });
+  if (range) reqHeaders.set("Range", range);
+  try {
+    const { upstream } = await fetchUpstreamMedia(targetUrl, method, reqHeaders, signal, 2, 15000);
+    const ct = upstream.headers.get("content-type") || "";
+    const cl = Number(upstream.headers.get("content-length") || 0);
+    const cr = parseContentRangeInfo(upstream.headers.get("content-range"));
+    if (
+      (upstream.ok || upstream.status === 206) &&
+      !isNonVideoPayloadHeaders({
+        contentType: ct,
+        status: upstream.status,
+        contentLength: cl,
+        totalBytes: cr?.total || 0
+      })
+    ) {
+      return upstream;
+    }
+    try { await upstream.body?.cancel(); } catch {}
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+  if (rawSourcePath && (rawSourcePath.startsWith("/api/cinepulse-media") || rawSourcePath.startsWith("/api/mlbd-stream.mp4"))) {
+    const relayHeaders = { Accept: "*/*" };
+    if (range) relayHeaders.Range = range;
+    const relayed = await fetchResponseFromCloudflareRelay(rawSourcePath, {
+      method,
+      headers: relayHeaders,
+      redirect: "follow",
+      timeoutMs: 25000,
+      signal
+    });
+    if (relayed?.ok && relayed.response) {
+      const rUp = relayed.response;
+      const rCt = rUp.headers.get("content-type") || "";
+      const rCl = Number(rUp.headers.get("content-length") || 0);
+      const rCr = parseContentRangeInfo(rUp.headers.get("content-range"));
+      if (
+        (rUp.ok || rUp.status === 206) &&
+        !isNonVideoPayloadHeaders({
+          contentType: rCt,
+          status: rUp.status,
+          contentLength: rCl,
+          totalBytes: rCr?.total || 0
+        })
+      ) {
+        return rUp;
+      }
+      try { await rUp.body?.cancel(); } catch {}
+    }
+  }
+  return null;
 }
 
 function parseContentRangeInfo(headerVal) {
@@ -1660,7 +1763,7 @@ app.all("/api/cinepulse-media", async (req, res) => {
   const canFallbackToCf = getEligibleRelayBases(req).length > 0 && !isCloudflareStrictOnly();
 
   if (shouldPreferCloudflareRelay(req)) {
-    if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000 })) return;
+    if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000, onlySuccess: !isCloudflareStrictOnly() })) return;
     if (isCloudflareStrictOnly()) {
       return res.status(502).type("text/plain").send("Media upstream unavailable");
     }
@@ -1669,7 +1772,7 @@ app.all("/api/cinepulse-media", async (req, res) => {
   if (mbToken) {
     const targetUrl = verifyMediaToken(mbToken);
     if (!targetUrl) {
-      if (canFallbackToCf && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000 }))) return;
+      if (canFallbackToCf && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000, onlySuccess: true }))) return;
       return res.status(400).type("text/plain").send("Invalid or expired media token");
     }
     try {
@@ -1683,7 +1786,7 @@ app.all("/api/cinepulse-media", async (req, res) => {
         { dataSaver, throwOnInvalid: canFallbackToCf }
       );
     } catch (error) {
-      if (!res.headersSent && canFallbackToCf && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000 }))) return;
+      if (!res.headersSent && canFallbackToCf && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000, onlySuccess: true }))) return;
       console.error("[cinepulse-media upstream error]", error?.name, error?.message, error?.cause?.code || "");
       if (!res.headersSent) {
         return res.status(502).type("text/plain").send(
@@ -1699,7 +1802,7 @@ app.all("/api/cinepulse-media", async (req, res) => {
   const token = String(rawToken || "").trim();
   if (!apiKey || !/^cp1[A-Za-z0-9._~-]{8,2048}$/.test(token)) {
     if (canFallbackToCf && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(token)) {
-      if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000 })) return;
+      if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000, onlySuccess: true })) return;
     }
     return res.status(400).type("text/plain").send("Invalid or missing media token");
   }
@@ -1714,7 +1817,7 @@ app.all("/api/cinepulse-media", async (req, res) => {
       { dataSaver, throwOnInvalid: canFallbackToCf }
     );
   } catch (error) {
-    if (!res.headersSent && canFallbackToCf && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000 }))) return;
+    if (!res.headersSent && canFallbackToCf && (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000, onlySuccess: true }))) return;
     console.error("[cinepulse-media fallback error]", error?.name, error?.message);
     if (!res.headersSent) {
       return res.status(502).type("text/plain").send(
@@ -1992,9 +2095,21 @@ app.all("/api/v1/sync", async (req, res) => {
 });
 
 // === 4. iOS Safari MKV-to-HLS Live Transcoder ===
-app.options("/api/ios-hls/:token/:file", (req, res) => liveFeatures.handleIosHlsRequest(req, res));
-app.get("/api/ios-hls/:token/:file", (req, res) => liveFeatures.handleIosHlsRequest(req, res));
-app.head("/api/ios-hls/:token/:file", (req, res) => liveFeatures.handleIosHlsRequest(req, res));
+const handleSafeIosHls = async (req, res) => {
+  try {
+    await liveFeatures.handleIosHlsRequest(req, res);
+  } catch (err) {
+    console.error("[ios-hls route error]", err?.message || err);
+    if (!res.headersSent) {
+      res.status(502).type("text/plain").send("HLS proxy error");
+    } else if (!res.writableEnded) {
+      try { res.end(); } catch {}
+    }
+  }
+};
+app.options("/api/ios-hls/:token/:file", handleSafeIosHls);
+app.get("/api/ios-hls/:token/:file", handleSafeIosHls);
+app.head("/api/ios-hls/:token/:file", handleSafeIosHls);
 
 // === 5. Embedded MKV Subtitle Extractor ===
 app.get("/api/subtitles/extract", async (req, res) => {
