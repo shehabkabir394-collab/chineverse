@@ -1,5 +1,5 @@
 import { MOVIEBOX_UA, configureMediaSecret } from "../../moviebox-api.js";
-import { getActiveMlbdReferer, resolveSafeMlbdToken } from "../../movielinkbd-api.js";
+import { MLBD_MIRRORS, getActiveMlbdReferer, resolveSafeMlbdToken } from "../../movielinkbd-api.js";
 import { parseClientRangeHeader } from "../../lib/media-delivery.js";
 
 function buildDownloadDisposition(rawName) {
@@ -56,6 +56,19 @@ export async function onRequest({ request, env }) {
 
   try {
     let upstream = await fetchWithConnectTimeout(targetUrl, request.method, reqHeaders, 30000);
+    if (upstream.status === 403 || upstream.status === 429) {
+      try { await upstream.body?.cancel(); } catch {}
+      const triedRef = reqHeaders.get("Referer") || "";
+      for (const mirror of MLBD_MIRRORS.slice(0, 4)) {
+        const altRef = `${mirror.baseUrl}/`;
+        if (altRef === triedRef) continue;
+        const altHeaders = new Headers(reqHeaders);
+        altHeaders.set("Referer", altRef);
+        upstream = await fetchWithConnectTimeout(targetUrl, request.method, altHeaders, 20000);
+        if (upstream.ok || upstream.status === 206) break;
+        try { await upstream.body?.cancel(); } catch {}
+      }
+    }
     if (request.method === "GET" && isResumeRange && upstream.status === 200 && ifRange) {
       try { await upstream.body?.cancel(); } catch {}
       const retryHeaders = new Headers(reqHeaders);

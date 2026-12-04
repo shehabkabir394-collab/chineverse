@@ -948,15 +948,18 @@
     try {
       const qs = buildStreamQs(idx, opts);
       const cacheKey = qs.toString();
+      const bypassCache = Boolean(opts.bypassCache);
+      if (bypassCache) streamCache.delete(cacheKey);
       let r, payload;
-      const cachedStream = !opts.retryCount && streamCache.get(cacheKey);
+      const cachedStream = !opts.retryCount && !bypassCache && streamCache.get(cacheKey);
       if (cachedStream && Date.now() - cachedStream.at < 120000) {
         r = { ok: true };
         payload = cachedStream.payload;
       } else {
         try {
-          ({ res: r, data: payload } = await safeFetchJson(`/api/movie-api/stream?${cacheKey}`, { cache: "no-store" }));
-          if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length) {
+          const streamFetchUrl = `/api/movie-api/stream?${cacheKey}${bypassCache ? "&fresh=1" : ""}`;
+          ({ res: r, data: payload } = await safeFetchJson(streamFetchUrl, { cache: "no-store" }));
+          if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length && !payload?.isTrailer) {
             streamCache.set(cacheKey, { payload, at: Date.now() });
           }
         } catch (fetchErr) {
@@ -1154,7 +1157,7 @@
           });
           box.querySelector("[data-retry-stream]")?.addEventListener("click", () => {
             box.remove();
-            playEpisode(idx, { ...opts, retryCount: 0 });
+            playEpisode(idx, { ...opts, retryCount: 0, bypassCache: true });
           });
           box.querySelector("[data-switch-alt-dub]")?.addEventListener("click", () => {
             box.remove();
@@ -1202,7 +1205,8 @@
       currentSubtitles = subtitles;
       refreshOfflineBar();
 
-      if (!directSources.length && embedSources.length) {
+      const mountEmbedFallbackStage = embedList => {
+        if (!Array.isArray(embedList) || !embedList.length) return false;
         if (video) {
           try { video.pause(); } catch {}
           video.controls = false;
@@ -1210,65 +1214,104 @@
           video.style.visibility = "hidden";
         }
         const stage = root.querySelector(".cv-player-stage");
-        if (stage) {
-          const usedLabels = new Map();
-          const labeledEmbeds = embedSources.map((srv, si) => {
-            const urlStr = String(srv?.url || "");
-            let baseLabel = String(srv?.provider || "").trim();
-            if (!baseLabel || /^moviebox direct$/i.test(baseLabel)) {
-              baseLabel = /2embed/i.test(urlStr) ? "Cloud Server 2" : `Cloud Server ${si + 1}`;
-            }
-            const count = (usedLabels.get(baseLabel.toLowerCase()) || 0) + 1;
-            usedLabels.set(baseLabel.toLowerCase(), count);
-            const displayLabel = count > 1 ? `${baseLabel} #${count}` : baseLabel;
-            return { ...srv, displayLabel };
-          });
-          const trailerId = String(streamRoot?.trailerYoutubeId || payload?.trailerYoutubeId || watchDetail?.trailerYoutubeId || "").trim();
-          const safeYtId = /^[A-Za-z0-9_-]{8,20}$/.test(trailerId) ? trailerId : "";
-          let activeSrvIdx = -1;
-          const wrap = document.createElement("div");
-          wrap.className = "cv-stage-embed";
-          wrap.style.cssText = "position:absolute;inset:0;z-index:19;background:#000;border-radius:10px;overflow:hidden;";
-          const mountFrame = idxSrv => {
-            if (idxSrv === activeSrvIdx) return;
-            activeSrvIdx = idxSrv;
-            const chosenSrv = labeledEmbeds[idxSrv] || labeledEmbeds[0];
-            const safeUrl = String(chosenSrv?.url || "").trim();
-            const btnsHtml = labeledEmbeds.length > 1
-              ? `<div style="position:absolute;top:10px;right:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
-                  ${labeledEmbeds.map((srv, si) => `<button type="button" data-embed-srv="${si}" style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:${si === idxSrv ? "#ef4444" : "transparent"};color:#fff">${esc(srv.displayLabel)}</button>`).join("")}
-                </div>`
-              : "";
-            const toolsHtml = `<div style="position:absolute;top:10px;left:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
-                <button type="button" data-embed-retry style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#e2e8f0">↻ Retry</button>
-                ${safeYtId ? `<button type="button" data-embed-trailer style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#fda4af">▶ Trailer</button>` : ""}
-              </div>`;
-            wrap.innerHTML = `${toolsHtml}${btnsHtml}<iframe title="${esc(watchDetail?.title || "Cloud Player")}" src="${esc(safeUrl)}" style="width:100%;height:100%;border:0" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin"></iframe>`;
-            if (streamMsg) {
-              streamMsg.textContent = `${chosenSrv?.displayLabel || "Cloud Server"} · ${chosenSrv?.quality || "HD"} Backup Stream`;
-            }
-          };
-          wrap.addEventListener("click", e => {
-            const btn = e.target.closest("[data-embed-srv]");
-            if (btn) {
-              mountFrame(Number(btn.dataset.embedSrv) || 0);
-              return;
-            }
-            if (e.target.closest("[data-embed-retry]")) {
-              wrap.remove();
-              playEpisode(idx, { ...opts, retryCount: 0 });
-              return;
-            }
-            if (e.target.closest("[data-embed-trailer]") && safeYtId) {
-              wrap.innerHTML = `<iframe title="Official Trailer" src="https://www.youtube.com/embed/${encodeURIComponent(safeYtId)}?autoplay=1&rel=0" style="width:100%;height:100%;border:0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>`;
-              if (streamMsg) streamMsg.textContent = "Playing Official Trailer";
-            }
-          });
-          mountFrame(0);
-          stage.appendChild(wrap);
-        }
+        if (!stage) return false;
+        stage.querySelector(".cv-stage-loading")?.remove();
+        stage.querySelector(".cv-stage-fallback")?.remove();
+        stage.querySelector(".cv-stage-embed")?.remove();
+        const usedLabels = new Map();
+        const labeledEmbeds = embedList.map((srv, si) => {
+          const urlStr = String(srv?.url || "");
+          let baseLabel = String(srv?.provider || "").trim();
+          if (!baseLabel || /^moviebox direct$/i.test(baseLabel)) {
+            baseLabel = /2embed/i.test(urlStr) ? "Cloud Server 2" : `Cloud Server ${si + 1}`;
+          }
+          const count = (usedLabels.get(baseLabel.toLowerCase()) || 0) + 1;
+          usedLabels.set(baseLabel.toLowerCase(), count);
+          const displayLabel = count > 1 ? `${baseLabel} #${count}` : baseLabel;
+          return { ...srv, displayLabel };
+        });
+        const trailerId = String(streamRoot?.trailerYoutubeId || payload?.trailerYoutubeId || watchDetail?.trailerYoutubeId || "").trim();
+        const safeYtId = /^[A-Za-z0-9_-]{8,20}$/.test(trailerId) ? trailerId : "";
+        let activeSrvIdx = -1;
+        const wrap = document.createElement("div");
+        wrap.className = "cv-stage-embed";
+        wrap.style.cssText = "position:absolute;inset:0;z-index:19;background:#000;border-radius:10px;overflow:hidden;";
+        const mountFrame = idxSrv => {
+          if (idxSrv === activeSrvIdx) return;
+          activeSrvIdx = idxSrv;
+          const chosenSrv = labeledEmbeds[idxSrv] || labeledEmbeds[0];
+          const safeUrl = String(chosenSrv?.url || "").trim();
+          const btnsHtml = labeledEmbeds.length > 1
+            ? `<div style="position:absolute;top:10px;right:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
+                ${labeledEmbeds.map((srv, si) => `<button type="button" data-embed-srv="${si}" style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:${si === idxSrv ? "#ef4444" : "transparent"};color:#fff">${esc(srv.displayLabel)}</button>`).join("")}
+              </div>`
+            : "";
+          const toolsHtml = `<div style="position:absolute;top:10px;left:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
+              <button type="button" data-embed-retry style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#e2e8f0">↻ Retry</button>
+              ${safeYtId ? `<button type="button" data-embed-trailer style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#fda4af">▶ Trailer</button>` : ""}
+            </div>`;
+          wrap.innerHTML = `${toolsHtml}${btnsHtml}<iframe title="${esc(watchDetail?.title || "Cloud Player")}" src="${esc(safeUrl)}" style="width:100%;height:100%;border:0" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin"></iframe>`;
+          if (streamMsg) {
+            streamMsg.textContent = `${chosenSrv?.displayLabel || "Cloud Server"} · ${chosenSrv?.quality || "HD"} Backup Stream`;
+          }
+        };
+        wrap.addEventListener("click", e => {
+          const btn = e.target.closest("[data-embed-srv]");
+          if (btn) {
+            mountFrame(Number(btn.dataset.embedSrv) || 0);
+            return;
+          }
+          if (e.target.closest("[data-embed-retry]")) {
+            wrap.remove();
+            playEpisode(idx, { ...opts, retryCount: 0, bypassCache: true });
+            return;
+          }
+          if (e.target.closest("[data-embed-trailer]") && safeYtId) {
+            wrap.innerHTML = `<iframe title="Official Trailer" src="https://www.youtube.com/embed/${encodeURIComponent(safeYtId)}?autoplay=1&rel=0" style="width:100%;height:100%;border:0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>`;
+            if (streamMsg) streamMsg.textContent = "Playing Official Trailer";
+          }
+        });
+        mountFrame(0);
+        stage.appendChild(wrap);
+        return true;
+      };
+
+      if (!directSources.length && embedSources.length) {
+        mountEmbedFallbackStage(embedSources);
         return;
       }
+
+      const handleAllDirectSourcesFailed = async () => {
+        if (reqId !== streamReqId) return true;
+        if (embedSources.length) {
+          return mountEmbedFallbackStage(embedSources);
+        }
+        const upcomingTitle = isWatchUpcoming(watchDetail);
+        if (!upcomingTitle && watchDetail?.title) {
+          try {
+            if (streamMsg) streamMsg.textContent = "Direct server blocked or offline — checking cloud backup servers…";
+            const fbQs = new URLSearchParams({
+              title: String(watchDetail.title || ""),
+              year: String(watchDetail.year || ""),
+              isSeries: !watchDetail.isMovie || se > 0 ? "1" : "0",
+              se: String(se || 1),
+              ep: String(epNum || 1),
+              language: String(watchDetail.language || "")
+            });
+            const { res: fbRes, data: fbData } = await safeFetchJson(`/api/movie-api/embed-fallback?${fbQs.toString()}`, { cache: "no-store" });
+            if (reqId !== streamReqId) return true;
+            if (fbRes?.ok && Array.isArray(fbData?.sources) && fbData.sources.length) {
+              return mountEmbedFallbackStage(fbData.sources);
+            }
+          } catch {}
+        }
+        const trailerId = String(streamRoot?.trailerYoutubeId || payload?.trailerYoutubeId || watchDetail?.trailerYoutubeId || "").trim();
+        if (/^[A-Za-z0-9_-]{8,20}$/.test(trailerId) || currentDubs.some(d => d?.path && d.path !== path)) {
+          renderStageRetry("Direct video stream failed in your browser — tap Watch Official Trailer, Switch Audio, or Retry Stream.");
+          return true;
+        }
+        return false;
+      };
 
       sources = directSources;
       if (streamMsg) {
@@ -1300,7 +1343,8 @@
           autoplay: opts.autoplay !== false,
           storageKey,
           title: watchDetail?.title || "Now Playing",
-          historyMeta
+          historyMeta,
+          onAllFailed: handleAllDirectSourcesFailed
         });
         playerApi.setSubtitles(subtitles).catch(() => {});
         syncPlayerUiState();
@@ -1316,7 +1360,8 @@
           historyMeta,
           onOpenSettings: openSettingsModal,
           onStateChange: syncPlayerUiState,
-          onRetryStream: () => playEpisode(selectedEpIdx, { seekTo: video.currentTime || 0, autoplay: true, retryCount: 0 })
+          onRetryStream: () => playEpisode(selectedEpIdx, { seekTo: video.currentTime || 0, autoplay: true, retryCount: 0, bypassCache: true }),
+          onAllFailed: handleAllDirectSourcesFailed
         });
         syncPlayerUiState();
       } else if (video) {
@@ -1366,7 +1411,7 @@
             <button type="button" data-retry-stream class="cv-action-btn" style="background:var(--cv-red,#f87171);border-color:var(--cv-red,#f87171);color:#fff;cursor:pointer">↻ Retry Stream</button>`;
           box.querySelector("[data-retry-stream]")?.addEventListener("click", () => {
             box.remove();
-            playEpisode(idx, { ...opts, retryCount: 0 });
+            playEpisode(idx, { ...opts, retryCount: 0, bypassCache: true });
           });
           stage.appendChild(box);
         }

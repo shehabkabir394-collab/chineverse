@@ -93,7 +93,7 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
   if (ifRange) headers.set("if-range", ifRange);
 
   let upstream = await fetchMediaWithRetry(targetUrl, request.method, headers, 3);
-  if (upstream.status === 403 && extraHeaders.Referer === MOVIEBOX_PLAYER_REFERER) {
+  if ((upstream.status === 403 || upstream.status === 429) && extraHeaders.Referer === MOVIEBOX_PLAYER_REFERER) {
     try { await upstream.body?.cancel(); } catch {}
     for (const altRef of ["https://moviebox.ph/", MOVIEBOX_REFERER]) {
       const altHeaders = new Headers(headers);

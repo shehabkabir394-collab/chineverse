@@ -119,9 +119,11 @@
     historyMeta = null,
     onOpenSettings = null,
     onStateChange = null,
-    onRetryStream = null
+    onRetryStream = null,
+    onAllFailed = null
   }) {
     if (!video || !sources.length) return null;
+    let onAllFailedCb = onAllFailed;
 
     const wrap = document.createElement("div");
     wrap.className = "cv-player";
@@ -883,8 +885,8 @@
       }
       if (
         !failed.iosHlsTried &&
-        (isMkvStreamSource(failed) || code === 4) &&
-        isIosHlsTranscodeEligible(failed.originalUrl || failed.url)
+        isIosHlsTranscodeEligible(failed.originalUrl || failed.url) &&
+        (isMkvStreamSource(failed) || (code === 4 && probeInfo && (probeInfo.status === 200 || probeInfo.status === 206)))
       ) {
         const rawTarget = failed.originalUrl || failed.url;
         console.warn("Trying iOS/FFmpeg MKV-to-HLS transcoder fallback", { quality: failed.quality, code, resumeAt });
@@ -903,6 +905,17 @@
           resumeAt
         );
         return;
+      }
+      if (typeof onAllFailedCb === "function") {
+        try {
+          const handled = await onAllFailedCb({ failedSource: failed, code, message, probeInfo, resumeAt });
+          if (token !== sourceToken) return;
+          if (handled) {
+            $(".cv-buffer").hidden = true;
+            errorNotice.hidden = true;
+            return;
+          }
+        } catch {}
       }
       const isHtmlAuth = probeInfo && /text\/html/i.test(String(probeInfo.contentType || ""));
       const msg = isHtmlAuth
@@ -1217,22 +1230,33 @@
     function switchToFasterServer(reason = "initial-timeout") {
       if (!allSources.length || !activeSource) return false;
       const isMidplayStall = reason === "midplay-stall";
+      const resumeAt = Math.max(video.currentTime || 0, lastKnownTime || 0, lastProgressTime || 0);
       if (isMidplayStall) {
-        if (preferredQuality !== "auto") return false;
         if (Date.now() - lastAutoStepDownAt < 15000 || midPlayStallCount >= 2) return false;
         midPlayStallCount += 1;
         lastAutoStepDownAt = Date.now();
       } else if (sourceHasPlayed && reason !== "fatal-error") {
         return false;
       }
-      const resumeAt = Math.max(video.currentTime || 0, lastKnownTime || 0, lastProgressTime || 0);
       slowSources.add(activeSource.url);
       writeClientServerScore(sourceServerKey(activeSource.url), 4500, true);
       const exclude = new Set([...failedSources, ...slowSources]);
       let candidates = rankAllCandidates(allSources, exclude);
-      if (isMidplayStall) {
+      if (preferredQuality !== "auto") {
+        const sameQualityBackups = candidates.filter(x => x.url !== activeSource.url && x.quality === preferredQuality);
+        if (sameQualityBackups.length) {
+          candidates = sameQualityBackups;
+        } else if (isMidplayStall) {
+          return false;
+        }
+      } else if (isMidplayStall) {
         const curQ = qualityNumber(activeSource);
-        const lighter = candidates.filter(x => x.url !== activeSource.url && (isHlsSource(x) || (curQ > 0 && qualityNumber(x) > 0 && qualityNumber(x) < curQ)));
+        const curIsHls = isHlsSource(activeSource);
+        const lighter = candidates.filter(x => {
+          if (x.url === activeSource.url) return false;
+          if (curIsHls && !isHlsSource(x)) return true;
+          return isHlsSource(x) || (curQ > 0 && qualityNumber(x) > 0 && qualityNumber(x) < curQ);
+        });
         if (lighter.length) candidates = lighter;
       }
       const next = candidates.find(x => x.url !== activeSource.url);
@@ -1378,10 +1402,10 @@
                   backBufferLength: isSaver ? 30 : 60,
                   capLevelToPlayerSize: isSaver,
                   nudgeMaxRetry: 8,
-                  fragLoadingTimeOut: 20000,
+                  fragLoadingTimeOut: 25000,
                   fragLoadingMaxRetry: 5,
                   fragLoadingRetryDelay: 800,
-                  manifestLoadingTimeOut: 15000,
+                  manifestLoadingTimeOut: /\/api\/ios-hls\//i.test(src.url) ? 32000 : 22000,
                   manifestLoadingMaxRetry: 3,
                   abrBandWidthFactor: 0.85,
                   abrBandWidthUpFactor: 0.7,
@@ -1406,6 +1430,9 @@
                 activeHls.on(Hls.Events.ERROR, (_, data) => {
                   if (token !== sourceToken) return;
                   if (!data.fatal) {
+                    if (data.details === "subtitleTrackLoadError" || data.details === "subtitleTracksCleared") {
+                      return;
+                    }
                     if (data.details === "bufferStalledError" || data.details === "fragLoadTimeOut" || data.details === "fragLoadError") {
                       if (activeHls && activeHls.currentLevel > 0) {
                         activeHls.nextLevel = activeHls.currentLevel - 1;
@@ -1413,13 +1440,15 @@
                     }
                     return;
                   }
-                  if (!manifestParsed && !hlsWorkerDisabled) {
+                  const httpCode = Number(data?.response?.code || 0);
+                  const isHardHttpFailure = httpCode === 403 || httpCode === 404 || httpCode === 410 || httpCode === 503;
+                  if (!manifestParsed && !hlsWorkerDisabled && !isHardHttpFailure) {
                     hlsWorkerDisabled = true;
                     console.warn("HLS worker/manifest failed; retrying without Web Worker");
                     initHls(false);
                     return;
                   }
-                  if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetRetries < 2) {
+                  if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetRetries < 2 && !isHardHttpFailure) {
                     hlsNetRetries += 1;
                     try {
                       activeHls.startLoad(Math.max(-1, video.currentTime || lastKnownTime || -1));
@@ -1895,12 +1924,19 @@
         buf.hidden = false;
       }
       if (isSeekingVideo || video.seeking) return;
-      if (sourceHasPlayed && (preferredQuality !== "auto" || isHlsSource(activeSource) || allSources.length < 2)) return;
+      if (allSources.length < 2) return;
+      if (
+        sourceHasPlayed &&
+        preferredQuality !== "auto" &&
+        !allSources.some(x => x && x.url && x.url !== activeSource.url && x.quality === preferredQuality && !failedSources.has(x.url))
+      ) {
+        return;
+      }
       clearTimeout(stallWatchTimer);
       const snapshotPos = video.currentTime;
       const curTok = sourceToken;
       const reason = sourceHasPlayed ? "midplay-stall" : "initial-timeout";
-      const waitMs = sourceHasPlayed ? 8500 : 10000;
+      const waitMs = sourceHasPlayed ? (isHlsSource(activeSource) ? 11000 : 8500) : 10000;
       stallWatchTimer = setTimeout(() => {
         if (curTok !== sourceToken || video.paused || video.ended || video.seeking || isSeekingVideo) return;
         if (Math.abs(video.currentTime - snapshotPos) < 0.35 && video.readyState < 3 && allSources.length > 1) {
@@ -2030,6 +2066,7 @@
       errorNotice.hidden = true;
       closeTopMenu();
       if (opts.storageKey) storageKey = opts.storageKey;
+      if (typeof opts.onAllFailed === "function") onAllFailedCb = opts.onAllFailed;
       if (opts.title) {
         const tEl = topbar.querySelector(".cv-title");
         if (tEl) tEl.textContent = opts.title;

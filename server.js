@@ -23,9 +23,11 @@ import {
   isDirectPublicImageCdn,
   isKnownProtectedMediaHost,
   isNonVideoPayloadHeaders,
+  isProbeBandwidthSeverelyThrottled,
   looksLikeErrorBodyBytes,
   parseClientRangeHeader,
   rankDownloadSources,
+  readProbeBandwidthSample,
   selectDownloadCandidatesWithResumeLock
 } from "./lib/media-delivery.js";
 import {
@@ -3016,6 +3018,8 @@ function getCachedStreamResolution(key) {
 
 function setCachedStreamResolution(key, payload) {
   if (!key || !payload || !Array.isArray(payload.sources) || !payload.sources.length) return;
+  if (payload.isTrailer || payload.stream?.isTrailer) return;
+  if (payload.sources.every(s => s?.isTrailer || s?.serverOk === false)) return;
   if (streamResolutionCache.has(key)) streamResolutionCache.delete(key);
   streamResolutionCache.set(key, { at: Date.now(), payload });
   while (streamResolutionCache.size > STREAM_RES_CACHE_MAX) {
@@ -3037,7 +3041,7 @@ async function probeSingleSourceSpeed(probe) {
     };
   }
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 1200);
+  const timer = setTimeout(() => ac.abort(), 1400);
   const t0 = performance.now();
   const canTryDirectNoReferer = !probe.isPlaylist && !isKnownProtectedMediaHost(probe.targetUrl);
   try {
@@ -3071,18 +3075,17 @@ async function probeSingleSourceSpeed(probe) {
     const mainAttachment = /\battachment\b/i.test(String(up.headers.get("content-disposition") || ""));
     let bytes = 0;
     let firstBytes = null;
+    let sampleTotalMs = ttfbMs;
+    let bps = 0;
     if (up.ok || up.status === 206) {
-      const reader = up.body?.getReader?.();
-      if (reader) {
-        try {
-          const first = await reader.read();
-          if (first?.value?.byteLength) {
-            bytes += first.value.byteLength;
-            firstBytes = first.value;
-          }
-        } catch {}
-        try { await reader.cancel(); } catch {}
-      }
+      const sample = await readProbeBandwidthSample(up.body?.getReader?.(), t0, {
+        minTargetBytes: probe.isPlaylist ? 2048 : 16384,
+        deadlineMs: 1150
+      });
+      bytes = sample.bytes;
+      firstBytes = sample.firstBytes;
+      sampleTotalMs = sample.totalMs;
+      bps = sample.bps;
     } else {
       try { await up.body?.cancel(); } catch {}
     }
@@ -3115,8 +3118,7 @@ async function probeSingleSourceSpeed(probe) {
       try { await directUp.body?.cancel(); } catch {}
     }
 
-    const totalMs = Math.max(1, Math.round(performance.now() - t0));
-    const bps = bytes > 0 ? Math.round((bytes * 1000) / totalMs) : 0;
+    const totalMs = Math.max(sampleTotalMs, Math.round(performance.now() - t0));
     const exactBytes = directCheck.contentLength || mainLength || 0;
     if (exactBytes > 0) {
       if (urlSizeCache.size >= 500) {
@@ -3129,11 +3131,13 @@ async function probeSingleSourceSpeed(probe) {
       ok: probeOk,
       status: up.status,
       latencyMs: ttfbMs,
+      totalMs,
+      bytes,
       bps,
       directOk: directCheck.directOk,
       directCors: directCheck.directCors,
       directAttachment: Boolean(directCheck.directAttachment),
-      checkedAt: Date.now()
+      checkedAt: probeOk ? Date.now() : Date.now() - Math.max(0, CDN_SPEED_TTL_MS - 15000)
     };
     if (cdnSpeedCache.size >= 200) {
       const firstKey = cdnSpeedCache.keys().next().value;
@@ -3142,7 +3146,18 @@ async function probeSingleSourceSpeed(probe) {
     cdnSpeedCache.set(cacheKey, result);
     return { ...result, contentLength: exactBytes };
   } catch {
-    const failRes = { ok: false, status: 0, latencyMs: 2400, bps: 0, directOk: false, directCors: false, directAttachment: false, checkedAt: Date.now() };
+    const failRes = {
+      ok: false,
+      status: 0,
+      latencyMs: 2400,
+      totalMs: 2400,
+      bytes: 0,
+      bps: 0,
+      directOk: false,
+      directCors: false,
+      directAttachment: false,
+      checkedAt: Date.now() - Math.max(0, CDN_SPEED_TTL_MS - 15000)
+    };
     cdnSpeedCache.set(cacheKey, failRes);
     return { ...failRes, contentLength: 0 };
   } finally {
@@ -3215,8 +3230,14 @@ async function probeAndRankStreamPayload(payload) {
     const latencyMs = stats ? stats.latencyMs : 500;
     const bps = stats ? stats.bps : 0;
     const isHls = /\.m3u8(?:$|[?#])/i.test(String(deliveredSrc?.url || "")) || /hls/i.test(String(deliveredSrc?.format || ""));
-    const severelyThrottledMp4 = !isHls && serverOk && bps > 0 && bps < 12000;
-    const slowFor1080 = !isHls && serverOk && bps > 0 && bps < 380000;
+    const severelyThrottledMp4 = isProbeBandwidthSeverelyThrottled({
+      isPlaylist: isHls,
+      serverOk,
+      bytes: Number(stats?.bytes || 0),
+      totalMs: Number(stats?.totalMs || latencyMs),
+      bps
+    });
+    const slowFor1080 = !isHls && serverOk && bps > 0 && bps < 380000 && Number(stats?.bytes || 0) >= 8192;
     const fastBonus = serverOk ? Math.max(0, 2000 - latencyMs) + Math.min(800, Math.round(bps / 15000)) : -100000;
     const directBonus = deliveredSrc?.directPlayback && serverOk && !severelyThrottledMp4 ? 250 : 0;
     const qualScore = qualityRank(deliveredSrc?.quality) || (isHls ? 720 : 480);
@@ -3303,9 +3324,29 @@ app.all("/api/movie-api/*", async (req, res) => {
       return res.status(200).json(payload);
     }
 
+    if (legacy === "embed-fallback") {
+      const reqTitle = String(query.get("title") || "").trim();
+      const seNum = Number.parseInt(query.get("se") || "0", 10) || 0;
+      const epNum = Number.parseInt(query.get("ep") || "1", 10) || 1;
+      const isSeries = query.get("isSeries") === "1" || seNum > 0;
+      const sources = reqTitle
+        ? await buildImdbEmbedBackupSources({
+            title: reqTitle,
+            year: String(query.get("year") || ""),
+            isSeries,
+            se: Math.max(1, seNum),
+            ep: Math.max(1, epNum),
+            language: String(query.get("language") || "Original")
+          }).catch(() => [])
+        : [];
+      setApiNoEdgeCache(res, 0);
+      return res.status(200).json({ ok: true, sources, backupFrom: "imdb-cloud" });
+    }
+
     if (legacy === "stream" && isMlbdPath(reqPath)) {
       const mlCacheKey = `mlbd:${reqPath}:${query.get("se") || 0}:${query.get("ep") || 1}:${query.get("dubLock") === "1" ? 1 : 0}`;
-      let payload = getCachedStreamResolution(mlCacheKey);
+      const bypassStreamCache = query.get("fresh") === "1" || query.get("bypassCache") === "1";
+      let payload = bypassStreamCache ? null : getCachedStreamResolution(mlCacheKey);
       if (!payload) {
         payload = await probeAndRankStreamPayload(
           await getMlbdStream({
@@ -4103,9 +4144,10 @@ app.all("/api/movie-api/*", async (req, res) => {
     }
 
     let mbCacheKey = "";
+    const bypassMbStreamCache = query.get("fresh") === "1" || query.get("bypassCache") === "1";
     if (legacy === "stream") {
       mbCacheKey = `mb:${query.get("subjectId") || ""}:${query.get("path") || ""}:${query.get("se") || 0}:${query.get("ep") || 0}:${query.get("dubLock") === "1" ? 1 : 0}`;
-      const cachedMbStream = getCachedStreamResolution(mbCacheKey);
+      const cachedMbStream = bypassMbStreamCache ? null : getCachedStreamResolution(mbCacheKey);
       if (cachedMbStream) {
         res.setHeader("Cache-Control", "no-store");
         return res.status(200).json(cachedMbStream);
@@ -4142,14 +4184,39 @@ app.all("/api/movie-api/*", async (req, res) => {
           ? payload.stream.sources
           : [];
       let sourceCount = curSources.length;
+      const isTrailerOnlyInitial = Boolean(
+        payload?.isTrailer ||
+        payload?.stream?.isTrailer ||
+        (sourceCount > 0 && curSources.every(s => s?.isTrailer))
+      );
+      const hasHealthyPlayable = curSources.some(s => !s?.isTrailer && s?.serverOk !== false);
       const topSourceSlowOrBad = sourceCount > 0 && (!curSources[0]?.serverOk || Number(curSources[0]?.serverLatencyMs || 0) > 1400);
       const reqTitle = String(query.get("title") || "").trim();
-      if ((sourceCount === 0 || topSourceSlowOrBad) && reqTitle) {
+      const applyFullStreamBackup = async (backupSources, backupSubs, providerTag) => {
+        const cleanFull = backupSources.filter(s => s && !s.isTrailer);
+        const existingFull = curSources.filter(s => s && !s.isTrailer);
+        const merged = cleanFull.length ? [...existingFull, ...cleanFull] : [...curSources, ...backupSources];
+        payload = await probeAndRankStreamPayload({
+          ...(payload && typeof payload === "object" ? payload : { ok: true }),
+          ok: true,
+          ...(cleanFull.length ? { isTrailer: false } : {}),
+          ...(payload?.stream && cleanFull.length
+            ? { stream: { ...payload.stream, isTrailer: false, hasResource: true } }
+            : {}),
+          sources: merged,
+          subtitles: Array.isArray(payload?.subtitles) && payload.subtitles.length ? payload.subtitles : (backupSubs || []),
+          backupFrom: providerTag
+        });
+        curSources = Array.isArray(payload?.sources) ? payload.sources : [];
+        sourceCount = curSources.length;
+      };
+
+      if ((sourceCount === 0 || topSourceSlowOrBad || (!hasHealthyPlayable && !payload?.isUpcoming)) && reqTitle) {
         try {
           const wantMovie = (Number(query.get("se") || 0) || 0) === 0;
           const mlbdBackup = await Promise.race([
             findExactTitleMlbdBackup(reqTitle, wantMovie),
-            new Promise(r => setTimeout(() => r(null), sourceCount > 0 ? 1500 : 8000))
+            new Promise(r => setTimeout(() => r(null), (sourceCount > 0 && !isTrailerOnlyInitial) ? 1500 : 8000))
           ]);
           if (mlbdBackup?.path) {
             const bStream = await Promise.race([
@@ -4159,23 +4226,17 @@ app.all("/api/movie-api/*", async (req, res) => {
                 ep: query.get("ep") || 1,
                 title: reqTitle
               }),
-              new Promise(r => setTimeout(() => r(null), sourceCount > 0 ? 1800 : 8000))
+              new Promise(r => setTimeout(() => r(null), (sourceCount > 0 && !isTrailerOnlyInitial) ? 1800 : 8000))
             ]);
             const bSources = Array.isArray(bStream?.sources) ? bStream.sources : [];
             if (bSources.length) {
-              payload = await probeAndRankStreamPayload({
-                ...(payload && typeof payload === "object" ? payload : { ok: true }),
-                ok: true,
-                sources: [...curSources, ...bSources],
-                subtitles: Array.isArray(payload?.subtitles) && payload.subtitles.length ? payload.subtitles : (bStream.subtitles || []),
-                backupFrom: "moviestreambd"
-              });
-              sourceCount = Array.isArray(payload?.sources) ? payload.sources.length : bSources.length;
+              await applyFullStreamBackup(bSources, bStream.subtitles, "moviestreambd");
             }
           }
         } catch {}
       }
-      if (sourceCount === 0 && isCinePulseConfigured()) {
+      const stillNeedsFull = !curSources.some(s => !s?.isTrailer && s?.serverOk !== false) && !payload?.isUpcoming;
+      if ((sourceCount === 0 || stillNeedsFull) && isCinePulseConfigured()) {
         try {
           const cpStreamRes = await fetchCinePulseApi("stream", query, { timeoutMs: 12000 });
           if (cpStreamRes.ok && cpStreamRes.data) {
@@ -4186,25 +4247,16 @@ app.all("/api/movie-api/*", async (req, res) => {
                 ? normCpStream.stream.sources
                 : [];
             if (cpSources.length) {
-              payload = await probeAndRankStreamPayload({
-                ...(payload && typeof payload === "object" ? payload : { ok: true }),
-                ok: true,
-                sources: cpSources,
-                subtitles: Array.isArray(payload?.subtitles) && payload.subtitles.length
-                  ? payload.subtitles
-                  : (normCpStream.subtitles || normCpStream.stream?.subtitles || []),
-                backupFrom: "cinepulse"
-              });
-              curSources = Array.isArray(payload?.sources) ? payload.sources : [];
-              sourceCount = curSources.length;
+              await applyFullStreamBackup(cpSources, normCpStream.subtitles || normCpStream.stream?.subtitles || [], "cinepulse");
             }
           }
         } catch {}
       }
-      if (sourceCount === 0 && reqTitle && !payload?.isUpcoming) {
+      const stillOnlyTrailerOrEmpty = (sourceCount === 0 || curSources.every(s => s?.isTrailer)) && !payload?.isUpcoming;
+      if (stillOnlyTrailerOrEmpty && reqTitle) {
         try {
-          const seNum = Number(query.get("se") || 0) || 0;
-          const epNum = Number(query.get("ep") || 1) || 1;
+          const seNum = Number.parseInt(query.get("se") || "0", 10) || 0;
+          const epNum = Number.parseInt(query.get("ep") || "1", 10) || 1;
           const embedBackups = await buildImdbEmbedBackupSources({
             title: reqTitle,
             year: String(query.get("year") || ""),
@@ -4217,9 +4269,12 @@ app.all("/api/movie-api/*", async (req, res) => {
             payload = {
               ...(payload && typeof payload === "object" ? payload : { ok: true }),
               ok: true,
+              isTrailer: false,
+              ...(payload?.stream ? { stream: { ...payload.stream, isTrailer: false, hasResource: true, sources: embedBackups } } : {}),
               sources: embedBackups,
               backupFrom: "imdb-cloud"
             };
+            curSources = embedBackups;
             sourceCount = embedBackups.length;
           }
         } catch {}
@@ -4890,6 +4945,10 @@ function matchesCatalogRecentCategory(item, categoryPath = "/") {
   const norm = String(categoryPath || "/").toLowerCase().replace(/\/+$/, "") || "/";
   if (norm === "/" || norm === "/all" || norm === "/new" || norm === "/recently-updated" || norm === "/popular" || norm === "/mostwatch/7d") {
     return !isAdultCatalogItem(item);
+  }
+  if (norm === "/drama" || norm === "/type/series") {
+    if (!item.isSeries && Number(item.subjectType || 0) !== 2) return false;
+    if (/\b(?:hdcam|camrip)\b|\[cam\]/i.test(String(item.title || ""))) return false;
   }
   return matchesMlbdCategoryItem(item, norm);
 }

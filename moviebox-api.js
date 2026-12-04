@@ -2148,6 +2148,12 @@ export async function handleMovieBoxRoute(legacy, query) {
         items = [...home.trending, ...home.sections.flatMap(s => s.items)].filter(i => /bengali|bangla/i.test(i.language + " " + i.title)).slice(0, 24);
       }
       const lowSortTail = String(query.get("sort") || "").trim().toLowerCase();
+      if (lower === "/drama" || lower === "/type/series" || qCat === "drama" || qCat === "series" || qCat === "tv") {
+        const seriesOnly = items.filter(x => x && (x.isSeries || Number(x.subjectType || 0) === 2) && !/\b(?:hdcam|camrip|cam)\b|\[cam\]/i.test(String(x.title || "")));
+        if (seriesOnly.length >= 6) {
+          items = seriesOnly;
+        }
+      }
       if (lowSortTail === "rating") {
         items = [...items].sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0) || parseReleaseTs(b) - parseReleaseTs(a));
       } else if (body.sort !== "Hottest") {

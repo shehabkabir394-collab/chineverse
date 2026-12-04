@@ -2807,7 +2807,7 @@ export function matchesMlbdCategoryItem(item, categoryPath = "/") {
   }
   if (p === "/type/movies") return !item?.isSeries && !item?.isAnime;
   if (p === "/type/series") return Boolean(item?.isSeries);
-  if (p === "/drama") return Boolean(item?.isSeries || /^\/drama\//i.test(String(item?.path || "")) || /\b(?:drama|k-?drama|c-?drama|j-?drama|turkish)\b/i.test(hay));
+  if (p === "/drama") return Boolean((item?.isSeries || /^\/drama\//i.test(String(item?.path || "")) || /\b(?:k-?drama|c-?drama|j-?drama|pakistani\s*drama|turkish\s*drama|tv\s*drama)\b/i.test(hay)) && !/\b(?:hdcam|camrip)\b|\[cam\]/i.test(title));
   if (p === "/ongoing") return Boolean(item?.isSeries) && (/ongoing|added|ep\s*\d+|s\d+/i.test(`${title} ${item?.episodePill || ""} ${item?.uploadTime || ""}`) || true);
   if (p === "/language/hindi-dubbed-series") return Boolean(item?.isSeries) && Boolean(item?.isHindiDubbed || /hindi|dual/i.test(hay));
   if (p === "/language/hindi-dubbed") return Boolean(item?.isHindiDubbed || /hindi\s*dub|dual\s*\[?hindi|\[hindi|in\s*hindi/i.test(hay));
@@ -4686,8 +4686,8 @@ export async function buildImdbEmbedBackupSources({
   }
   const imdbId = await lookupImdbIdForBackup(title, year, Boolean(isSeries));
   if (!imdbId) return [];
-  const sNum = Math.max(1, Number(se) || 1);
-  const eNum = Math.max(1, Number(ep) || 1);
+  const sNum = Math.max(1, Number.parseInt(se, 10) || 1);
+  const eNum = Math.max(1, Number.parseInt(ep, 10) || 1);
   const candidates = isSeries
     ? [
         {
@@ -4827,21 +4827,51 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
 
   const targetSe = Number(se) || 0;
   const targetEp = Number(ep) || 0;
+  const parsedRange = parseEpisodeRangeFromTitle(title || detail?.title || "");
+  const effectiveSe = targetSe || Number(chosen?.seasonNumber || chosen?.se || 0) || parsedRange?.season || (detail?.isSeries ? 1 : 0);
+  const effectiveEp = targetEp || Number(chosen?.episodeNumber || chosen?.ep || 0) || (detail?.isSeries ? 1 : 0);
+  let mbTrailerFallback = [];
+  let isTrailerOnly = false;
+
+  if (!sources.length && !detail?.isUpcoming && (title || detail?.title)) {
+    try {
+      const { params: mbParams, searchName } = await resolveMlbdTitleViaMovieBox(
+        cleanReqPath,
+        title || detail?.title || "",
+        dubLock ? { dubLock: "1" } : {}
+      );
+      if (mbParams) {
+        mbParams.set("se", String(detail?.isSeries ? Math.max(1, effectiveSe) : effectiveSe));
+        mbParams.set("ep", String(detail?.isSeries ? Math.max(1, effectiveEp) : (effectiveEp || 0)));
+        const mbStream = await handleMovieBoxRoute("stream", mbParams).catch(() => null);
+        const mbAll = Array.isArray(mbStream?.sources) ? mbStream.sources : [];
+        const mbDirect = mbStream?.isTrailer ? [] : mbAll.filter(s => s && !s.isTrailer);
+        if (mbDirect.length) {
+          sources = mbDirect;
+          subtitles = Array.isArray(mbStream?.subtitles) && mbStream.subtitles.length ? mbStream.subtitles : subtitles;
+          audioTracks = Array.isArray(mbStream?.audioTracks) && mbStream.audioTracks.length ? mbStream.audioTracks : audioTracks;
+        } else if (mbAll.length) {
+          mbTrailerFallback = mbAll;
+        }
+      }
+    } catch {}
+  }
+
   if ((detail?.source === "movielinkbd-cinepulse" || !sources.length) && isCinePulseConfigured()) {
     const isCpLiveMlbd = detail?.source === "movielinkbd-cinepulse";
     const cpParams = isCpLiveMlbd
       ? {
           ...(detail?.subjectId && !/^mKs_|^\/(?:movie|series|drama|anime|download18plus)\//i.test(String(detail.subjectId)) ? { subjectId: String(detail.subjectId) } : {}),
           ...(detail?.path && detail.path !== path ? { path: normalizeUpstreamPath(detail.path) } : { path: normalizeUpstreamPath(detail?.path || path) }),
-          se: String(targetSe),
-          ep: String(targetEp),
+          se: String(effectiveSe),
+          ep: String(effectiveEp),
           title: String(title || detail?.title || "")
         }
       : {
           path: normalizeUpstreamPath(detail?.path || path),
           subjectId: String(detail?.subjectId || ""),
-          se: String(targetSe),
-          ep: String(targetEp),
+          se: String(effectiveSe),
+          ep: String(effectiveEp),
           title: String(title || detail?.title || ""),
           source: "all"
         };
@@ -4865,15 +4895,15 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
           const sim = titleSimilarityScore(cleanT, cand.title || "", {
             queryYear: detail?.year || "",
             candidateYear: cand.year || "",
-            isSeries: Boolean(detail?.isSeries || targetSe > 0)
+            isSeries: Boolean(detail?.isSeries || effectiveSe > 0)
           });
           if (sim >= 0.72) {
             const cpStream2 = await fetchCinePulseApi("stream", {
               ...(cand.subjectId ? { subjectId: String(cand.subjectId) } : {}),
               ...(cand.detailPath ? { detailPath: String(cand.detailPath) } : {}),
               title: String(cand.title || cleanT),
-              se: String(detail?.isSeries ? (targetSe || 1) : targetSe),
-              ep: String(detail?.isSeries ? (targetEp || 1) : targetEp)
+              se: String(detail?.isSeries ? (effectiveSe || 1) : effectiveSe),
+              ep: String(detail?.isSeries ? (effectiveEp || 1) : effectiveEp)
             }, { timeoutMs: 12000 });
             if (cpStream2.ok && cpStream2.data) {
               const norm2 = normalizeCinePulsePayload("stream", cpStream2.data);
@@ -4894,9 +4924,9 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
     const embedBackups = await buildImdbEmbedBackupSources({
       title: title || detail?.title || "",
       year: detail?.year || "",
-      isSeries: Boolean(detail?.isSeries || targetSe > 0),
-      se: targetSe || 1,
-      ep: targetEp || 1,
+      isSeries: Boolean(detail?.isSeries || effectiveSe > 0),
+      se: effectiveSe || 1,
+      ep: effectiveEp || 1,
       language: detail?.language || "Original"
     });
     if (embedBackups.length) {
@@ -4904,15 +4934,21 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
     }
   }
 
+  if (!sources.length && mbTrailerFallback.length) {
+    sources = mbTrailerFallback;
+    isTrailerOnly = true;
+  }
+
   return {
     ok: true,
     source: "movielinkbd",
+    isTrailer: isTrailerOnly,
     stream: {
       sources,
       subtitles,
       audioTracks,
-      hasResource: sources.length > 0,
-      isTrailer: false,
+      hasResource: sources.length > 0 && !isTrailerOnly,
+      isTrailer: isTrailerOnly,
       trailerYoutubeId: detail?.trailerYoutubeId || ""
     },
     sources,
