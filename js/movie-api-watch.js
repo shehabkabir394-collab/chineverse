@@ -957,15 +957,55 @@
       if (bypassCache) streamCache.delete(cacheKey);
       let r, payload;
       const cachedStream = !opts.retryCount && !bypassCache && streamCache.get(cacheKey);
+      const inlineEpSourcesReady =
+        !opts.retryCount &&
+        !bypassCache &&
+        !manualDubSelected &&
+        !opts.dubLock &&
+        Array.isArray(ep?.sources) &&
+        ep.sources.length > 0;
       if (cachedStream && Date.now() - cachedStream.at < 120000) {
         r = { ok: true };
         payload = cachedStream.payload;
+      } else if (inlineEpSourcesReady) {
+        r = { ok: true };
+        payload = {
+          ok: true,
+          sources: ep.sources,
+          subtitles: Array.isArray(ep.subtitles) ? ep.subtitles : [],
+          audioTracks: Array.isArray(ep.audioTracks) ? ep.audioTracks : []
+        };
+        streamCache.set(cacheKey, { payload, at: Date.now() });
       } else {
         try {
-          const streamFetchUrl = `/api/movie-api/stream?${cacheKey}${bypassCache ? "&fresh=1" : ""}`;
-          ({ res: r, data: payload } = await safeFetchJson(streamFetchUrl, { cache: "no-store" }));
-          if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length && !payload?.isTrailer) {
-            streamCache.set(cacheKey, { payload, at: Date.now() });
+          const preStream = window.__cvWatchStreamPreload;
+          if (
+            preStream &&
+            !opts.retryCount &&
+            !bypassCache &&
+            !manualDubSelected &&
+            !opts.dubLock &&
+            preStream.path === String(path || watchDetail?.path || "") &&
+            se === 0 &&
+            (epNum === 0 || epNum === 1) &&
+            preStream.promise
+          ) {
+            window.__cvWatchStreamPreload = null;
+            const preRes = await preStream.promise.catch(() => null);
+            if (preRes?.ok && Array.isArray(preRes?.data?.sources) && preRes.data.sources.length) {
+              r = { ok: true };
+              payload = preRes.data;
+              if (!payload?.isTrailer) {
+                streamCache.set(cacheKey, { payload, at: Date.now() });
+              }
+            }
+          }
+          if (!payload) {
+            const streamFetchUrl = `/api/movie-api/stream?${cacheKey}${bypassCache ? "&fresh=1" : ""}`;
+            ({ res: r, data: payload } = await safeFetchJson(streamFetchUrl, { cache: bypassCache ? "no-store" : "default" }));
+            if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length && !payload?.isTrailer) {
+              streamCache.set(cacheKey, { payload, at: Date.now() });
+            }
           }
         } catch (fetchErr) {
           if (Array.isArray(ep?.sources) && ep.sources.length) {
@@ -1862,7 +1902,7 @@
           const payload = await pre.promise;
           return { res: { ok: Boolean(payload?.detail) }, data: payload };
         }
-        return await safeFetchJson(reqUrl, { cache: "no-store" });
+        return await safeFetchJson(reqUrl, { cache: "default" });
       };
 
       if (!d) {

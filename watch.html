@@ -32,11 +32,23 @@
         if(!path&&(p.get("subjectId")||p.get("id"))){path="/mb/title-"+String(p.get("subjectId")||p.get("id")).replace(/[^a-zA-Z0-9_-]/g,"");}
         if(!p.get("offline")&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(path)){
           var url="/api/movie-api/details?path="+encodeURIComponent(path)+"&title="+encodeURIComponent(title);
-          window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"no-store"}).then(function(r){return r.json();}).catch(function(){return null;})};
+          window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"default"}).then(function(r){return r.json();}).catch(function(){return null;})};
+          if(/^\/mb\//i.test(path)&&!p.get("episode")){
+            var mSid=/(?:^|\/)title-([^/?#]+)/i.exec(path);
+            var sUrl="/api/movie-api/stream?path="+encodeURIComponent(path)+(mSid&&mSid[1]?"&subjectId="+encodeURIComponent(mSid[1]):"")+"&title="+encodeURIComponent(title)+"&se=0&ep=0";
+            window.__cvWatchStreamPreload={path:path,se:0,promise:fetch(sUrl,{cache:"default"}).then(function(r){return r.json().then(function(d){return{ok:r.ok,data:d};});}).catch(function(){return null;})};
+          }
         }
       }catch(e){}
     })();
   </script>
+  <style id="cvWatchBootCss">
+    .cv-watch-boot-skel{display:grid;gap:16px;padding:12px 16px 28px}
+    .cv-watch-boot-player{width:100%;aspect-ratio:16/9;max-height:72vh;border-radius:16px;background:linear-gradient(100deg,rgba(255,255,255,.04) 20%,rgba(255,255,255,.09) 45%,rgba(255,255,255,.04) 70%);background-size:200% 100%;animation:cvWShimmer 1.3s ease-in-out infinite;border:1px solid rgba(255,255,255,.08)}
+    .cv-watch-boot-bar{height:24px;width:min(420px,72%);border-radius:8px;background:linear-gradient(100deg,rgba(255,255,255,.04) 20%,rgba(255,255,255,.08) 45%,rgba(255,255,255,.04) 70%);background-size:200% 100%;animation:cvWShimmer 1.3s ease-in-out infinite}
+    @keyframes cvWShimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+    main:has(#movieWatchRoot:not(:empty)) #cvWatchBootSkel{display:none}
+  </style>
   <link rel="stylesheet" href="css/watch-enhancements.css?v=20261126-fix-2">
   <link rel="stylesheet" href="css/cineverse-app-redesign.css?v=20261128-speed-1">
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
@@ -44,7 +56,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
   <script defer src="js/player.js?v=20261203-fix-2"></script>
   <script defer src="js/offline-downloads.js?v=20261202-dl-4"></script>
-  <script defer src="js/movie-api-watch.js?v=20261205-fix-1"></script>
+  <script defer src="js/movie-api-watch.js?v=20261205-speed-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>
@@ -92,6 +104,10 @@
 
   <main class="cv-watch-shell">
     <div id="movieWatchStatus" class="cv-status-banner" style="margin:14px 16px" aria-live="polite">Loading title details…</div>
+    <div id="cvWatchBootSkel" class="cv-watch-boot-skel" aria-hidden="true">
+      <div class="cv-watch-boot-player"></div>
+      <div class="cv-watch-boot-bar"></div>
+    </div>
     <div id="movieWatchRoot"></div>
   </main>
 

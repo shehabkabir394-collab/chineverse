@@ -23,15 +23,15 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
   <script>
-    window.__cvSportsPreload=(function(){try{return fetch("/api/movie-api/sports",{headers:{Accept:"application/json"}}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
+    window.__cvSportsPreload=(function(){try{var l=new URLSearchParams(location.search).get("leagueId")||"";var qs=(l&&l!=="0")?("?leagueId="+encodeURIComponent(l)):"";return fetch("/api/movie-api/sports"+qs,{headers:{Accept:"application/json"},cache:"default"}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
   </script>
   <link rel="stylesheet" href="css/cineverse-app-redesign.css?v=20261128-speed-1">
-  <link rel="stylesheet" href="css/live-sports.css?v=20261124-90hz-4">
+  <link rel="stylesheet" href="css/live-sports.css?v=20261205-fix-1">
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
   <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261201-app-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
   <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js"></script>
-  <script defer src="js/live-sports.js?v=20261130-cp-1"></script>
+  <script defer src="js/live-sports.js?v=20261205-fix-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261128-speed-1"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>
@@ -103,6 +103,7 @@
       <div id="sportsPlayerTitle" class="sports-player-title"></div>
       <div id="sportsChannelBar" class="cv-sports-channel-bar" hidden></div>
       <video id="sportsVideo" controls playsinline preload="none"></video>
+      <iframe id="sportsEmbedFrame" class="sports-embed-frame" title="Live Sports Stream" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="no-referrer" hidden></iframe>
     </section>
 
     <div id="sportsGrid" class="sports-grid"></div>

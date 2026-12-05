@@ -55,7 +55,7 @@
   <script>
     window.__cvHomePreload=(function(){try{if(window.__CV_INITIAL_HOME__)return Promise.resolve(window.__CV_INITIAL_HOME__);var l="";try{l=localStorage.getItem("cv_api_lang_v1")||"";}catch(e){}var qs=(l&&l!=="en")?("?lang="+encodeURIComponent(l)):"";return fetch("/api/movie-api/home"+qs,{headers:{Accept:"application/json"},cache:"default"}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
   </script>
-  <script defer src="js/movie-api-home.js?v=20261205-speed-1"></script>
+  <script defer src="js/movie-api-home.js?v=20261205-speed-2"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>
@@ -94,6 +94,8 @@
         <button type="button" class="cv-nav-tab" data-home-tab="/anime">ANIME</button>
         <span class="cv-nav-sep" aria-hidden="true"></span>
         <a class="cv-nav-tab" href="reels.html">REELS</a>
+        <span class="cv-nav-sep" aria-hidden="true"></span>
+        <a class="cv-nav-tab" href="sports.html">LIVE SPORTS</a>
         <span class="cv-nav-sep" aria-hidden="true"></span>
         <button type="button" class="cv-nav-tab cv-more-trigger" data-more-trigger aria-expanded="false" aria-haspopup="menu" aria-controls="cvMoreDropdown">
           <span>MORE</span>
@@ -137,6 +139,7 @@
     <button type="button" class="cv-nav-tab" data-home-tab="/southIndian">SOUTH INDIAN</button>
     <button type="button" class="cv-nav-tab" data-home-tab="/anime">ANIME</button>
     <a class="cv-nav-tab" href="reels.html">REELS</a>
+    <a class="cv-nav-tab" href="sports.html">LIVE SPORTS</a>
     <button type="button" class="cv-nav-tab cv-more-trigger" data-more-trigger aria-expanded="false" aria-haspopup="menu" aria-controls="cvMoreDropdown">
       <span>MORE</span>
       <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 10l5 5 5-5z"/></svg>

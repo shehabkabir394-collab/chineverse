@@ -6,13 +6,15 @@
   const box = $("#sportsPlayerBox");
   const video = $("#sportsVideo");
   const title = $("#sportsPlayerTitle");
+  const embedFrame = $("#sportsEmbedFrame");
   const leaguesBar = $("#sportsLeaguesBar");
   const channelBar = $("#sportsChannelBar");
   let hls = null;
   let allRawItems = [];
   let items = [];
   let playSeq = 0;
-  let activeLeagueId = "";
+  let activeLeagueId = new URLSearchParams(location.search).get("leagueId") || "";
+  if (activeLeagueId === "0") activeLeagueId = "";
   let liveOnly = false;
 
   const val = (o, keys) => {
@@ -30,7 +32,13 @@
     if (/^\/api\//i.test(raw)) return raw;
     try {
       const x = new URL(raw, location.href);
-      return x.origin === location.origin || x.protocol === "https:" ? x.href : "";
+      if (x.origin === location.origin || x.protocol === "https:") return x.href;
+      if (x.protocol === "http:") {
+        if (location.protocol === "http:") return x.href;
+        x.protocol = "https:";
+        return x.href;
+      }
+      return "";
     } catch {
       return "";
     }
@@ -210,10 +218,18 @@
       const s2 = x.team2.score !== undefined && x.team2.score !== "" ? String(x.team2.score) : "";
       const scoreText = s1 !== "" && s2 !== "" ? `${s1} - ${s2}` : "VS";
       const timeText = x.timeDesc || (x.live ? "LIVE NOW" : "Upcoming");
+      const liveBadge = x?.live
+        ? (stream ? "● LIVE STREAM" : "● LIVE SCORE")
+        : esc(x?.quality || "MATCH");
+      const footerNotice = stream
+        ? ""
+        : (x?.live
+            ? '<small class="sports-no-stream" style="color:#94a3b8">Live Score Only</small>'
+            : '<small class="sports-no-stream">Stream not started</small>');
       return (
         '<article class="sports-card sports-card-match" tabindex="0" role="button" data-index="' + i + '">' +
         '<div class="sports-match-head">' +
-        '<span class="sports-live">' + (x?.live ? "● LIVE" : esc(x?.quality || "MATCH")) + '</span>' +
+        '<span class="sports-live">' + liveBadge + '</span>' +
         '<small>' + esc(sub || "Sports") + '</small>' +
         '</div>' +
         '<div class="sports-match-versus">' +
@@ -225,7 +241,7 @@
         (t2Avatar ? '<img loading="lazy" referrerpolicy="no-referrer" src="' + esc(t2Avatar) + '" alt="' + esc(t2Name) + '" onerror="this.style.display=\'none\'">' : '') +
         '<b>' + esc(t2Name) + '</b></div>' +
         '</div>' +
-        (stream ? "" : '<small class="sports-no-stream">Stream not started</small>') +
+        footerNotice +
         "</article>"
       );
     }
@@ -283,17 +299,32 @@
     }
   }
 
+  function isDirectMediaStream(u, item) {
+    return (
+      isHls(u, item) ||
+      /\.mp4(?:$|[?#])/i.test(u) ||
+      /\/api\/(?:mlbd-hls\.m3u8|mlbd-stream\.mp4|cinepulse-media)/i.test(u)
+    );
+  }
+
   function renderPlaySources(item, activeUrl) {
     if (!channelBar) return;
     const sources = Array.isArray(item?.playSource) ? item.playSource : [];
-    const normalized = sources
-      .map((src, idx) => {
-        if (typeof src === "string") return { label: `Channel ${idx + 1}`, url: safe(src) };
-        const u = safe(src?.url || src?.playUrl || src?.streamUrl || src?.path || "");
-        const label = src?.title || src?.name || src?.label || `Channel ${idx + 1}`;
-        return u ? { label, url: u } : null;
-      })
-      .filter(Boolean);
+    const primaryHls = safe(item?.playPath || item?.url || item?.streamUrl || "");
+    const normalized = [];
+    const seenUrls = new Set();
+    if (primaryHls) {
+      seenUrls.add(primaryHls);
+      normalized.push({ label: "Server 1 (HD HLS)", url: primaryHls });
+    }
+    sources.forEach((src, idx) => {
+      const rawUrl = typeof src === "string" ? src : (src?.url || src?.playUrl || src?.streamUrl || src?.path || "");
+      const u = safe(rawUrl);
+      if (!u || seenUrls.has(u)) return;
+      seenUrls.add(u);
+      const label = (typeof src === "object" && (src?.title || src?.name || src?.label)) || `Channel ${normalized.length + 1}`;
+      normalized.push({ label, url: u });
+    });
     if (normalized.length <= 1) {
       channelBar.hidden = true;
       channelBar.innerHTML = "";
@@ -318,7 +349,9 @@
     const matchName = nameOf(item);
     renderPlaySources(item, url);
     if (!url) {
-      status.textContent = "এই চ্যানেলের stream URL পাওয়া যায়নি।";
+      status.textContent = item?.live
+        ? `${matchName} — এই মুহূর্তে লাইভ স্কোর চলছে (ভিডিও স্ট্রিম এখনো যুক্ত হয়নি)।`
+        : `${matchName} — এই ম্যাচের stream এখনো শুরু হয়নি।`;
       return;
     }
     const seq = ++playSeq;
@@ -329,6 +362,11 @@
     video.pause();
     video.removeAttribute("src");
     video.load();
+    if (embedFrame) {
+      embedFrame.src = "about:blank";
+      embedFrame.hidden = true;
+    }
+    video.hidden = false;
 
     // Prevent gray native play icon placeholder on Android/desktop before frames arrive
     video.poster =
@@ -339,8 +377,17 @@
 
     title.textContent = matchName;
     box.hidden = false;
-    status.textContent = "Stream সংযোগ করা হচ্ছে…";
     box.scrollIntoView({ behavior: "smooth", block: "start" });
+
+    if (!isDirectMediaStream(url, item) && embedFrame) {
+      video.hidden = true;
+      embedFrame.hidden = false;
+      embedFrame.src = url;
+      status.textContent = "● LIVE (Channel Player): " + matchName;
+      return;
+    }
+
+    status.textContent = "Stream সংযোগ করা হচ্ছে…";
 
     video.onplaying = () => {
       if (seq === playSeq) status.textContent = "● LIVE: " + matchName;
@@ -533,7 +580,7 @@
     try {
       const r = await fetch("/api/movie-api/sports-leagues", { headers: { Accept: "application/json" } });
       const d = await r.json();
-      const leagues = Array.isArray(d?.leagues) ? d.leagues : [];
+      const leagues = (Array.isArray(d?.leagues) ? d.leagues : []).filter(l => l && String(l.id ?? "") !== "0");
       const chips = [
         `<button type="button" class="catalog-chip ${!activeLeagueId ? "active" : ""}" data-league-id="">All Leagues</button>`,
         `<button type="button" class="catalog-chip ${liveOnly ? "active" : ""}" id="sportsLiveOnlyBtn">● LIVE Only</button>`,
@@ -561,12 +608,12 @@
     } catch {}
   }
 
-  async function load({ usePreload = true } = {}) {
+  async function load({ usePreload = true, forceFresh = false } = {}) {
     let paintedCached = false;
-    if (!activeLeagueId && usePreload) {
+    if (!activeLeagueId && usePreload && !forceFresh) {
       try {
         const cached = JSON.parse(localStorage.getItem("cv_sports_cache_v1") || "null");
-        if (cached && cached.ts && Date.now() - cached.ts < 3 * 60 * 1000 && Array.isArray(cached.channels) && cached.channels.length) {
+        if (cached && cached.ts && Date.now() - cached.ts < 5 * 60 * 1000 && Array.isArray(cached.channels) && cached.channels.length) {
           allRawItems = cached.channels;
           applyLeagueAndLiveFilter({ autoSelectRequested: false });
           paintedCached = true;
@@ -579,19 +626,22 @@
     }
     try {
       let data = null;
-      const pre = !activeLeagueId && usePreload ? window.__cvSportsPreload : null;
+      const pre = usePreload && !forceFresh ? window.__cvSportsPreload : null;
       if (pre) {
         window.__cvSportsPreload = null;
         data = await pre.catch(() => null);
       }
-      if (!data) {
+      if (!data || !findArray(data).length) {
         const qs = activeLeagueId ? `?leagueId=${encodeURIComponent(activeLeagueId)}` : "";
-        const r = await fetch(`/api/movie-api/sports${qs}`, { headers: { Accept: "application/json" } });
+        const r = await fetch(`/api/movie-api/sports${qs}`, {
+          headers: { Accept: "application/json" },
+          cache: forceFresh ? "no-store" : "default"
+        });
         data = await r.json();
         if (!r.ok) throw Error(data.error || "HTTP " + r.status);
       }
-      const freshItems = findArray(data);
-      if (!freshItems.length) {
+      const rawItems = findArray(data);
+      if (!rawItems.length) {
         allRawItems = [];
         if (!paintedCached) {
           grid.innerHTML = "";
@@ -599,6 +649,11 @@
         }
         return;
       }
+      const freshItems = [...rawItems].sort((a, b) => {
+        const sa = (a?.live ? 2 : 0) + (streamOf(a) ? 4 : 0);
+        const sb = (b?.live ? 2 : 0) + (streamOf(b) ? 4 : 0);
+        return sb - sa;
+      });
       allRawItems = freshItems;
       if (!activeLeagueId) {
         try {
@@ -611,7 +666,7 @@
     }
   }
 
-  $("#sportsRefresh")?.addEventListener("click", () => load({ usePreload: false }));
+  $("#sportsRefresh")?.addEventListener("click", () => load({ usePreload: false, forceFresh: true }));
   loadLeagues();
   load({ usePreload: true });
 })();

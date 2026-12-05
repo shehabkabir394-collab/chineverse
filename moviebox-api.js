@@ -2878,10 +2878,20 @@ export async function handleMovieBoxRoute(legacy, query) {
 
     case "sports":
     case "sports/matches": {
-      const j = await mbFetch(`${MOVIEBOX_SPORT_API}/wefeed-h5api-bff/live/match-list-v5`, {}, 30000);
+      const leagueId = String(query?.get?.("leagueId") || "").trim();
+      const spQs = leagueId && leagueId !== "0" ? `?leagueId=${encodeURIComponent(leagueId)}` : "";
+      const j = await mbFetch(`${MOVIEBOX_SPORT_API}/wefeed-h5api-bff/live/match-list-v5${spQs}`, {}, 25000);
       const list = Array.isArray(j?.data?.list) ? j.data.list : [];
-      const rank = s => (s === "MatchIng" ? 0 : s === "MatchNotStart" ? 1 : 2);
-      const sorted = [...list].sort((a, b) => rank(a.status) - rank(b.status));
+      const rank = m => {
+        const isLive = m.status === "MatchIng";
+        const hasStream = Boolean(m.playPath || (Array.isArray(m.playSource) && m.playSource.length));
+        if (isLive && hasStream) return 0;
+        if (isLive) return 1;
+        if (m.status === "MatchNotStart" && hasStream) return 2;
+        if (m.status === "MatchNotStart") return 3;
+        return 4;
+      };
+      const sorted = [...list].sort((a, b) => rank(a) - rank(b));
       const channels = sorted.map(m => {
         const t1 = m.team1?.name || "Team A";
         const t2 = m.team2?.name || "Team B";
@@ -2893,6 +2903,8 @@ export async function handleMovieBoxRoute(legacy, query) {
         const proxiedUrl = rawUrl
           ? `/api/sports-hls/playlist.m3u8?t=${encodeURIComponent(signMediaToken(rawUrl))}`
           : "";
+        const t1Logo = proxyImageUrl(m.team1?.avatar || "", "team1.png");
+        const t2Logo = proxyImageUrl(m.team2?.avatar || "", "team2.png");
         return {
           id: String(m.id || ""),
           name: `${t1} vs ${t2}${scoreText}`,
@@ -2901,12 +2913,17 @@ export async function handleMovieBoxRoute(legacy, query) {
           team2Name: t2,
           team1Score: s1 !== "" ? String(s1) : "",
           team2Score: s2 !== "" ? String(s2) : "",
-          logo: proxyImageUrl(m.team1?.avatar || m.team2?.avatar || "", "team.png"),
-          team1Logo: proxyImageUrl(m.team1?.avatar || "", "team1.png"),
-          team2Logo: proxyImageUrl(m.team2?.avatar || "", "team2.png"),
+          team1: m.team1 ? { ...m.team1, avatar: t1Logo } : null,
+          team2: m.team2 ? { ...m.team2, avatar: t2Logo } : null,
+          logo: t1Logo || t2Logo,
+          team1Logo: t1Logo,
+          team2Logo: t2Logo,
           streamUrl: proxiedUrl,
           playUrl: proxiedUrl,
           url: proxiedUrl,
+          playSource: Array.isArray(m.playSource) ? m.playSource : [],
+          playType: m.playType || "",
+          leagueId: String(m.leagueId || ""),
           category: m.team1?.type || m.type || "Football",
           sportType: m.type || m.team1?.type || "Sports",
           leagueName: m.league || m.matchRound || m.type || m.team1?.type || "Live Sports",
@@ -2917,7 +2934,7 @@ export async function handleMovieBoxRoute(legacy, query) {
             : m.status === "MatchNotStart"
               ? `Upcoming · ${m.timeDesc || "Scheduled"}`
               : `Ended · ${m.timeDesc || "Full Time"}`,
-          quality: isLive ? "LIVE HD" : m.status === "MatchNotStart" ? "SOON" : "ENDED",
+          quality: isLive ? (proxiedUrl ? "LIVE HD" : "LIVE") : m.status === "MatchNotStart" ? "SOON" : "ENDED",
           status: m.status || "",
           live: isLive
         };
@@ -2926,8 +2943,13 @@ export async function handleMovieBoxRoute(legacy, query) {
     }
 
     case "sports/leagues": {
-      const j = await mbFetch(`${MOVIEBOX_SPORT_API}/wefeed-h5api-bff/live/league-tab`, {}, 120000);
-      return { ok: true, leagues: j?.data || [] };
+      const j = await mbFetch(`${MOVIEBOX_SPORT_API}/wefeed-h5api-bff/live/league-tab`, {}, 300000);
+      const rawList = Array.isArray(j?.data?.list) ? j.data.list : (Array.isArray(j?.data) ? j.data : []);
+      const leagues = rawList.map(l => ({
+        id: String(l?.id ?? "0"),
+        name: String(l?.localName || l?.name || "All").trim() || "All"
+      }));
+      return { ok: true, leagues };
     }
 
     case "bottom-tabs": {

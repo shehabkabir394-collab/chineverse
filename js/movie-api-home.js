@@ -551,7 +551,15 @@
           const isLive = Boolean(ch.live);
           const isReminded = reminders.has(matchKey);
 
-          const actionHtml = isLive && ch.streamUrl
+          const hasPlayableStream = Boolean(
+            ch.streamUrl ||
+            ch.playUrl ||
+            ch.url ||
+            ch.playPath ||
+            (Array.isArray(ch.playSource) && ch.playSource.some(s => Boolean(typeof s === "string" ? s : (s?.url || s?.playUrl || s?.streamUrl || s?.path))))
+          );
+
+          const actionHtml = isLive && hasPlayableStream
             ? `<a class="cv-match-btn cv-match-btn-live" href="${esc(matchHref)}">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
                 <span>Watch Live</span>
@@ -2175,19 +2183,33 @@
     let hasCached = false;
     try {
       const c = JSON.parse(localStorage.getItem("cv_sports_cache_v1") || "null");
-      if (c && c.ts && Date.now() - c.ts < 3 * 60 * 1000 && Array.isArray(c.channels) && c.channels.length) {
+      if (c && c.ts && Date.now() - c.ts < 15 * 60 * 1000 && Array.isArray(c.channels) && c.channels.length) {
         sportsChannels = c.channels;
         renderLiveSportsSection();
         hasCached = true;
       }
     } catch {}
+    const hasStream = ch => Boolean(
+      ch?.streamUrl ||
+      ch?.playUrl ||
+      ch?.url ||
+      ch?.playPath ||
+      (Array.isArray(ch?.playSource) && ch.playSource.some(s => Boolean(typeof s === "string" ? s : (s?.url || s?.playUrl || s?.streamUrl || s?.path))))
+    );
     const fetchFresh = async () => {
       try {
-        const r = await fetch("/api/movie-api/sports", { priority: "low" });
-        const d = await r.json();
-        if (r.ok && d?.ok && Array.isArray(d.channels) && d.channels.length) {
-          sportsChannels = d.channels;
-          try { localStorage.setItem("cv_sports_cache_v1", JSON.stringify({ ts: Date.now(), channels: d.channels.slice(0, 24) })); } catch {}
+        const r = await fetch("/api/movie-api/sports", { cache: "default", priority: "low" });
+        const d = await r.json().catch(() => null);
+        const list = Array.isArray(d?.channels) && d.channels.length
+          ? d.channels
+          : (Array.isArray(d?.matches) && d.matches.length ? d.matches : []);
+        if (r.ok && list.length) {
+          sportsChannels = [...list].sort((a, b) => {
+            const sa = (a?.live ? 2 : 0) + (hasStream(a) ? 1 : 0);
+            const sb = (b?.live ? 2 : 0) + (hasStream(b) ? 1 : 0);
+            return sb - sa;
+          });
+          try { localStorage.setItem("cv_sports_cache_v1", JSON.stringify({ ts: Date.now(), channels: sportsChannels.slice(0, 24) })); } catch {}
           renderLiveSportsSection();
         }
       } catch {}
@@ -2466,9 +2488,9 @@
       statusEl.textContent = "Loading featured movies and dramas…";
     }
 
-    loadSportsPreview(renderedFromCache ? 500 : 1100);
-    setTimeout(() => loadReelsPreview(), renderedFromCache ? 900 : 1600);
-    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 1300 : 2100);
+    loadSportsPreview(renderedFromCache ? 150 : 250);
+    setTimeout(() => loadReelsPreview(), renderedFromCache ? 650 : 1100);
+    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 1000 : 1500);
 
     try {
       let d = null;

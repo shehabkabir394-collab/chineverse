@@ -75,17 +75,22 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-3";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-4";
 const API_CACHE = "moviestreambd-api-v20261203-1";
 const PRECACHE_URLS = [
   "/",
   "/index.html",
+  "/sports.html",
+  "/watch.html",
   "/manifest.webmanifest",
   "/favicon.svg",
   "/css/cineverse-app-redesign.css?v=20261128-speed-1",
+  "/css/live-sports.css?v=20261205-fix-1",
   "/css/movie-api-account.css?v=20261125-ui-3",
   "/css/liquid-glass-theme.css?v=20261201-app-1",
-  "/js/movie-api-home.js?v=20261205-speed-1",
+  "/js/movie-api-home.js?v=20261205-speed-2",
+  "/js/live-sports.js?v=20261205-fix-1",
+  "/js/movie-api-watch.js?v=20261205-speed-1",
   "/js/movie-api-discovery.js?v=20261130-cp-2",
   "/js/movie-api-account.js?v=20261201-app-2"
 ];

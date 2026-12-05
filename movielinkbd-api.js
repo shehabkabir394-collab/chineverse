@@ -1060,10 +1060,10 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let deForbiddenCount = 0;
     const perMirrorTimeoutMs = Number(options.timeoutMs) > 0
       ? Number(options.timeoutMs)
-      : (cleanPath === "/" ? 5500 : 10500);
+      : (cleanPath === "/" ? 4500 : 6000);
     const budgetMs = Number(options.budgetMs) > 0
       ? Number(options.budgetMs)
-      : (cleanPath === "/" ? 9500 : 18500);
+      : (cleanPath === "/" ? 8500 : 11500);
     const startedAt = Date.now();
 
     for (let i = 0; i < candidateBases.length; i++) {
@@ -3935,11 +3935,11 @@ async function fetchPlayerFrameData(frameSrc, page) {
     activeResolvedOrigin,
     ...MLBD_MIRRORS.filter(m => /\.movielinkbd\.(?:de|one|tv|shop)$/i.test(m.baseUrl)).map(m => m.baseUrl)
   ])].filter(Boolean).slice(0, 3);
-  const deadline = Date.now() + 14500;
+  const deadline = Date.now() + 9000;
 
   for (const origin of candidateOrigins) {
     const remaining = deadline - Date.now();
-    if (remaining < 2500) break;
+    if (remaining < 2000) break;
     try {
       const pHeaders = {
         Referer: origin === page.origin ? page.finalUrl : `${origin}/`,
@@ -3948,7 +3948,7 @@ async function fetchPlayerFrameData(frameSrc, page) {
         "Sec-Fetch-Site": "same-origin"
       };
       if (origin === page.origin && page.cookies) pHeaders.Cookie = page.cookies;
-      const pPage = await fetchMirrorOnce(origin, pUrl.pathname + pUrl.search, pHeaders, Math.min(10000, remaining));
+      const pPage = await fetchMirrorOnce(origin, pUrl.pathname + pUrl.search, pHeaders, Math.min(6000, remaining));
       if (pPage.res.ok && pPage.text) {
         const fetchedPd2 = extractBalancedJson(pPage.text, /window\.__PD2\s*=\s*/i);
         const fetchedInline = extractBalancedJson(pPage.text, /(?:var|let|const|window\.)\s*mlbdInlinePlayerData\s*=\s*/i);
