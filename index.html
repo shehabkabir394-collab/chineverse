@@ -42,11 +42,20 @@
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
   <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261201-app-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
+  <style id="cvBootSkeletonCss">
+    .cv-boot-skeleton{display:grid;gap:22px;padding:4px 0 28px}
+    .cv-boot-hero{height:clamp(280px,42vw,440px);border-radius:18px;background:linear-gradient(100deg,rgba(255,255,255,.04) 20%,rgba(255,255,255,.09) 45%,rgba(255,255,255,.04) 70%);background-size:200% 100%;animation:cvSkShimmer 1.3s ease-in-out infinite;border:1px solid rgba(255,255,255,.07)}
+    .cv-boot-row{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px}
+    .cv-boot-card{aspect-ratio:2/3;border-radius:12px;background:linear-gradient(100deg,rgba(255,255,255,.04) 20%,rgba(255,255,255,.09) 45%,rgba(255,255,255,.04) 70%);background-size:200% 100%;animation:cvSkShimmer 1.3s ease-in-out infinite;border:1px solid rgba(255,255,255,.06)}
+    @media (max-width:980px){.cv-boot-row{grid-template-columns:repeat(3,minmax(0,1fr))}.cv-boot-card:nth-child(n+4){display:none}}
+    @keyframes cvSkShimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+    main:has(#cvHeroSpotlight:not([hidden])) #cvBootSkeleton{display:none}
+  </style>
   <script id="cvHomeBootstrap"></script>
   <script>
-    window.__cvHomePreload=(function(){try{if(window.__CV_INITIAL_HOME__)return Promise.resolve(window.__CV_INITIAL_HOME__);var l="";try{l=localStorage.getItem("cv_api_lang_v1")||"";}catch(e){}var qs=(l&&l!=="en")?("?lang="+encodeURIComponent(l)):"";return fetch("/api/movie-api/home"+qs,{headers:{Accept:"application/json"},cache:"no-store"}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
+    window.__cvHomePreload=(function(){try{if(window.__CV_INITIAL_HOME__)return Promise.resolve(window.__CV_INITIAL_HOME__);var l="";try{l=localStorage.getItem("cv_api_lang_v1")||"";}catch(e){}var qs=(l&&l!=="en")?("?lang="+encodeURIComponent(l)):"";return fetch("/api/movie-api/home"+qs,{headers:{Accept:"application/json"},cache:"default"}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){return null;}})();
   </script>
-  <script defer src="js/movie-api-home.js?v=20261203-fix-2"></script>
+  <script defer src="js/movie-api-home.js?v=20261205-speed-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>
@@ -186,7 +195,19 @@
   </div>
 
   <main class="cv-main">
-    <div id="movieApiStatus" class="cv-status-banner" aria-live="polite">Loading featured movies and dramas…</div>
+    <div id="movieApiStatus" class="cv-status-banner" aria-live="polite" hidden>Loading featured movies and dramas…</div>
+
+    <div id="cvBootSkeleton" class="cv-boot-skeleton" aria-hidden="true">
+      <div class="cv-boot-hero"></div>
+      <div class="cv-boot-row">
+        <div class="cv-boot-card"></div>
+        <div class="cv-boot-card"></div>
+        <div class="cv-boot-card"></div>
+        <div class="cv-boot-card"></div>
+        <div class="cv-boot-card"></div>
+        <div class="cv-boot-card"></div>
+      </div>
+    </div>
 
     <section id="cvHeroSpotlight" class="cv-spotlight" aria-label="Featured spotlight" hidden></section>
 

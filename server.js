@@ -3550,7 +3550,7 @@ app.all("/api/movie-api/*", async (req, res) => {
         res.setHeader("X-Content-Relay", "cloudflare-pages");
       }
       const cachePolicy = isCompleteHomePayload(homeOut?.payload)
-        ? "public, max-age=30, s-maxage=0, must-revalidate"
+        ? "public, max-age=45, s-maxage=180, stale-while-revalidate=900"
         : "no-store";
       return sendPreGzipped(req, res, homeOut, cachePolicy);
     }
@@ -4513,8 +4513,11 @@ function setApiNoEdgeCache(res, browserMaxAge = 0) {
 
 function sendPreGzipped(req, res, out, cacheHeader) {
   if (cacheHeader) res.setHeader("Cache-Control", cacheHeader);
-  res.setHeader("CDN-Cache-Control", "no-store");
-  res.setHeader("Cloudflare-CDN-Cache-Control", "no-store");
+  const noEdge = !cacheHeader || cacheHeader === "no-store" || /\bs-maxage=0\b/i.test(cacheHeader);
+  if (noEdge) {
+    res.setHeader("CDN-Cache-Control", "no-store");
+    res.setHeader("Cloudflare-CDN-Cache-Control", "no-store");
+  }
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   const acceptEnc = String(req.headers["accept-encoding"] || "");
   if (/\bgzip\b/i.test(acceptEnc) && out?.gzipBuf) {
@@ -5794,9 +5797,9 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     Promise.race([Promise.resolve(p).catch(() => fallback), new Promise(r => setTimeout(() => r(fallback), ms))]);
   const isColdStart = !hasCachedHomeContent(mergedHomeCache);
   const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
-    withHomeCap(handleMovieBoxRoute("home", query), isColdStart ? 10500 : 17000, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
-    withHomeCap(getMlbdHomeFeed(), isColdStart ? 10500 : 16500, null),
-    withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), isColdStart ? 8500 : 12000, null)
+    withHomeCap(handleMovieBoxRoute("home", query), isColdStart ? 5500 : 12000, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
+    withHomeCap(getMlbdHomeFeed(), isColdStart ? 5500 : 12000, null),
+    withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), isColdStart ? 4500 : 9000, null)
   ]);
   let resolvedMlbd = mlbdRes.status === "fulfilled" && mlbdRes.value?.ok ? mlbdRes.value : null;
   if (!resolvedMlbd || (!resolvedMlbd.sections?.length && !resolvedMlbd.latest?.length)) {
@@ -6260,11 +6263,12 @@ let indexHtmlTemplateCache = null;
 async function getIndexHtmlTemplate() {
   const indexPath = path.join(__dirname, "index.html");
   const stat = await fs.promises.stat(indexPath);
-  if (!indexHtmlTemplateCache || indexHtmlTemplateCache.mtimeMs !== stat.mtimeMs || indexHtmlTemplateCache.size !== stat.size) {
+  const sig = `${stat.mtimeMs}:${stat.size}`;
+  if (!indexHtmlTemplateCache || indexHtmlTemplateCache.sig !== sig) {
     const html = await fs.promises.readFile(indexPath, "utf8");
-    indexHtmlTemplateCache = { mtimeMs: stat.mtimeMs, size: stat.size, html };
+    indexHtmlTemplateCache = { mtimeMs: stat.mtimeMs, size: stat.size, sig, html };
   }
-  return indexHtmlTemplateCache.html;
+  return indexHtmlTemplateCache;
 }
 
 app.get(["/", "/index.html"], async (req, res, next) => {
@@ -6277,28 +6281,39 @@ app.get(["/", "/index.html"], async (req, res, next) => {
     if (Date.now() - mergedHomeCache.builtAt >= HOME_FRESH_MS) {
       getMergedHomePayloadCached().catch(() => {});
     }
-    const html = await getIndexHtmlTemplate();
-    const safeJson = mergedHomeCache.jsonStr
-      .replace(/</g, "\\u003c")
-      .replace(/\u2028/g, "\\u2028")
-      .replace(/\u2029/g, "\\u2029");
-    const hydrated = html.replace(
-      '<script id="cvHomeBootstrap"></script>',
-      () => `<script>window.__CV_INITIAL_HOME__=${safeJson};</script>`
+    const tpl = await getIndexHtmlTemplate();
+    const cacheKey = `${tpl.sig}:${mergedHomeCache.builtAt}:${mergedHomeCache.payload?.heroSlot || 0}`;
+    let hydratedCache = mergedHomeCache._hydratedHtml;
+    if (!hydratedCache || hydratedCache.key !== cacheKey) {
+      const safeJson = mergedHomeCache.jsonStr
+        .replace(/</g, "\\u003c")
+        .replace(/\u2028/g, "\\u2028")
+        .replace(/\u2029/g, "\\u2029");
+      const hydrated = tpl.html.replace(
+        '<script id="cvHomeBootstrap"></script>',
+        () => `<script>window.__CV_INITIAL_HOME__=${safeJson};</script>`
+      );
+      const outBuf = Buffer.from(hydrated, "utf8");
+      const gzBuf = await gzipAsync(outBuf, { level: 5 }).catch(() => null);
+      hydratedCache = { key: cacheKey, outBuf, gzBuf };
+      mergedHomeCache._hydratedHtml = hydratedCache;
+    }
+    res.setHeader(
+      "Cache-Control",
+      isCompleteHomePayload(mergedHomeCache.payload)
+        ? "public, max-age=0, s-maxage=60, stale-while-revalidate=300"
+        : "no-cache, no-store, must-revalidate"
     );
-    const outBuf = Buffer.from(hydrated, "utf8");
-    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Vary", "Accept-Encoding");
     const acceptEnc = String(req.headers["accept-encoding"] || "");
-    if (/\bgzip\b/i.test(acceptEnc)) {
-      const gzBuf = await gzipAsync(outBuf, { level: 5 });
+    if (/\bgzip\b/i.test(acceptEnc) && hydratedCache.gzBuf) {
       res.setHeader("Content-Encoding", "gzip");
-      res.setHeader("Content-Length", String(gzBuf.length));
-      return res.end(req.method === "HEAD" ? undefined : gzBuf);
+      res.setHeader("Content-Length", String(hydratedCache.gzBuf.length));
+      return res.end(req.method === "HEAD" ? undefined : hydratedCache.gzBuf);
     }
-    res.setHeader("Content-Length", String(outBuf.length));
-    return res.end(req.method === "HEAD" ? undefined : outBuf);
+    res.setHeader("Content-Length", String(hydratedCache.outBuf.length));
+    return res.end(req.method === "HEAD" ? undefined : hydratedCache.outBuf);
   } catch {
     return next();
   }

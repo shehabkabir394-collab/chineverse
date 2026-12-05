@@ -75,18 +75,19 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-2";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-3";
 const API_CACHE = "moviestreambd-api-v20261203-1";
 const PRECACHE_URLS = [
   "/",
+  "/index.html",
   "/manifest.webmanifest",
   "/favicon.svg",
-  "/css/cineverse-app-redesign.css",
-  "/css/movie-api-account.css",
-  "/css/liquid-glass-theme.css",
-  "/js/movie-api-home.js",
-  "/js/movie-api-discovery.js",
-  "/js/movie-api-account.js"
+  "/css/cineverse-app-redesign.css?v=20261128-speed-1",
+  "/css/movie-api-account.css?v=20261125-ui-3",
+  "/css/liquid-glass-theme.css?v=20261201-app-1",
+  "/js/movie-api-home.js?v=20261205-speed-1",
+  "/js/movie-api-discovery.js?v=20261130-cp-2",
+  "/js/movie-api-account.js?v=20261201-app-2"
 ];
 
 async function precacheAppShell() {
@@ -1596,67 +1597,116 @@ async function fetchWithTimeout(request, ms = 5000) {
   }
 }
 
-async function handleAppShellNavigation(request, reqUrl) {
+async function handleAppShellNavigation(event, request, reqUrl) {
   const cache = await caches.open(APP_SHELL_CACHE);
   const pathKey = reqUrl.pathname === "/" ? "/index.html" : reqUrl.pathname;
+  const storeHtml = netRes => {
+    if (!netRes || !netRes.ok || netRes.redirected) return;
+    const ct = String(netRes.headers.get("content-type") || "").toLowerCase();
+    if (!ct.includes("text/html")) return;
+    cache.put(pathKey, netRes.clone()).catch(() => {});
+    if (reqUrl.pathname === "/") {
+      cache.put("/", netRes.clone()).catch(() => {});
+    }
+  };
+  const refreshInBg = () =>
+    fetchWithTimeout(request, 6000)
+      .then(netRes => {
+        storeHtml(netRes);
+        return netRes;
+      })
+      .catch(() => null);
+
+  if (request.cache !== "reload") {
+    const cached =
+      (await cache.match(request, { ignoreSearch: true })) ||
+      (await cache.match(pathKey, { ignoreSearch: true }));
+    if (cached) {
+      if (event && typeof event.waitUntil === "function") {
+        event.waitUntil(refreshInBg());
+      } else {
+        refreshInBg();
+      }
+      return unwrapRedirectedResponse(cached);
+    }
+  }
+
   try {
-    const netRes = await fetchWithTimeout(request, 8000);
+    const netRes = await fetchWithTimeout(request, 3500);
     if (netRes) {
       if (netRes.type === "opaqueredirect" || (netRes.status >= 300 && netRes.status < 400)) {
         return netRes;
       }
       if (netRes.ok) {
-        const ct = String(netRes.headers.get("content-type") || "").toLowerCase();
-        if (!netRes.redirected && ct.includes("text/html")) {
-          cache.put(pathKey, netRes.clone()).catch(() => {});
-          if (reqUrl.pathname === "/") {
-            cache.put("/", netRes.clone()).catch(() => {});
-          }
-        }
+        storeHtml(netRes);
         return netRes;
       }
     }
   } catch {}
-  const cached =
+  const fallback =
     (await cache.match(request, { ignoreSearch: true })) ||
     (await cache.match(pathKey, { ignoreSearch: true })) ||
     (await cache.match("/index.html")) ||
     (await cache.match("/saved.html"));
-  if (cached) return unwrapRedirectedResponse(cached);
+  if (fallback) return unwrapRedirectedResponse(fallback);
   return new Response("Offline — open Downloads to watch saved videos.", {
     status: 503,
     headers: { "Content-Type": "text/plain; charset=utf-8" }
   });
 }
 
-async function handleLiveSyncedAsset(request, reqUrl) {
+async function handleLiveSyncedAsset(event, request, reqUrl) {
   const cache = await caches.open(APP_SHELL_CACHE);
-  try {
-    const netRes = await fetchWithTimeout(request, 5000);
-    if (netRes) {
-      if (netRes.type === "opaqueredirect" || (netRes.status >= 300 && netRes.status < 400)) {
-        return netRes;
-      }
-      if (netRes.ok) {
-        const ct = String(netRes.headers.get("content-type") || "").toLowerCase();
-        let sameOrigin = false;
-        try {
-          sameOrigin = !netRes.url || new URL(netRes.url).origin === self.location.origin;
-        } catch {}
-        if (!netRes.redirected && sameOrigin && !ct.includes("text/html")) {
-          cache.put(request, netRes.clone()).catch(() => {});
-          cache.put(reqUrl.pathname, netRes.clone()).catch(() => {});
-        }
-        return netRes;
-      }
+  const isVersioned = reqUrl.searchParams.has("v");
+  const storeAsset = netRes => {
+    if (!netRes || !netRes.ok || netRes.redirected) return false;
+    const ct = String(netRes.headers.get("content-type") || "").toLowerCase();
+    let sameOrigin = false;
+    try {
+      sameOrigin = !netRes.url || new URL(netRes.url).origin === self.location.origin;
+    } catch {}
+    if (sameOrigin && !ct.includes("text/html")) {
+      cache.put(request, netRes.clone()).catch(() => {});
+      cache.put(reqUrl.pathname, netRes.clone()).catch(() => {});
+      return true;
     }
-  } catch {}
-  return (
+    return false;
+  };
+  const fetchAndStore = () =>
+    fetchWithTimeout(request, 5000)
+      .then(netRes => {
+        storeAsset(netRes);
+        return netRes;
+      })
+      .catch(() => null);
+
+  if (isVersioned) {
+    const exactHit = await cache.match(request);
+    if (exactHit) return exactHit;
+    const netRes = await fetchAndStore();
+    if (netRes) return netRes;
+    return (
+      (await cache.match(reqUrl.pathname, { ignoreSearch: true })) ||
+      (await cache.match(request, { ignoreSearch: true })) ||
+      new Response("", { status: 504 })
+    );
+  }
+
+  const cached =
     (await cache.match(request)) ||
-    (await cache.match(reqUrl.pathname, { ignoreSearch: true })) ||
-    (await cache.match(request, { ignoreSearch: true })) ||
-    new Response("", { status: 504 })
-  );
+    (await cache.match(reqUrl.pathname, { ignoreSearch: true }));
+  if (cached) {
+    if (event && typeof event.waitUntil === "function") {
+      event.waitUntil(fetchAndStore());
+    } else {
+      fetchAndStore();
+    }
+    return cached;
+  }
+
+  const netRes = await fetchAndStore();
+  if (netRes) return netRes;
+  return (await cache.match(request, { ignoreSearch: true })) || new Response("", { status: 504 });
 }
 
 async function handleStaleWhileRevalidateAsset(request, reqUrl) {
@@ -1676,17 +1726,56 @@ async function handleStaleWhileRevalidateAsset(request, reqUrl) {
   return cached || (await netPromise) || new Response("", { status: 504 });
 }
 
-async function handleNetworkFirstApi(request) {
+async function handleSwrApi(event, request) {
   const cache = await caches.open(API_CACHE);
-  try {
-    const netRes = await fetchWithTimeout(request, 7000);
-    if (netRes && netRes.ok) {
-      cache.put(request, netRes.clone()).catch(() => {});
-      return netRes;
-    }
-  } catch {}
   const cached = await cache.match(request);
-  if (cached) return cached;
+  const netPromise = fetchWithTimeout(request, 4500)
+    .then(netRes => {
+      if (netRes && netRes.ok) {
+        cache.put(request, netRes.clone()).catch(() => {});
+      }
+      return netRes;
+    })
+    .catch(() => null);
+  if (cached) {
+    if (event && typeof event.waitUntil === "function") {
+      event.waitUntil(netPromise);
+    }
+    return cached;
+  }
+  const netRes = await netPromise;
+  if (netRes) return netRes;
+  return new Response(JSON.stringify({ ok: false, offline: true, error: "Offline" }), {
+    status: 503,
+    headers: { "Content-Type": "application/json; charset=utf-8" }
+  });
+}
+
+async function handleNetworkFirstApi(event, request) {
+  const cache = await caches.open(API_CACHE);
+  const netPromise = fetchWithTimeout(request, 2200)
+    .then(netRes => {
+      if (netRes && netRes.ok) {
+        cache.put(request, netRes.clone()).catch(() => {});
+      }
+      return netRes;
+    })
+    .catch(() => null);
+  const netRes = await netPromise;
+  if (netRes && netRes.ok) return netRes;
+  const cached = await cache.match(request);
+  if (cached) {
+    if (event && typeof event.waitUntil === "function") {
+      event.waitUntil(
+        fetch(request)
+          .then(r => {
+            if (r && r.ok) cache.put(request, r.clone()).catch(() => {});
+          })
+          .catch(() => {})
+      );
+    }
+    return cached;
+  }
   return new Response(JSON.stringify({ ok: false, offline: true, error: "Offline" }), {
     status: 503,
     headers: { "Content-Type": "application/json; charset=utf-8" }
@@ -1722,23 +1811,27 @@ self.addEventListener("fetch", event => {
     }
 
     if (
-      reqUrl.pathname === "/api/movie-api/home" ||
       reqUrl.pathname === "/api/movie-api/categories" ||
       reqUrl.pathname === "/api/movie-api/sports"
     ) {
-      event.respondWith(handleNetworkFirstApi(req));
+      event.respondWith(handleSwrApi(event, req));
+      return;
+    }
+
+    if (reqUrl.pathname === "/api/movie-api/home") {
+      event.respondWith(handleNetworkFirstApi(event, req));
       return;
     }
 
     if (reqUrl.pathname.startsWith("/api/")) return;
 
     if (req.mode === "navigate" || req.destination === "document" || /\.html?$/i.test(reqUrl.pathname) || reqUrl.pathname === "/") {
-      event.respondWith(handleAppShellNavigation(req, reqUrl));
+      event.respondWith(handleAppShellNavigation(event, req, reqUrl));
       return;
     }
 
     if (/\.(?:css|js|webmanifest)$/i.test(reqUrl.pathname)) {
-      event.respondWith(handleLiveSyncedAsset(req, reqUrl));
+      event.respondWith(handleLiveSyncedAsset(event, req, reqUrl));
       return;
     }
 

@@ -405,7 +405,74 @@ async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader) {
   return normalizeCinePulsePayload(route, raw);
 }
 
-export async function onRequest({ request, env, params }) {
+async function withEdgeSwrCache(cacheUrl, { freshMs = 120000, staleMs = 1800000, waitUntil } = {}, buildResponseFn) {
+  const edgeCache = typeof caches !== "undefined" && caches?.default ? caches.default : null;
+  if (!edgeCache) return await buildResponseFn();
+  const cacheReq = new Request(cacheUrl, { method: "GET" });
+  let cachedRes = null;
+  try {
+    cachedRes = await edgeCache.match(cacheReq);
+  } catch {}
+  const now = Date.now();
+  const cachedAt = cachedRes ? Number(cachedRes.headers.get("x-edge-cached-at") || 0) : 0;
+  const ageMs = cachedAt > 0 ? Math.max(0, now - cachedAt) : staleMs + 1;
+
+  const refreshAndStore = async () => {
+    const res = await buildResponseFn();
+    if (res && res.status === 200 && res.headers.get("x-edge-skip") !== "1") {
+      try {
+        const cloneHdrs = new Headers(res.headers);
+        cloneHdrs.set("x-edge-cached-at", String(Date.now()));
+        cloneHdrs.delete("x-edge-skip");
+        const toStore = new Response(res.clone().body, {
+          status: res.status,
+          statusText: res.statusText,
+          headers: cloneHdrs
+        });
+        await edgeCache.put(cacheReq, toStore);
+      } catch {}
+    }
+    return res;
+  };
+
+  if (cachedRes && ageMs < freshMs) {
+    const hdrs = new Headers(cachedRes.headers);
+    hdrs.set("x-edge-cache", "HIT");
+    return new Response(cachedRes.body, { status: cachedRes.status, headers: hdrs });
+  }
+  if (cachedRes && ageMs < staleMs) {
+    if (typeof waitUntil === "function") {
+      waitUntil(refreshAndStore().catch(() => {}));
+    }
+    const hdrs = new Headers(cachedRes.headers);
+    hdrs.set("x-edge-cache", "STALE");
+    return new Response(cachedRes.body, { status: cachedRes.status, headers: hdrs });
+  }
+
+  const freshRes = await buildResponseFn();
+  if (freshRes && freshRes.status === 200 && freshRes.headers.get("x-edge-skip") !== "1") {
+    try {
+      const storeHdrs = new Headers(freshRes.headers);
+      storeHdrs.set("x-edge-cached-at", String(Date.now()));
+      storeHdrs.delete("x-edge-skip");
+      const putPromise = edgeCache.put(cacheReq, new Response(freshRes.clone().body, {
+        status: freshRes.status,
+        statusText: freshRes.statusText,
+        headers: storeHdrs
+      }));
+      if (typeof waitUntil === "function") waitUntil(putPromise.catch(() => {}));
+      else await putPromise.catch(() => {});
+    } catch {}
+  }
+  return freshRes;
+}
+
+function withCap(promise, ms, fallback = null) {
+  return Promise.race([Promise.resolve(promise).catch(() => fallback), new Promise(r => setTimeout(() => r(fallback), ms))]);
+}
+
+export async function onRequest(context) {
+  const { request, env, params, waitUntil } = context;
   if (request.method !== "GET" && request.method !== "HEAD") {
     return json({ ok: false, error: "Method not allowed" }, 405);
   }
@@ -444,138 +511,151 @@ export async function onRequest({ request, env, params }) {
 
     if (legacy === "home") {
       const reqSource = String(query.get("source") || "all").trim().toLowerCase();
-      const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
-        reqSource === "movielinkbd" ? Promise.resolve(null) : handleMovieBoxRoute("home", query),
-        reqSource === "moviebox" ? Promise.resolve(null) : getMlbdHomeFeed(),
-        reqSource === "moviebox" ? Promise.resolve(null) : getMlbdCatalog({ path: "/language/bangla", page: 1 })
-      ]);
-      const payload = mbRes.status === "fulfilled" && mbRes.value
-        ? mbRes.value
-        : { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} };
-      let mlbdFreshItems = [];
-      let mlbdBanners = [];
-      if (mlbdRes.status === "fulfilled" && mlbdRes.value?.ok) {
-        const mlbd = mlbdRes.value;
-        payload.mlbdSections = mlbd.sections || [];
-        payload.mlbdLatest = mlbd.latest || [];
-        payload.mlbdTrending = mlbd.trending || [];
-        payload.mlbdCategories = mlbd.categories || [];
-        const existingCats = new Set((payload.categories || []).map(c => c?.path));
-        payload.categories = [
-          ...(payload.categories || []),
-          ...(mlbd.categories || []).filter(c => c?.path && !existingCats.has(c.path))
-        ];
-        payload.sections = reqSource === "movielinkbd"
-          ? [...(mlbd.sections || [])]
-          : [...(mlbd.sections || []), ...(payload.sections || [])];
-        payload.activeMlbdMirror = mlbd.activeMirror;
-        const freshSec = (mlbd.sections || []).find(s => /latest\s*release|new|\b\/new\b/i.test(`${s?.title || ""} ${s?.categoryPath || ""}`));
-        mlbdFreshItems = (Array.isArray(mlbd.latest) && mlbd.latest.length) ? mlbd.latest : (Array.isArray(freshSec?.items) ? freshSec.items : (mlbd.sections?.[0]?.items || []));
-        mlbdBanners = Array.isArray(mlbd.banners) ? mlbd.banners : [];
-      }
-      if (mlbdBanglaRes.status === "fulfilled" && Array.isArray(mlbdBanglaRes.value?.items)) {
-        payload.mlbdBangla = mlbdBanglaRes.value.items;
-      }
-      const mlbdDirectOk = isMlbdDirectPlaybackAvailable();
-      payload.mlbdDirectAvailable = mlbdDirectOk;
-      const isDirectPlayable = x => Boolean(x && x.hasResource !== false && (mlbdDirectOk || x.source !== "movielinkbd" || x.mbSubjectId));
-      const isCleanFeatured = x => Boolean(
-        x &&
-        x.hasResource !== false &&
-        !isNigerianContent(x) &&
-        !isFilipinoOrPinoyContent(x) &&
-        !isMusicOrClipSubject(x) &&
-        !isUpcomingUnreleased(x)
-      );
-      const trendingIds = new Set(
-        [...(payload.mlbdTrending || []), ...(payload.trending || []), ...(payload.curated?.trending || []), ...(payload.curated?.top10 || [])]
-          .map(x => x?.path || x?.subjectId || x?.title)
-          .filter(Boolean)
-      );
-      const sortFeatured = (a, b) => {
-        const score = x =>
-          (isDirectPlayable(x) ? 8 : 0) +
-          (isBdOrIndiaContent(x) ? 4 : 0) +
-          (trendingIds.has(x?.path || x?.subjectId || x?.title) ? 2 : 0);
-        return score(b) - score(a);
-      };
-      const recentSeen = new Set();
-      const recentPoolRaw = [
-        ...mlbdFreshItems.filter(isBdOrIndiaContent),
-        ...(payload.mlbdBangla || []),
-        ...(payload.curated?.indiaBangladeshTrending || []),
-        ...(payload.curated?.bengali || []),
-        ...(payload.mlbdTrending || []),
-        ...(payload.curated?.hindiMovies || []),
-        ...(payload.curated?.hindiSeries || []),
-        ...(payload.curated?.southIndian || []),
-        ...(payload.trending || []),
-        ...(payload.curated?.trending || []),
-        ...(payload.curated?.top10 || [])
-      ].filter(x => {
-        if (!isCleanFeatured(x)) return false;
-        const k = x.path || x.subjectId || x.title;
-        if (!k || recentSeen.has(k)) return false;
-        recentSeen.add(k);
-        return true;
-      });
-      payload.recentlyUploaded = [...recentPoolRaw].sort(sortFeatured).slice(0, 30);
-      const bannerSeen = new Set();
-      const bannerPoolRaw = [
-        ...(payload.curated?.indiaBangladeshTrending || []).slice(0, 6),
-        ...(payload.mlbdBangla || []).slice(0, 6),
-        ...(payload.mlbdTrending || []).slice(0, 6),
-        ...(payload.trending || []).slice(0, 6),
-        ...payload.recentlyUploaded.slice(0, 8),
-        ...(payload.banners || []).filter(x => isBdOrIndiaContent(x) || trendingIds.has(x?.path || x?.subjectId || x?.title)),
-        ...mlbdBanners.filter(isBdOrIndiaContent)
-      ]
-        .filter(x => {
+      const reqLang = String(query.get("lang") || "en").trim().toLowerCase() || "en";
+      const bypassEdge = query.get("fresh") === "1" || query.get("bypassCache") === "1";
+      const buildHomeResponse = async () => {
+        const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
+          reqSource === "movielinkbd" ? Promise.resolve(null) : withCap(handleMovieBoxRoute("home", query), 5500, null),
+          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdHomeFeed(), 5500, null),
+          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 4500, null)
+        ]);
+        const payload = mbRes.status === "fulfilled" && mbRes.value
+          ? mbRes.value
+          : { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} };
+        let mlbdFreshItems = [];
+        let mlbdBanners = [];
+        if (mlbdRes.status === "fulfilled" && mlbdRes.value?.ok) {
+          const mlbd = mlbdRes.value;
+          payload.mlbdSections = mlbd.sections || [];
+          payload.mlbdLatest = mlbd.latest || [];
+          payload.mlbdTrending = mlbd.trending || [];
+          payload.mlbdCategories = mlbd.categories || [];
+          const existingCats = new Set((payload.categories || []).map(c => c?.path));
+          payload.categories = [
+            ...(payload.categories || []),
+            ...(mlbd.categories || []).filter(c => c?.path && !existingCats.has(c.path))
+          ];
+          payload.sections = reqSource === "movielinkbd"
+            ? [...(mlbd.sections || [])]
+            : [...(mlbd.sections || []), ...(payload.sections || [])];
+          payload.activeMlbdMirror = mlbd.activeMirror;
+          const freshSec = (mlbd.sections || []).find(s => /latest\s*release|new|\b\/new\b/i.test(`${s?.title || ""} ${s?.categoryPath || ""}`));
+          mlbdFreshItems = (Array.isArray(mlbd.latest) && mlbd.latest.length) ? mlbd.latest : (Array.isArray(freshSec?.items) ? freshSec.items : (mlbd.sections?.[0]?.items || []));
+          mlbdBanners = Array.isArray(mlbd.banners) ? mlbd.banners : [];
+        }
+        if (mlbdBanglaRes.status === "fulfilled" && Array.isArray(mlbdBanglaRes.value?.items)) {
+          payload.mlbdBangla = mlbdBanglaRes.value.items;
+        }
+        const mlbdDirectOk = isMlbdDirectPlaybackAvailable();
+        payload.mlbdDirectAvailable = mlbdDirectOk;
+        const isDirectPlayable = x => Boolean(x && x.hasResource !== false && (mlbdDirectOk || x.source !== "movielinkbd" || x.mbSubjectId));
+        const isCleanFeatured = x => Boolean(
+          x &&
+          x.hasResource !== false &&
+          !isNigerianContent(x) &&
+          !isFilipinoOrPinoyContent(x) &&
+          !isMusicOrClipSubject(x) &&
+          !isUpcomingUnreleased(x)
+        );
+        const trendingIds = new Set(
+          [...(payload.mlbdTrending || []), ...(payload.trending || []), ...(payload.curated?.trending || []), ...(payload.curated?.top10 || [])]
+            .map(x => x?.path || x?.subjectId || x?.title)
+            .filter(Boolean)
+        );
+        const sortFeatured = (a, b) => {
+          const score = x =>
+            (isDirectPlayable(x) ? 8 : 0) +
+            (isBdOrIndiaContent(x) ? 4 : 0) +
+            (trendingIds.has(x?.path || x?.subjectId || x?.title) ? 2 : 0);
+          return score(b) - score(a);
+        };
+        const recentSeen = new Set();
+        const recentPoolRaw = [
+          ...mlbdFreshItems.filter(isBdOrIndiaContent),
+          ...(payload.mlbdBangla || []),
+          ...(payload.curated?.indiaBangladeshTrending || []),
+          ...(payload.curated?.bengali || []),
+          ...(payload.mlbdTrending || []),
+          ...(payload.curated?.hindiMovies || []),
+          ...(payload.curated?.hindiSeries || []),
+          ...(payload.curated?.southIndian || []),
+          ...(payload.trending || []),
+          ...(payload.curated?.trending || []),
+          ...(payload.curated?.top10 || [])
+        ].filter(x => {
           if (!isCleanFeatured(x)) return false;
           const k = x.path || x.subjectId || x.title;
-          if (!k || bannerSeen.has(k)) return false;
-          bannerSeen.add(k);
+          if (!k || recentSeen.has(k)) return false;
+          recentSeen.add(k);
           return true;
         });
-      payload.banners = [...bannerPoolRaw].sort(sortFeatured).slice(0, 10);
-      if (payload.curated && Array.isArray(payload.mlbdBangla) && payload.mlbdBangla.length) {
-        const existingIb = Array.isArray(payload.curated.indiaBangladeshTrending) ? payload.curated.indiaBangladeshTrending : [];
-        const ibSeen = new Set();
-        payload.curated.indiaBangladeshTrending = [...payload.mlbdBangla.slice(0, 10), ...existingIb]
+        payload.recentlyUploaded = [...recentPoolRaw].sort(sortFeatured).slice(0, 30);
+        const bannerSeen = new Set();
+        const bannerPoolRaw = [
+          ...(payload.curated?.indiaBangladeshTrending || []).slice(0, 6),
+          ...(payload.mlbdBangla || []).slice(0, 6),
+          ...(payload.mlbdTrending || []).slice(0, 6),
+          ...(payload.trending || []).slice(0, 6),
+          ...payload.recentlyUploaded.slice(0, 8),
+          ...(payload.banners || []).filter(x => isBdOrIndiaContent(x) || trendingIds.has(x?.path || x?.subjectId || x?.title)),
+          ...mlbdBanners.filter(isBdOrIndiaContent)
+        ]
           .filter(x => {
             if (!isCleanFeatured(x)) return false;
-            const k = x?.path || x?.subjectId || x?.title;
-            if (!k || ibSeen.has(k)) return false;
-            ibSeen.add(k);
+            const k = x.path || x.subjectId || x.title;
+            if (!k || bannerSeen.has(k)) return false;
+            bannerSeen.add(k);
             return true;
-          })
-          .slice(0, 28);
-      }
-      const hasMb = Boolean((payload.sections?.length || 0) >= 2 && (payload.trending?.length || 0) >= 4);
-      const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) >= 2);
-      if (!hasMb && !hasLiveMlbd && env?.CINEPULSE_API_KEY) {
-        const cpHome = await tryCinePulseFallback("home", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
-        if (cpHome && ((cpHome.sections?.length || 0) > 0 || (cpHome.mlbdSections?.length || 0) > 0 || (cpHome.trending?.length || 0) > 0)) {
-          return json(cpHome, 200, "public, max-age=30, s-maxage=0, must-revalidate");
+          });
+        payload.banners = [...bannerPoolRaw].sort(sortFeatured).slice(0, 10);
+        if (payload.curated && Array.isArray(payload.mlbdBangla) && payload.mlbdBangla.length) {
+          const existingIb = Array.isArray(payload.curated.indiaBangladeshTrending) ? payload.curated.indiaBangladeshTrending : [];
+          const ibSeen = new Set();
+          payload.curated.indiaBangladeshTrending = [...payload.mlbdBangla.slice(0, 10), ...existingIb]
+            .filter(x => {
+              if (!isCleanFeatured(x)) return false;
+              const k = x?.path || x?.subjectId || x?.title;
+              if (!k || ibSeen.has(k)) return false;
+              ibSeen.add(k);
+              return true;
+            })
+            .slice(0, 28);
         }
-      }
-      return json(payload, 200, hasMb && hasLiveMlbd ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
+        const hasMb = Boolean((payload.sections?.length || 0) >= 2 && (payload.trending?.length || 0) >= 4);
+        const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) >= 2);
+        if (!hasMb && !hasLiveMlbd && env?.CINEPULSE_API_KEY) {
+          const cpHome = await tryCinePulseFallback("home", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+          if (cpHome && ((cpHome.sections?.length || 0) > 0 || (cpHome.mlbdSections?.length || 0) > 0 || (cpHome.trending?.length || 0) > 0)) {
+            return json(cpHome, 200, "public, max-age=60, s-maxage=180, stale-while-revalidate=900");
+          }
+        }
+        const isComplete = hasMb && hasLiveMlbd;
+        const res = json(payload, 200, isComplete ? "public, max-age=60, s-maxage=180, stale-while-revalidate=900" : "no-store");
+        if (!isComplete) res.headers.set("x-edge-skip", "1");
+        return res;
+      };
+      if (bypassEdge) return await buildHomeResponse();
+      const cacheKeyUrl = `${incoming.origin}/_edge-cache/home?lang=${encodeURIComponent(reqLang)}&source=${encodeURIComponent(reqSource)}`;
+      return await withEdgeSwrCache(cacheKeyUrl, { freshMs: 120000, staleMs: 1800000, waitUntil }, buildHomeResponse);
     }
 
     if (legacy === "categories") {
-      const [mbRes, mlbdRes] = await Promise.allSettled([
-        handleMovieBoxRoute("categories", query),
-        getMlbdCategories()
-      ]);
-      const mbCats = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.categories) ? mbRes.value.categories : [];
-      const mlbdCats = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.categories) ? mlbdRes.value.categories : [];
-      const seen = new Set(mbCats.map(c => c.path));
-      const mergedCats = [...mbCats, ...mlbdCats.filter(c => c?.path && !seen.has(c.path))];
-      return json({
-        ok: true,
-        categories: mergedCats,
-        servers: mlbdRes.status === "fulfilled" ? mlbdRes.value?.servers || [] : []
-      }, 200, "public, max-age=300, s-maxage=900, stale-while-revalidate=1800");
+      const catCacheUrl = `${incoming.origin}/_edge-cache/categories`;
+      return await withEdgeSwrCache(catCacheUrl, { freshMs: 300000, staleMs: 3600000, waitUntil }, async () => {
+        const [mbRes, mlbdRes] = await Promise.allSettled([
+          withCap(handleMovieBoxRoute("categories", query), 4500, null),
+          withCap(getMlbdCategories(), 4500, null)
+        ]);
+        const mbCats = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.categories) ? mbRes.value.categories : [];
+        const mlbdCats = mlbdRes.status === "fulfilled" && Array.isArray(mlbdRes.value?.categories) ? mlbdRes.value.categories : [];
+        const seen = new Set(mbCats.map(c => c.path));
+        const mergedCats = [...mbCats, ...mlbdCats.filter(c => c?.path && !seen.has(c.path))];
+        return json({
+          ok: true,
+          categories: mergedCats,
+          servers: mlbdRes.status === "fulfilled" ? mlbdRes.value?.servers || [] : []
+        }, 200, "public, max-age=300, s-maxage=900, stale-while-revalidate=1800");
+      });
     }
 
     if (legacy === "search") {

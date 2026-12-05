@@ -1396,6 +1396,8 @@
 
   function renderHomeView() {
     if (!homeData) return;
+    const bootSk = $("#cvBootSkeleton");
+    if (bootSk) bootSk.remove();
     isHomeView = true;
     catSection.hidden = false;
     renderPlatforms();
@@ -1888,6 +1890,8 @@
     }
 
     if (!allShelves.length) {
+      const bootSk = $("#cvBootSkeleton");
+      if (bootSk) bootSk.remove();
       sectionsRoot.innerHTML = `<div class="cv-status-banner">No titles available right now. <button type="button" id="cvRetryHomeBtn" class="cv-btn-glass" style="margin-left:10px;padding:6px 14px;font-size:13px">Retry</button></div>`;
       const retryBtn = $("#cvRetryHomeBtn");
       if (retryBtn) {
@@ -2482,7 +2486,7 @@
       if (!d || d.ok !== true || !hasHomeContent(d)) {
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
-            const r = await fetch(homeUrl, { headers: { Accept: "application/json" }, cache: "no-store" });
+            const r = await fetch(homeUrl, { headers: { Accept: "application/json" }, cache: attempt === 0 && !forceFresh ? "default" : "no-store" });
             const cand = await r.json().catch(() => null);
             if (r.ok && cand?.ok === true && hasHomeContent(cand)) {
               d = cand;
@@ -2551,6 +2555,8 @@
         }
       }
       if (!renderedFromCache) {
+        const bootSk = $("#cvBootSkeleton");
+        if (bootSk) bootSk.remove();
         statusEl.hidden = false;
         const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
         statusEl.innerHTML = isOffline
