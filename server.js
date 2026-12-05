@@ -2393,7 +2393,7 @@ app.get("/api/catalog", async (req, res) => {
       {
         freshMs: 60000,
         staleMs: 300000,
-        isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
+        isCacheable: d => Boolean(d?.ok && d?.isArchiveFallback !== true && d?.contentSource !== "archive" && Array.isArray(d?.items) && d.items.length > 0)
       },
       async () => {
         const data = await getMlbdCatalog({ path: pathParam, q: "", page });
