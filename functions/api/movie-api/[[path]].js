@@ -31,6 +31,7 @@ import {
   selectDownloadCandidatesWithResumeLock
 } from "../../../lib/media-delivery.js";
 import { normalizeCinePulsePayload } from "../../../lib/cinepulse-normalize.js";
+import { sanitizeMovieStreamFilename } from "../../../lib/mlbd-gateway.js";
 import {
   CATALOG_PAGE_SIZE,
   isBdOrIndiaContent,
@@ -132,13 +133,7 @@ async function fetchMediaRange(targetUrl, method, reqHeaders) {
 }
 
 function buildDownloadDisposition(rawName) {
-  const cleaned = String(rawName || "MovieStreamBD-Video.mp4")
-    .replace(/[\r\n"\\/;]+/g, " ")
-    .replace(/[<>:?*|]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 140) || "MovieStreamBD-Video.mp4";
-  const withExt = /\.[a-z0-9]{2,5}$/i.test(cleaned) ? cleaned : `${cleaned}.mp4`;
+  const withExt = sanitizeMovieStreamFilename(rawName, "MovieStreamBD-Video.mp4");
   const ascii = withExt.replace(/[^\x20-\x7E]+/g, "_").replace(/"/g, "") || "MovieStreamBD-Video.mp4";
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(withExt)}`;
 }
@@ -224,6 +219,7 @@ async function handleDownloadFile(request, incoming, env) {
         candidate.directAttachment === true &&
         candidate.serverOk !== false &&
         /^https?:\/\//i.test(directCandidate) &&
+        !/movielink/i.test(directCandidate) &&
         !isKnownProtectedMediaHost(directCandidate)
       ) {
         return new Response(null, {

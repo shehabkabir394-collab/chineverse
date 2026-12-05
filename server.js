@@ -108,6 +108,10 @@ import {
   markCloudflareAutoPreferred,
   shouldPreferCloudflareRelay
 } from "./lib/cloudflare-relay.js";
+import {
+  resolveAndRenderMlbdGateway,
+  sanitizeMovieStreamFilename
+} from "./lib/mlbd-gateway.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -854,13 +858,7 @@ function buildBoundedRangeHeader(rawRange, preserveUnbounded = false, dataSaver 
 }
 
 function buildDownloadDisposition(rawName) {
-  const cleaned = String(rawName || "MovieStreamBD-Video.mp4")
-    .replace(/[\r\n"\\/;]+/g, " ")
-    .replace(/[<>:?*|]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 140) || "MovieStreamBD-Video.mp4";
-  const withExt = /\.[a-z0-9]{2,5}$/i.test(cleaned) ? cleaned : `${cleaned}.mp4`;
+  const withExt = sanitizeMovieStreamFilename(rawName, "MovieStreamBD-Video.mp4");
   const ascii = withExt.replace(/[^\x20-\x7E]+/g, "_").replace(/"/g, "") || "MovieStreamBD-Video.mp4";
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(withExt)}`;
 }
@@ -2487,43 +2485,70 @@ app.get("/api/go", async (req, res) => {
   if (!targetUrl || shouldPreferCloudflareRelay(req)) {
     if (await relayStreamToExpress(req, res, req.originalUrl, { redirect: "manual", timeoutMs: 12000 })) return;
     if (!targetUrl || isCloudflareStrictOnly()) {
-      return res.status(targetUrl ? 502 : 400).type("text/plain").send(targetUrl ? "Download redirect unavailable" : "Invalid or expired download redirect token");
+      return res.status(targetUrl ? 502 : 400).type("text/plain").send(targetUrl ? "Download gateway unavailable" : "Invalid or expired download redirect token");
     }
   }
-  let redirectTarget = targetUrl;
-  if (/fifadekho\.com\/[a-z0-9]+/i.test(targetUrl) && !targetUrl.includes("view=links")) {
-    const linksPageUrl = `${targetUrl.replace(/\/+$/, "")}?view=links`;
+
+  let backUrl = "/";
+  try {
+    const ref = String(req.headers.referer || "").trim();
+    if (ref) {
+      const origin = getBaseUrl(req);
+      const u = new URL(ref, origin);
+      if (u.origin === origin) backUrl = `${u.pathname}${u.search}` || "/";
+    }
+  } catch {}
+
+  const fetchHtmlWithCurlFallback = async (url, referer = "") => {
+    const hdrs = {
+      ...CHROME_SEC_HEADERS,
+      "User-Agent": MOVIEBOX_UA,
+      ...(referer ? { Referer: referer } : {})
+    };
     try {
-      let html = "";
-      try {
-        const r = await fetch(linksPageUrl, {
-          headers: { ...CHROME_SEC_HEADERS, "User-Agent": MOVIEBOX_UA, Referer: "https://fifadekho.com/" },
-          signal: AbortSignal.timeout(8000)
-        });
-        if (r.ok) html = await r.text();
-      } catch {}
-      if (!html) {
-        const cRes = await curlHttpRequest(linksPageUrl, {
-          headers: { ...CHROME_SEC_HEADERS, "User-Agent": MOVIEBOX_UA, Referer: "https://fifadekho.com/" },
-          timeoutMs: 8000
-        });
-        if (cRes?.ok && cRes.text) html = cRes.text;
+      const r = await fetch(url, { redirect: "follow", headers: hdrs, signal: AbortSignal.timeout(9000) });
+      const ct = (r.headers.get("content-type") || "").toLowerCase();
+      if (r.ok) {
+        if (ct && !ct.includes("html") && !ct.includes("text")) {
+          try { await r.body?.cancel(); } catch {}
+          return { ok: true, status: r.status, url: r.url || url, html: "", ct, isMedia: true };
+        }
+        return { ok: true, status: r.status, url: r.url || url, html: await r.text(), ct };
       }
-      if (html) {
-        const directMatch =
-          html.match(/<a\s[^>]*href="(https?:\/\/(?:hubcloud|new\d*\.xcloud|gdflix)[^"]+)"[^>]*class="[^"]*nl-link-btn/i) ||
-          html.match(/<a\s[^>]*class="[^"]*nl-link-btn[^"]*"[^>]*href="(https?:\/\/[^"]+)"/i);
-        redirectTarget = directMatch?.[1] || linksPageUrl;
-      } else {
-        redirectTarget = linksPageUrl;
+      try { await r.body?.cancel(); } catch {}
+    } catch {}
+    try {
+      const cRes = await curlHttpRequest(url, { headers: hdrs, timeoutMs: 9000 });
+      if (cRes?.ok && cRes.text) {
+        return { ok: true, status: cRes.status || 200, url: cRes.finalUrl || url, html: cRes.text, ct: "text/html" };
       }
-    } catch {
-      redirectTarget = linksPageUrl;
-    }
-  }
+    } catch {}
+    return { ok: false, status: 502, url, html: "", ct: "" };
+  };
+
+  const result = await resolveAndRenderMlbdGateway({
+    targetUrl,
+    fetchHtml: fetchHtmlWithCurlFallback,
+    requestUrl: req.originalUrl,
+    backUrl,
+    asJson: req.query.format === "json"
+  });
+
   res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("Cache-Control", "no-store");
-  return res.redirect(302, redirectTarget);
+  if (result.type === "redirect" && result.location) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.redirect(result.status || 302, result.location);
+  }
+  if (result.type === "json") {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(result.status || 200).json(result.body);
+  }
+  if (result.type === "html") {
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    return res.status(result.status || 200).type("text/html; charset=utf-8").send(result.body);
+  }
+  return res.status(result.status || 400).type("text/plain").send(String(result.body || "Download unavailable"));
 });
 
 const mlbdHlsPlaylistCache = new Map();
@@ -2928,6 +2953,7 @@ app.all("/api/movie-api/download-file", async (req, res) => {
         candidate.directAttachment === true &&
         candidate.serverOk !== false &&
         /^https?:\/\//i.test(directCandidate) &&
+        !/movielink/i.test(directCandidate) &&
         !isKnownProtectedMediaHost(directCandidate)
       ) {
         res.setHeader("Referrer-Policy", "no-referrer");

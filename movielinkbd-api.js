@@ -1798,7 +1798,7 @@ function extractDownloadButtonsFromHtml(html, baseOrigin) {
     if (!validateExternalHttpUrl(absUrl) || seen.has(absUrl)) continue;
     seen.add(absUrl);
 
-    const text = stripTags(m[2]);
+    const text = stripSiteBrandFromLabel(stripTags(m[2]));
     const qMatch = text.match(/(\d{3,4}p|4K|HD)/i);
     const sizeMatch = text.match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB))/i);
     buttons.push({
@@ -1821,7 +1821,7 @@ function extractDownloadButtonsFromHtml(html, baseOrigin) {
     }
     if (!validateExternalHttpUrl(absUrl) || seen.has(absUrl)) continue;
     seen.add(absUrl);
-    const text = stripTags(m[2]);
+    const text = stripSiteBrandFromLabel(stripTags(m[2]));
     const qMatch = text.match(/(\d{3,4}p|4K|HD)/i);
     const sizeMatch = text.match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB))/i);
     buttons.push({

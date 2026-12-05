@@ -31,8 +31,13 @@
 
   const esc = s =>
     String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const stripBrandText = s =>
+    String(s || "")
+      .replace(/\bmovie\s*link\s*bd\b(?:\s*\.\s*(?:com|de|tv|app|one|shop|at))?/gi, "MovieStreamBD")
+      .replace(/\s+/g, " ")
+      .trim();
   const safeName = s =>
-    String(s || "MovieStreamBD").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 100) || "MovieStreamBD";
+    stripBrandText(s).replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 100) || "MovieStreamBD";
 
   const CHUNK_SIZE = 10 * 1024 * 1024; // 10 MiB verified fallback chunks: avoids rate-limit storms while staying well below proxy limits
   const CHUNK_TIMEOUT_MS = 35000;
@@ -511,8 +516,10 @@
     const gatewayLinksHtml = gatewayButtons
       .map(b => {
         const safeGatewayUrl = sanitizeCandidateUrl(b.url) || String(b.url);
-        const sub = [b.sizeText, b.provider || "Mirror Server"].filter(Boolean).join(" · ");
-        return `<a class="ms-download-link" href="${esc(safeGatewayUrl)}" data-mlbd-gateway="1" referrerpolicy="no-referrer" rel="noopener noreferrer"><span>${esc(b.label || `Mirror ${b.quality || "HD"}`)}<small>${esc(sub)}</small></span><b>↗</b></a>`;
+        const cleanLabel = stripBrandText(b.label || `Download ${b.quality || "HD"}`).replace(/^(?:MovieStreamBD\s*[-:|]\s*)+/i, "") || `Download ${b.quality || "HD"}`;
+        const cleanProvider = stripBrandText(b.provider || "MovieStreamBD Mirror") || "MovieStreamBD Mirror";
+        const sub = [b.sizeText, cleanProvider].filter(Boolean).join(" · ");
+        return `<a class="ms-download-link" href="${esc(safeGatewayUrl)}" data-mlbd-gateway="1"><span>${esc(cleanLabel)}<small>${esc(sub)}</small></span><b>↗</b></a>`;
       })
       .join("");
 

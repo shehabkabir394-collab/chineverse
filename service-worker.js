@@ -75,7 +75,7 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-1";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-2";
 const API_CACHE = "moviestreambd-api-v20261203-1";
 const PRECACHE_URLS = [
   "/",

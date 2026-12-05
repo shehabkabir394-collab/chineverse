@@ -1,15 +1,10 @@
 import { MOVIEBOX_UA, configureMediaSecret } from "../../moviebox-api.js";
 import { MLBD_MIRRORS, getActiveMlbdReferer, resolveSafeMlbdToken } from "../../movielinkbd-api.js";
 import { parseClientRangeHeader } from "../../lib/media-delivery.js";
+import { sanitizeMovieStreamFilename } from "../../lib/mlbd-gateway.js";
 
 function buildDownloadDisposition(rawName) {
-  const cleaned = String(rawName || "MovieStreamBD-Video.mp4")
-    .replace(/[\r\n"\\/;]+/g, " ")
-    .replace(/[<>:?*|]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 140) || "MovieStreamBD-Video.mp4";
-  const withExt = /\.[a-z0-9]{2,5}$/i.test(cleaned) ? cleaned : `${cleaned}.mp4`;
+  const withExt = sanitizeMovieStreamFilename(rawName, "MovieStreamBD-Video.mp4");
   const ascii = withExt.replace(/[^\x20-\x7E]+/g, "_").replace(/"/g, "") || "MovieStreamBD-Video.mp4";
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(withExt)}`;
 }
@@ -56,6 +51,14 @@ export async function onRequest({ request, env }) {
 
   try {
     let upstream = await fetchWithConnectTimeout(targetUrl, request.method, reqHeaders, 30000);
+    if (request.method === "HEAD" && !upstream.ok) {
+      try { await upstream.body?.cancel(); } catch {}
+      const probeHeaders = new Headers(reqHeaders);
+      probeHeaders.delete("If-Range");
+      probeHeaders.set("Range", "bytes=0-0");
+      upstream = await fetchWithConnectTimeout(targetUrl, "GET", probeHeaders, 20000);
+      try { await upstream.body?.cancel(); } catch {}
+    }
     if (upstream.status === 403 || upstream.status === 429) {
       try { await upstream.body?.cancel(); } catch {}
       const triedRef = reqHeaders.get("Referer") || "";
