@@ -4464,7 +4464,12 @@ async function getSwrJsonCached(key, opts = {}, builderFn) {
     return await encodePreGzipped(raw);
   }
   const now = Date.now();
-  const hit = swrApiCache.get(key);
+  let hit = swrApiCache.get(key);
+  // Never serve a cached payload that no longer satisfies this route's cache policy.
+  if (hit && isCacheable && !isCacheable(hit.payload)) {
+    swrApiCache.delete(key);
+    hit = null;
+  }
   if (hit && now - hit.builtAt < freshMs) {
     return hit;
   }
