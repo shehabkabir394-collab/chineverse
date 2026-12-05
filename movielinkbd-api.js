@@ -168,19 +168,22 @@ function registerPosterInCache(item) {
   if (!item || !item.poster) return;
   const searchKey = normalizePosterKey(item.searchTitle || cleanMlbdSearchTitle(item.title || ""));
   if (!searchKey) return;
+  const kind = item.isSeries ? "s" : (item.isAnime ? "a" : "m");
   const entry = {
     poster: item.poster,
     rawPoster: item.rawPoster || "",
     rating: item.rating || "",
     year: String(item.year || ""),
+    isSeries: Boolean(item.isSeries),
     mbSubjectId: item.mbSubjectId || item.subjectId || "",
     mbDetailPath: item.mbDetailPath || item.detailPath || ""
   };
   if (item.year) {
+    posterRegistry.set(`${kind}|${searchKey}|${item.year}`, entry);
     posterRegistry.set(`${searchKey}|${item.year}`, entry);
   }
-  if (!posterRegistry.has(searchKey)) {
-    posterRegistry.set(searchKey, entry);
+  if (!posterRegistry.has(`${kind}|${searchKey}`)) {
+    posterRegistry.set(`${kind}|${searchKey}`, entry);
   }
   if (posterRegistry.size > 3000) {
     const oldest = posterRegistry.keys().next().value;
@@ -188,14 +191,24 @@ function registerPosterInCache(item) {
   }
 }
 
-function lookupPosterRegistry(searchTitle = "", year = "") {
+function lookupPosterRegistry(searchTitle = "", year = "", isSeries = null) {
   const key = normalizePosterKey(searchTitle);
   if (!key) return null;
-  if (year && posterRegistry.has(`${key}|${year}`)) {
-    return posterRegistry.get(`${key}|${year}`);
+  const kind = isSeries === true ? "s" : isSeries === false ? "m" : "";
+  if (kind && year && posterRegistry.has(`${kind}|${key}|${year}`)) {
+    return posterRegistry.get(`${kind}|${key}|${year}`);
   }
-  const fallback = posterRegistry.get(key) || null;
+  if (year && posterRegistry.has(`${key}|${year}`)) {
+    const yrHit = posterRegistry.get(`${key}|${year}`);
+    if (isSeries === null || Boolean(yrHit?.isSeries) === Boolean(isSeries)) {
+      return yrHit;
+    }
+  }
+  const fallback = (kind ? posterRegistry.get(`${kind}|${key}`) : null) || posterRegistry.get(key) || null;
   if (!fallback) return null;
+  if (isSeries !== null && Boolean(fallback.isSeries) !== Boolean(isSeries)) {
+    return null;
+  }
   if (year && fallback.year && Math.abs(Number(year) - Number(fallback.year)) >= 2) {
     return null;
   }
@@ -1060,10 +1073,10 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let deForbiddenCount = 0;
     const perMirrorTimeoutMs = Number(options.timeoutMs) > 0
       ? Number(options.timeoutMs)
-      : (cleanPath === "/" ? 4500 : 6000);
+      : (cleanPath === "/" ? 3500 : 4200);
     const budgetMs = Number(options.budgetMs) > 0
       ? Number(options.budgetMs)
-      : (cleanPath === "/" ? 8500 : 11500);
+      : (cleanPath === "/" ? 6000 : 7200);
     const startedAt = Date.now();
 
     for (let i = 0; i < candidateBases.length; i++) {
@@ -2253,7 +2266,7 @@ async function lookupPosterFromImdb(searchTitle, year = "") {
       if (entry.qid && !titleTypes.has(entry.qid)) continue;
       const sim = titleSimilarityScore(q, entry.l || "", { queryYear: year, candidateYear: entry.y || "" });
       const yrMatch = year && entry.y && String(entry.y) === String(year);
-      if (sim < (yrMatch ? 0.58 : 0.68)) continue;
+      if (sim < (yrMatch ? 0.72 : 0.84)) continue;
 
       let score = sim * 10;
       if (yrMatch) score += 5;
@@ -2284,7 +2297,7 @@ async function lookupPosterFromTvMaze(searchTitle, year = "") {
       const img = show?.image?.medium || show?.image?.original || "";
       if (!img) continue;
       const showYear = String(show?.premiered || "").slice(0, 4);
-      if (titleSimilarityScore(searchTitle, show?.name || "", { queryYear: year, candidateYear: showYear }) >= 0.68) {
+      if (titleSimilarityScore(searchTitle, show?.name || "", { queryYear: year, candidateYear: showYear, isSeries: true }) >= 0.84) {
         return {
           poster: mlbdProxyImageUrl(img),
           rating: show?.rating?.average ? String(show.rating.average) : ""
@@ -2309,7 +2322,7 @@ async function lookupPosterFromItunes(searchTitle, year = "") {
       const art = item?.artworkUrl100 || "";
       if (!art) continue;
       const itemYear = String(item?.releaseDate || "").slice(0, 4);
-      if (titleSimilarityScore(searchTitle, item.trackName || item.collectionName || "", { queryYear: year, candidateYear: itemYear }) >= 0.68) {
+      if (titleSimilarityScore(searchTitle, item.trackName || item.collectionName || "", { queryYear: year, candidateYear: itemYear }) >= 0.84) {
         return { poster: mlbdProxyImageUrl(art.replace("100x100bb", "450x450bb")), rating: "" };
       }
     }
@@ -2337,7 +2350,7 @@ async function lookupPosterFromWiki(searchTitle, year = "") {
           const cleanTitle = String(p.title || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
           const extract = String(p.extract || "");
           if (/may refer to:/i.test(extract)) continue;
-          if (titleSimilarityScore(searchTitle, cleanTitle, { queryYear: year }) >= 0.68) {
+          if (titleSimilarityScore(searchTitle, cleanTitle, { queryYear: year }) >= 0.84) {
             return { poster: mlbdProxyImageUrl(src), rating: "" };
           }
         }
@@ -2364,7 +2377,7 @@ async function lookupPosterFromYouTube(searchTitle, languageHint = "", year = ""
     const picked = matches.find(m => {
       const rawYtTitle = decodeJsonEscapedText(m[2]);
       const candYear = rawYtTitle.match(/\((19\d\d|20\d\d)\)/)?.[1] || "";
-      return titleSimilarityScore(searchTitle, cleanYoutubeTrailerTitle(rawYtTitle), { queryYear: year, candidateYear: candYear }) >= 0.65;
+      return titleSimilarityScore(searchTitle, cleanYoutubeTrailerTitle(rawYtTitle), { queryYear: year, candidateYear: candYear }) >= 0.80;
     });
     const vid = picked?.[1];
     if (!vid) return null;
@@ -2385,12 +2398,12 @@ async function resolvePosterForSingleQuery(searchTitle, item) {
       const matched = candidates
         .filter(c => c?.poster && !isNigerianContent(c) && !isMusicOrClipSubject(c))
         .map(c => {
-          const sim = titleSimilarityScore(searchTitle, c?.title || "", { queryYear: year, candidateYear: c?.year || "" });
+          const sim = titleSimilarityScore(searchTitle, c?.title || "", { queryYear: year, candidateYear: c?.year || "", isSeries: wantSeries });
           const sameFmt = Boolean(c?.isSeries) === wantSeries;
-          const total = sim + (year && c?.year === year ? 0.12 : 0) + (sameFmt ? 0.08 : -0.08);
+          const total = sim + (year && c?.year === year ? 0.12 : 0) + (sameFmt ? 0.08 : -0.10);
           return { c, sim, total };
         })
-        .filter(x => x.sim >= 0.72 && (Boolean(x.c?.isSeries) === wantSeries || x.sim >= 0.88))
+        .filter(x => x.sim >= 0.85 && (Boolean(x.c?.isSeries) === wantSeries || x.sim >= 0.94))
         .sort((a, b) => b.total - a.total)[0]?.c;
       if (matched?.poster) {
         return {
@@ -2510,7 +2523,7 @@ async function resolveMbBridgeForItem(item) {
           const total = sim + (year && c?.year === year ? 0.12 : 0) + (sameFmt ? 0.08 : -0.08);
           return { c, sim, total };
         })
-        .filter(x => x.sim >= 0.74 && (Boolean(x.c?.isSeries) === wantSeries || x.sim >= 0.90))
+        .filter(x => x.sim >= 0.85 && (Boolean(x.c?.isSeries) === wantSeries || x.sim >= 0.94))
         .sort((a, b) => b.total - a.total)[0]?.c;
       if (matched?.subjectId) {
         const hit = { mbSubjectId: matched.subjectId, mbDetailPath: matched.detailPath || "" };
@@ -2531,7 +2544,7 @@ async function enrichMlbdItemsWithPosters(items = [], maxToEnrich = 24, concurre
   // Pass 1: instant in-memory poster + bridge registry match (even if poster already exists)
   for (const item of list) {
     if (!item) continue;
-    const reg = lookupPosterRegistry(item.searchTitle || cleanMlbdSearchTitle(item.title || ""), item.year);
+    const reg = lookupPosterRegistry(item.searchTitle || cleanMlbdSearchTitle(item.title || ""), item.year, Boolean(item.isSeries));
     if (!reg) continue;
     let changed = false;
     if (!item.poster && reg.poster) {
@@ -3904,7 +3917,7 @@ async function resolveMlbdTitleViaMovieBox(rawPath, hintTitle = "", extraQuery =
         const resBonus = c?.hasResource !== false ? 0.08 : 0;
         return { c, sim: bestSim, sameFmt, total: bestSim + typeBonus + yrBonus + resBonus };
       })
-      .filter(x => x.sim >= 0.72 && (x.sameFmt || x.sim >= 0.88))
+      .filter(x => x.sim >= 0.85 && (x.sameFmt || x.sim >= 0.94))
       .sort((a, b) => b.total - a.total);
     const best = scored[0]?.c;
     if (best) {
@@ -4003,7 +4016,7 @@ async function resolveLiveMlbdPathBySearch(hintTitle = "", cleanPath = "", yearH
         }
         return { c, sim, total: sim + bonus };
       })
-      .filter(x => x.sim >= 0.65)
+      .filter(x => x.sim >= 0.84 && (Boolean(x.c.isSeries) === wantSeries || x.sim >= 0.93))
       .sort((a, b) => b.total - a.total || (b.c.uploadedAtMs || 0) - (a.c.uploadedAtMs || 0));
 
     return scored[0]?.c?.path || "";
@@ -4052,13 +4065,23 @@ export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
         path: cleanPath,
         title: seedTitle,
         source: "movielinkbd"
-      }, { timeoutMs: 12000 });
+      }, { timeoutMs: 8000 });
       let cpRawDetail = cp.ok ? (cp.data?.detail || (cp.data?.title ? cp.data : null)) : null;
       let cpDetail = cpRawDetail ? normalizeCinePulseDetail(cpRawDetail, cleanPath) : null;
+      if (cpDetail && seedTitle) {
+        const directCpSim = titleSimilarityScore(splitSearchTitleVariants(seedTitle)[0] || seedTitle, cpDetail.title || "", {
+          queryYear: yrGuess,
+          candidateYear: cpDetail.year || "",
+          isSeries: wantSeriesPre
+        });
+        if (directCpSim < 0.68) {
+          cpDetail = null;
+        }
+      }
       if (!cpDetail?.hasResource && seedTitle) {
         const cleanTitleQuery = splitSearchTitleVariants(seedTitle)[0] || cleanMlbdSearchTitle(seedTitle);
         if (cleanTitleQuery && cleanTitleQuery.length >= 2) {
-          const cpTitleRes = await fetchCinePulseApi("details", { title: cleanTitleQuery }, { timeoutMs: 12000 });
+          const cpTitleRes = await fetchCinePulseApi("details", { title: cleanTitleQuery }, { timeoutMs: 8000 });
           const candRaw = cpTitleRes.ok ? (cpTitleRes.data?.detail || (cpTitleRes.data?.title ? cpTitleRes.data : null)) : null;
           if (candRaw) {
             const sim = titleSimilarityScore(cleanTitleQuery, candRaw.title || "", {
@@ -4066,8 +4089,8 @@ export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
               candidateYear: candRaw.year || "",
               isSeries: wantSeriesPre
             });
-            const sameFormat = Boolean(candRaw.isSeries) === wantSeriesPre || sim >= 0.88;
-            if (sim >= 0.72 && sameFormat) {
+            const sameFormat = Boolean(candRaw.isSeries) === wantSeriesPre || sim >= 0.92;
+            if (sim >= 0.85 && sameFormat) {
               const candNorm = normalizeCinePulseDetail(candRaw, candRaw.path || cleanPath);
               if (candNorm?.hasResource) {
                 cpDetail = candNorm;
@@ -4118,7 +4141,8 @@ export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
             ...bridgeVariants.map(v => titleSimilarityScore(v, mbDetails.detail.title || "", { queryYear: yearMatch, candidateYear: mbDetails.detail.year || "", isSeries }))
           )
         : 0;
-      if (mbDetails?.detail && bridgeSim >= 0.72 && !isMusicOrClipSubject(mbDetails.detail)) {
+      const bridgeSameFmt = Boolean(mbDetails?.detail?.isSeries) === isSeries;
+      if (mbDetails?.detail && bridgeSim >= 0.85 && (bridgeSameFmt || bridgeSim >= 0.94) && !isMusicOrClipSubject(mbDetails.detail)) {
         let startEpisodeIndex = 0;
         const mbEps = Array.isArray(mbDetails.detail.episodes) ? mbDetails.detail.episodes : [];
         if (parsedEpRange?.season && mbEps.length) {
@@ -4146,7 +4170,10 @@ export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
 
     // Build accurate metadata detail for this exact MLBD title (never return an unrelated mock item or wrong-movie bridge)
     const lookupTerms = splitSearchTitleVariants(searchName || displayTitle);
-    const meta = await lookupExternalTitleMetadata(lookupTerms[0] || cleanMlbdSearchTitle(displayTitle), yearMatch);
+    const meta = await Promise.race([
+      lookupExternalTitleMetadata(lookupTerms[0] || cleanMlbdSearchTitle(displayTitle), yearMatch),
+      new Promise(resolve => setTimeout(() => resolve({}), 1200))
+    ]).catch(() => ({}));
     const poster = regItem?.poster || meta.poster || "";
     const rawPoster = regItem?.rawPoster || "";
     const isUpcoming = isUpcomingUnreleased({

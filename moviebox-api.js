@@ -2411,20 +2411,26 @@ export async function handleMovieBoxRoute(legacy, query) {
         return detJson;
       };
 
-      if (!detailPath || detailPath === subjectId || !dubLock) {
-        await loadDetail();
-      }
-      if (!dubLock && detJson) {
-        const dList = Array.isArray(detJson?.data?.dubs)
-          ? detJson.data.dubs
-          : Array.isArray(detJson?.data?.subject?.dubs)
-            ? detJson.data.subject.dubs
-            : [];
-        const curEntry = dList.find(d => String(d?.subjectId || "") === String(subjectId));
-        const hiEntry = dList.find(d => d?.subjectId && isHindiAudioDub(d));
-        if (hiEntry && String(hiEntry.subjectId) !== String(subjectId) && !(curEntry && isHindiAudioDub(curEntry))) {
-          subjectId = String(hiEntry.subjectId);
-          detailPath = String(hiEntry.detailPath || subjectId);
+      const cachedKnown = subjectIndex.get(subjectId);
+      const alreadyHindi = Boolean(cachedKnown?.isHindiDubbed);
+      const detailPromise = (!detailPath || detailPath === subjectId || (!dubLock && !alreadyHindi))
+        ? loadDetail().catch(() => null)
+        : Promise.resolve(null);
+
+      if (!detailPath || detailPath === subjectId) {
+        await detailPromise;
+        if (!dubLock && detJson) {
+          const dList = Array.isArray(detJson?.data?.dubs)
+            ? detJson.data.dubs
+            : Array.isArray(detJson?.data?.subject?.dubs)
+              ? detJson.data.subject.dubs
+              : [];
+          const curEntry = dList.find(d => String(d?.subjectId || "") === String(subjectId));
+          const hiEntry = dList.find(d => d?.subjectId && isHindiAudioDub(d));
+          if (hiEntry && String(hiEntry.subjectId) !== String(subjectId) && !(curEntry && isHindiAudioDub(curEntry))) {
+            subjectId = String(hiEntry.subjectId);
+            detailPath = String(hiEntry.detailPath || subjectId);
+          }
         }
       }
       const se = Math.max(0, Number(query.get("se") ?? 0));
@@ -2521,6 +2527,37 @@ export async function handleMovieBoxRoute(legacy, query) {
         }
       }
 
+      // Apply Hindi dub switch if parallel detail lookup resolved with a Hindi dub subjectId
+      if (!dubLock && !alreadyHindi && detailPromise) {
+        const parallelDet = await Promise.race([
+          detailPromise,
+          new Promise(r => setTimeout(() => r(null), rawStreams.length ? 220 : 1200))
+        ]);
+        const dList = Array.isArray(parallelDet?.data?.dubs)
+          ? parallelDet.data.dubs
+          : Array.isArray(parallelDet?.data?.subject?.dubs)
+            ? parallelDet.data.subject.dubs
+            : [];
+        const curEntry = dList.find(d => String(d?.subjectId || "") === String(subjectId));
+        const hiEntry = dList.find(d => d?.subjectId && isHindiAudioDub(d));
+        if (hiEntry && String(hiEntry.subjectId) !== String(subjectId) && !(curEntry && isHindiAudioDub(curEntry))) {
+          const hiSid = String(hiEntry.subjectId);
+          const hiDp = String(hiEntry.detailPath || hiSid);
+          const hiRef = `${MOVIEBOX_PLAYER_REFERER}movies/${hiDp}?id=${hiSid}`;
+          const hiPlay = await fetchPlay(hiSid, hiDp, se, ep, hiRef, false).catch(() => null);
+          const hiStreams = Array.isArray(hiPlay?.data?.streams) ? hiPlay.data.streams : [];
+          if (hiStreams.length) {
+            subjectId = hiSid;
+            detailPath = hiDp;
+            streamSubjectId = hiSid;
+            streamDetailPath = hiDp;
+            streamReferer = hiRef;
+            playJson = hiPlay;
+            rawStreams = hiStreams;
+          }
+        }
+      }
+
       // If empty and detailPath may be stale/missing, resolve canonical detailPath from detail API and retry
       if (!rawStreams.length && lastUpstreamCode !== 429) {
         const prevDp = detailPath;
@@ -2606,7 +2643,7 @@ export async function handleMovieBoxRoute(legacy, query) {
               .filter(h => {
                 if (!h || isNigerianContent(h)) return false;
                 if (!allowMusicHit && isMusicOrClipSubject(h)) return false;
-                return strictTitleMatchScore(rQuery, h.title || "") >= 0.68;
+                return strictTitleMatchScore(rQuery, h.title || "") >= 0.82;
               })
               .sort((a, b) => strictTitleMatchScore(rQuery, b.title || "") - strictTitleMatchScore(rQuery, a.title || ""));
             for (const hit of hits.slice(0, 3)) {
@@ -2757,7 +2794,7 @@ export async function handleMovieBoxRoute(legacy, query) {
       const subtitles = sources.length
         ? await Promise.race([
             loadSubtitlesSafe(),
-            new Promise(resolve => setTimeout(() => resolve([]), 900))
+            new Promise(resolve => setTimeout(() => resolve([]), 350))
           ])
         : [];
 

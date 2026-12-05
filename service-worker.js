@@ -6,8 +6,8 @@ const DB_VERSION = 1;
 const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB IndexedDB chunk granularity
 const RANGE_FETCH_SIZE = 8 * 1024 * 1024; // 8 MiB HTTP Range spans: fewer requests & less CDN rate-limiting
 const READ_IDLE_TIMEOUT_MS = 28000;
-const MAX_RETRIES = 15;
-const MAX_SOURCE_REFRESHES = 6;
+const MAX_RETRIES = 24;
+const MAX_SOURCE_REFRESHES = 16;
 const MAX_CONCURRENT_DOWNLOADS = 1;
 const INTER_CHUNK_YIELD_MS = 160;
 const CLIENT_BUSY_YIELD_MS = 450;
@@ -75,8 +75,8 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-4";
-const API_CACHE = "moviestreambd-api-v20261203-1";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-5";
+const API_CACHE = "moviestreambd-api-v20261205-2";
 const PRECACHE_URLS = [
   "/",
   "/index.html",
@@ -753,12 +753,13 @@ async function resumableRangeDownload({
       const st = Number(err?.httpStatus || 0);
       const immediateSwitch =
         err instanceof TypeError || err?.name === "TimeoutError" || st === 400 || st === 401 || st === 403 || st === 404 || st === 409 || st === 410 || st === 416;
+      const tol = totalBytes > 10 * 1024 * 1024 ? Math.max(4096, Math.round(totalBytes * 0.0005)) : 4096;
       if (activeFallback && !switchedToFallback && activeFallback !== activeUrl && (immediateSwitch || consecutiveErrors >= 2)) {
         switchedToFallback = true;
         let canSwitch = true;
         if (offset > 0 && totalBytes > 0) {
           const fbTotal = await probeTotalLength(activeFallback, signal).catch(() => 0);
-          if (!fbTotal || Math.abs(fbTotal - totalBytes) > 4096) {
+          if (!fbTotal || Math.abs(fbTotal - totalBytes) > tol) {
             canSwitch = false;
           }
         }
@@ -781,7 +782,8 @@ async function resumableRangeDownload({
             let canUseFresh = true;
             if (offset > 0 && totalBytes > 0) {
               const freshTotal = await probeTotalLength(fresh.url, signal).catch(() => 0);
-              if (!freshTotal || Math.abs(freshTotal - totalBytes) > 4096) {
+              const isInternalProxy = /^\/api\/(?:movie-api\/download-file|cinepulse-media|mlbd-stream\.mp4)/i.test(fresh.url);
+              if (freshTotal > 0 ? Math.abs(freshTotal - totalBytes) > tol : !isInternalProxy) {
                 canUseFresh = false;
               }
             }
@@ -898,8 +900,9 @@ async function refreshExpiredSourceInSw(record, knownExpectedBytes = 0, signal =
       return u.href;
     };
 
+    const swTol = expectedBytes > 10 * 1024 * 1024 ? Math.max(4096, Math.round(expectedBytes * 0.0005)) : 4096;
     let match =
-      (expectedBytes > 0 && mp4s.find(s => Number(s.size) > 0 && Math.abs(Number(s.size) - expectedBytes) <= 4096)) ||
+      (expectedBytes > 0 && mp4s.find(s => Number(s.size) > 0 && Math.abs(Number(s.size) - expectedBytes) <= swTol)) ||
       null;
 
     if (!match && expectedBytes > 0) {
@@ -910,7 +913,7 @@ async function refreshExpiredSourceInSw(record, knownExpectedBytes = 0, signal =
       for (const cand of ordered) {
         const candUrl = decorate(cand.url);
         const sz = await probeTotalLength(candUrl, signal).catch(() => 0);
-        if (sz > 0 && Math.abs(sz - expectedBytes) <= 4096) {
+        if (sz > 0 && Math.abs(sz - expectedBytes) <= swTol) {
           match = cand;
           break;
         }
@@ -1815,15 +1818,15 @@ self.addEventListener("fetch", event => {
       return;
     }
 
-    if (
-      reqUrl.pathname === "/api/movie-api/categories" ||
-      reqUrl.pathname === "/api/movie-api/sports"
-    ) {
+    if (reqUrl.pathname === "/api/movie-api/categories") {
       event.respondWith(handleSwrApi(event, req));
       return;
     }
 
-    if (reqUrl.pathname === "/api/movie-api/home") {
+    if (
+      reqUrl.pathname === "/api/movie-api/home" ||
+      reqUrl.pathname === "/api/movie-api/sports"
+    ) {
       event.respondWith(handleNetworkFirstApi(event, req));
       return;
     }

@@ -508,8 +508,8 @@
   }
 
   function parseMatchTeams(ch) {
-    let t1 = String(ch?.team1Name || "").trim();
-    let t2 = String(ch?.team2Name || "").trim();
+    let t1 = String(ch?.team1?.name || ch?.team1Name || "").trim();
+    let t2 = String(ch?.team2?.name || ch?.team2Name || "").trim();
     if (!t1 || !t2) {
       const rawName = String(ch?.name || ch?.title || "").replace(/\([^)]*\)$/, "").trim();
       const parts = rawName.split(/\s+vs\.?\s+/i);
@@ -519,15 +519,53 @@
     return { t1, t2 };
   }
 
+  let sportsFeedLoading = true;
+  let sportsFeedFailed = false;
+
   function renderLiveSportsSection() {
     if (!liveSportsEl) return;
-    if (!isHomeView || !sportsChannels.length) {
+    if (!isHomeView) {
       liveSportsEl.hidden = true;
+      return;
+    }
+    liveSportsEl.hidden = false;
+    if (!sportsChannels.length) {
+      liveSportsEl.innerHTML = `
+        <div class="cv-section-header">
+          <div class="cv-section-title-group">
+            <h2 class="cv-section-title">Live Sports</h2>
+          </div>
+          <a class="cv-more-link" href="sports.html">All ›</a>
+        </div>
+        <div class="cv-live-sports-row">
+          <article class="cv-match-card is-live" style="flex:1 1 100%;max-width:560px">
+            <div class="cv-match-league">
+              <span class="cv-match-dot live" aria-hidden="true"></span>
+              <span class="cv-match-league-name">${sportsFeedLoading ? "Checking Live Matches…" : "Live Cricket, Football & Sports"}</span>
+            </div>
+            <p style="margin:0;font-size:13px;color:var(--cv-text-muted);text-align:center">
+              ${sportsFeedLoading ? "লাইভ ম্যাচ লোড হচ্ছে…" : (sportsFeedFailed ? "ম্যাচ তালিকা লোড করা যায়নি — আবার চেষ্টা করুন।" : "এই মুহূর্তে কোনো ফিচার্ড ম্যাচ দেখাচ্ছে না, Live Sports পেজে সব চ্যানেল দেখুন।")}
+            </p>
+            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+              <a class="cv-match-btn cv-match-btn-live" href="sports.html" style="flex:1 1 160px">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                <span>Open Live Sports</span>
+              </a>
+              <button type="button" id="cvHomeSportsRetryBtn" class="cv-match-btn" style="flex:0 0 auto;padding:0 14px">↻ Refresh</button>
+            </div>
+          </article>
+        </div>
+      `;
+      liveSportsEl.querySelector("#cvHomeSportsRetryBtn")?.addEventListener("click", () => {
+        sportsFeedLoading = true;
+        sportsFeedFailed = false;
+        renderLiveSportsSection();
+        loadSportsPreview(0, true);
+      });
       return;
     }
     const reminders = getSportsReminders();
     const visible = sportsChannels.slice(0, 12);
-    liveSportsEl.hidden = false;
     liveSportsEl.innerHTML = `
       <div class="cv-section-header">
         <div class="cv-section-title-group">
@@ -540,14 +578,16 @@
           const { t1, t2 } = parseMatchTeams(ch);
           const matchKey = String(ch.id || `${t1}-${t2}`).trim();
           const matchHref = `sports.html?match=${encodeURIComponent(matchKey)}`;
-          const league = String(ch.leagueName || ch.sportType || ch.category || "Sports").trim();
-          const s1 = ch.team1Score !== undefined && ch.team1Score !== "" ? String(ch.team1Score) : "";
-          const s2 = ch.team2Score !== undefined && ch.team2Score !== "" ? String(ch.team2Score) : "";
+          const league = String(ch.league || ch.leagueName || ch.sport || ch.sportType || ch.category || "Sports").trim();
+          const rawS1 = ch.team1?.score ?? ch.team1Score;
+          const rawS2 = ch.team2?.score ?? ch.team2Score;
+          const s1 = rawS1 !== undefined && rawS1 !== null && rawS1 !== "" ? String(rawS1) : "";
+          const s2 = rawS2 !== undefined && rawS2 !== null && rawS2 !== "" ? String(rawS2) : "";
           const hasScore = s1 !== "" && s2 !== "";
           const centerScore = hasScore ? `${s1} - ${s2}` : "VS";
           const timeText = formatMatchTime(ch);
-          const logo1 = safeImg(ch.team1Logo || ch.logo);
-          const logo2 = safeImg(ch.team2Logo || ch.logo);
+          const logo1 = safeImg(ch.team1?.avatar || ch.team1Logo || ch.logo);
+          const logo2 = safeImg(ch.team2?.avatar || ch.team2Logo || ch.logo);
           const isLive = Boolean(ch.live);
           const isReminded = reminders.has(matchKey);
 
@@ -564,10 +604,15 @@
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
                 <span>Watch Live</span>
               </a>`
-            : `<button type="button" class="cv-match-btn ${isReminded ? "active" : ""}" data-sports-remind="${esc(matchKey)}" data-sports-name="${esc(`${t1} vs ${t2}`)}">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-                <span>${isReminded ? "Notified" : "Notify Me"}</span>
-              </button>`;
+            : hasPlayableStream
+              ? `<a class="cv-match-btn" href="${esc(matchHref)}">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                  <span>Open Match</span>
+                </a>`
+              : `<button type="button" class="cv-match-btn ${isReminded ? "active" : ""}" data-sports-remind="${esc(matchKey)}" data-sports-name="${esc(`${t1} vs ${t2}`)}">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+                  <span>${isReminded ? "Notified" : "Notify Me"}</span>
+                </button>`;
 
           return `
             <article class="cv-match-card ${isLive ? "is-live" : ""}" role="listitem">
@@ -2179,16 +2224,21 @@
     closeNotifPopover();
   }, { passive: true });
 
-  async function loadSportsPreview(delayFetchMs = 0) {
+  async function loadSportsPreview(delayFetchMs = 0, forceFresh = false) {
     let hasCached = false;
-    try {
-      const c = JSON.parse(localStorage.getItem("cv_sports_cache_v1") || "null");
-      if (c && c.ts && Date.now() - c.ts < 15 * 60 * 1000 && Array.isArray(c.channels) && c.channels.length) {
-        sportsChannels = c.channels;
-        renderLiveSportsSection();
-        hasCached = true;
-      }
-    } catch {}
+    if (!forceFresh) {
+      try {
+        const c = JSON.parse(localStorage.getItem("cv_sports_cache_v1") || "null");
+        if (c && c.ts && Date.now() - c.ts < 60 * 1000 && Array.isArray(c.channels) && c.channels.length) {
+          sportsChannels = c.channels;
+          sportsFeedLoading = false;
+          sportsFeedFailed = false;
+          renderLiveSportsSection();
+          hasCached = true;
+        }
+      } catch {}
+    }
+    if (!hasCached) renderLiveSportsSection();
     const hasStream = ch => Boolean(
       ch?.streamUrl ||
       ch?.playUrl ||
@@ -2198,11 +2248,13 @@
     );
     const fetchFresh = async () => {
       try {
-        const r = await fetch("/api/movie-api/sports", { cache: "default", priority: "low" });
+        const r = await fetch("/api/movie-api/sports", { cache: "no-store" });
         const d = await r.json().catch(() => null);
         const list = Array.isArray(d?.channels) && d.channels.length
           ? d.channels
           : (Array.isArray(d?.matches) && d.matches.length ? d.matches : []);
+        sportsFeedLoading = false;
+        sportsFeedFailed = !r.ok;
         if (r.ok && list.length) {
           sportsChannels = [...list].sort((a, b) => {
             const sa = (a?.live ? 2 : 0) + (hasStream(a) ? 1 : 0);
@@ -2210,9 +2262,13 @@
             return sb - sa;
           });
           try { localStorage.setItem("cv_sports_cache_v1", JSON.stringify({ ts: Date.now(), channels: sportsChannels.slice(0, 24) })); } catch {}
-          renderLiveSportsSection();
         }
-      } catch {}
+      } catch {
+        sportsFeedLoading = false;
+        sportsFeedFailed = true;
+      } finally {
+        renderLiveSportsSection();
+      }
     };
     if (delayFetchMs > 0 && !hasCached) {
       setTimeout(fetchFresh, delayFetchMs);

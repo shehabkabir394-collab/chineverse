@@ -90,7 +90,7 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
     headers.set("range", clientRange);
   }
   const ifRange = request.headers.get("if-range");
-  if (ifRange) headers.set("if-range", ifRange);
+  if (ifRange && !forceDownload) headers.set("if-range", ifRange);
 
   let upstream = await fetchMediaWithRetry(targetUrl, request.method, headers, 3);
   if ((upstream.status === 403 || upstream.status === 429) && extraHeaders.Referer === MOVIEBOX_PLAYER_REFERER) {
@@ -169,7 +169,7 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
   }
 
   const responseHeaders = new Headers();
-  for (const name of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
+  for (const name of ["content-type", "content-length", "content-range", "accept-ranges", ...(forceDownload ? [] : ["etag"]), "last-modified"]) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }
@@ -180,8 +180,10 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
     responseHeaders.set("accept-ranges", "bytes");
   }
   responseHeaders.set("access-control-allow-origin", "*");
-  responseHeaders.set("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition");
+  responseHeaders.set("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag");
   if (forceDownload) {
+    const etagName = String(customFilename || "download").toLowerCase().trim();
+    responseHeaders.set("etag", `"msbd-cf-${etagName.length}-${Math.max(0, Number(expectedSize) || cl || 0)}"`);
     responseHeaders.set("content-disposition", buildDownloadDisposition(customFilename));
     responseHeaders.set("cache-control", "private, no-store");
   } else {

@@ -109,8 +109,6 @@ async function fetchMediaRange(targetUrl, method, reqHeaders) {
   const parsedRange = parseClientRangeHeader(range);
   const isResumeRange = Boolean(parsedRange && !parsedRange.isSuffix && parsedRange.start > 0);
   if (range) headers.set("range", range);
-  const ifRange = reqHeaders.get("if-range");
-  if (ifRange) headers.set("if-range", ifRange);
 
   let upstream = await fetchWithConnectTimeout(targetUrl, method, headers, 30000);
   if (upstream.status === 403) {
@@ -211,26 +209,10 @@ async function handleDownloadFile(request, incoming, env) {
     const customFilename = String(query.get("filename") || derivedTitle || "MovieStreamBD-Video");
 
     for (const candidate of orderedCandidates) {
-      const directCandidate = String(candidate.directUrl || (candidate.directPlayback ? candidate.url : "") || "").trim();
       const candSize = Number(candidate.size || 0) || 0;
-      const resumeSizeMatches = !resumeOffset || !expectedSize || !candSize || Math.abs(candSize - expectedSize) <= 4096;
-      if (
-        resumeSizeMatches &&
-        candidate.directAttachment === true &&
-        candidate.serverOk !== false &&
-        /^https?:\/\//i.test(directCandidate) &&
-        !/movielink/i.test(directCandidate) &&
-        !isKnownProtectedMediaHost(directCandidate)
-      ) {
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: directCandidate,
-            "Referrer-Policy": "no-referrer",
-            "Cache-Control": "no-store"
-          }
-        });
-      }
+      const tol = expectedSize > 10 * 1024 * 1024 ? Math.max(4096, Math.round(expectedSize * 0.0005)) : 4096;
+      const resumeSizeMatches = !resumeOffset || !expectedSize || !candSize || Math.abs(candSize - expectedSize) <= tol;
+      if (!resumeSizeMatches) continue;
 
       const parsed = new URL(candidate.proxyUrl || candidate.url, incoming.origin);
       const cpToken = parsed.pathname === "/api/cinepulse-media" ? (parsed.searchParams.get("t") || "") : "";
@@ -240,8 +222,7 @@ async function handleDownloadFile(request, incoming, env) {
         Accept: request.headers.get("accept") || "*/*"
       });
       if (range) reqHeaders.set("range", range);
-      const ifRange = request.headers.get("if-range");
-      if (ifRange) reqHeaders.set("if-range", ifRange);
+      const ifRange = "";
 
       let upstream = null;
       if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken)) {
@@ -348,12 +329,17 @@ async function handleDownloadFile(request, incoming, env) {
       }
 
       const responseHeaders = new Headers();
-      for (const name of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
+      for (const name of ["content-type", "content-length", "content-range", "accept-ranges", "last-modified"]) {
         const value = upstream.headers.get(name);
         if (value) responseHeaders.set(name, value);
       }
       if (!ct || ct.includes("octet-stream")) responseHeaders.set("content-type", "video/mp4");
       if (!upstream.headers.get("accept-ranges")) responseHeaders.set("accept-ranges", "bytes");
+      responseHeaders.set("access-control-allow-origin", "*");
+      responseHeaders.set("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag");
+      const stableTotal = plan?.totalSize || crParsed?.total || expectedSize || cl || 0;
+      const stableSeed = `${reqPath || customFilename}|${reqQuality}|${stableTotal}`.toLowerCase();
+      responseHeaders.set("etag", `"msbd-cf-${stableSeed.length}-${stableTotal}"`);
       responseHeaders.set("content-disposition", buildDownloadDisposition(customFilename));
       responseHeaders.set("cache-control", "private, no-store");
       responseHeaders.set("x-content-type-options", "nosniff");

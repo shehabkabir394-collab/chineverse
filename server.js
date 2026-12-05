@@ -113,6 +113,12 @@ import {
   sanitizeMovieStreamFilename
 } from "./lib/mlbd-gateway.js";
 
+const hasConfiguredCfRelay = () => Boolean(getCloudflareRelayConfig().configured || isCloudflareStrictOnly());
+const shouldUseCfRelay = req => hasConfiguredCfRelay() && shouldPreferCloudflareRelay(req);
+const markCfAutoPreferredIfConfigured = () => {
+  if (getCloudflareRelayConfig().configured) markCloudflareAutoPreferred();
+};
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 loadDotEnvIfPresent(path.join(__dirname, ".env"));
@@ -518,7 +524,7 @@ app.get("/api/moviebox-image/:file", async (req, res) => {
     return { ok: true, contentType: ct, body: buf, etag, relayed: true };
   };
 
-  if (!targetUrl || shouldPreferCloudflareRelay(req)) {
+  if (!targetUrl || shouldUseCfRelay(req)) {
     const cfImg = await fetchImageViaCloudflare().catch(() => null);
     if (cfImg?.ok) {
       res.setHeader("Content-Type", cfImg.contentType);
@@ -679,7 +685,7 @@ app.get("/api/moviebox-image/:file", async (req, res) => {
 // Subtitle proxy for MovieBox captions (converts .srt cleanly to WebVTT + bypasses CORS)
 app.get("/api/moviebox-subtitle/:file", async (req, res) => {
   const targetUrl = verifyMediaToken(req.query.t);
-  if (!targetUrl || shouldPreferCloudflareRelay(req)) {
+  if (!targetUrl || shouldUseCfRelay(req)) {
     if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 18000 })) return;
     if (!targetUrl || isCloudflareStrictOnly()) {
       return res.status(targetUrl ? 502 : 400).send(targetUrl ? "Subtitle upstream unavailable" : "Invalid or missing subtitle token");
@@ -734,7 +740,7 @@ app.get("/api/moviebox-subtitle/:file", async (req, res) => {
 // Live Sports HLS (.m3u8 + .ts) proxy with required aisports.mobi Referer
 app.get("/api/sports-hls/:file", async (req, res) => {
   const targetUrl = verifyMediaToken(req.query.t);
-  if (!targetUrl || shouldPreferCloudflareRelay(req)) {
+  if (!targetUrl || shouldUseCfRelay(req)) {
     if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000, onlySuccess: Boolean(targetUrl) })) return;
     if (!targetUrl || isCloudflareStrictOnly()) {
       return res.status(targetUrl ? 502 : 400).send(targetUrl ? "Live sports stream unavailable" : "Invalid or missing sports stream token");
@@ -1159,7 +1165,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     headers.set("range", clientRange);
   }
   const clientIfRange = req.get("if-range");
-  if (clientIfRange) headers.set("if-range", clientIfRange);
+  if (clientIfRange && !forceDownload) headers.set("if-range", clientIfRange);
 
   const abortController = new AbortController();
   const abortStream = () => {
@@ -1395,7 +1401,7 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     "content-length",
     "content-range",
     "accept-ranges",
-    "etag",
+    ...(forceDownload ? [] : ["etag"]),
     "last-modified"
   ]) {
     const value = upstream.headers.get(name);
@@ -1428,9 +1434,13 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
     res.setHeader("accept-ranges", "bytes");
   }
   res.setHeader("access-control-allow-origin", "*");
-  res.setHeader("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition");
+  res.setHeader("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag");
   res.setHeader("x-accel-buffering", "no");
   if (forceDownload) {
+    const etagSize = downloadPlan?.totalSize || rangeInfo?.total || expectedSize || 0;
+    const etagSeed = String(streamOpts?.stableEtagKey || `${customFilename}|${etagSize}`);
+    const syntheticEtag = `"msbd-${createHash("sha1").update(etagSeed).digest("hex").slice(0, 16)}"`;
+    res.setHeader("etag", syntheticEtag);
     res.setHeader("content-disposition", buildDownloadDisposition(customFilename));
     res.setHeader("cache-control", "private, no-store");
   } else {
@@ -1518,9 +1528,9 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
   let consecutiveZeroReads = 0;
   let totalRetries = 0;
   let refreshAttempts = 0;
-  const MAX_CONSECUTIVE_FAILURES = 12;
-  const MAX_TOTAL_RETRIES = 180;
-  const MAX_REFRESH_ATTEMPTS = 5;
+  const MAX_CONSECUTIVE_FAILURES = 15;
+  const MAX_TOTAL_RETRIES = 240;
+  const MAX_REFRESH_ATTEMPTS = 16;
   const refreshTargetUrl = typeof streamOpts?.refreshTargetUrl === "function" ? streamOpts.refreshTargetUrl : null;
 
   const tryRefreshMidStream = async (offset, reason) => {
@@ -1760,9 +1770,9 @@ app.all("/api/cinepulse-media", async (req, res) => {
   const forceDownload = req.query.download === "1";
   const dataSaver = req.query.saver === "1";
   const mbToken = String(Array.isArray(req.query.mb) ? req.query.mb[0] : (req.query.mb || ""));
-  const canFallbackToCf = getEligibleRelayBases(req).length > 0 && !isCloudflareStrictOnly();
+  const canFallbackToCf = hasConfiguredCfRelay() && getEligibleRelayBases(req).length > 0 && !isCloudflareStrictOnly();
 
-  if (shouldPreferCloudflareRelay(req)) {
+  if (isCloudflareStrictOnly() && shouldUseCfRelay(req)) {
     if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000, onlySuccess: !isCloudflareStrictOnly() })) return;
     if (isCloudflareStrictOnly()) {
       return res.status(502).type("text/plain").send("Media upstream unavailable");
@@ -1830,7 +1840,7 @@ app.all("/api/cinepulse-media", async (req, res) => {
 // === MovieLinkBD & Cineverse API Endpoints ===
 
 app.get("/api/categories", async (req, res) => {
-  if (shouldPreferCloudflareRelay(req)) {
+  if (shouldUseCfRelay(req)) {
     if (await relayJsonToExpress(req, res, req.originalUrl, 300)) return;
     if (isCloudflareStrictOnly()) {
       return res.status(502).json({ ok: false, error: "Categories unavailable" });
@@ -1838,17 +1848,17 @@ app.get("/api/categories", async (req, res) => {
   }
   try {
     const data = await getMlbdCategories();
-    if (!Array.isArray(data?.categories) || !data.categories.length) {
+    if ((!Array.isArray(data?.categories) || !data.categories.length) && hasConfiguredCfRelay()) {
       if (await relayJsonToExpress(req, res, req.originalUrl, 300)) {
-        markCloudflareAutoPreferred();
+        markCfAutoPreferredIfConfigured();
         return;
       }
     }
     res.setHeader("Cache-Control", "public, max-age=300, s-maxage=900, stale-while-revalidate=1800");
     return res.json(data);
   } catch (err) {
-    if (await relayJsonToExpress(req, res, req.originalUrl, 300)) {
-      markCloudflareAutoPreferred();
+    if (hasConfiguredCfRelay() && (await relayJsonToExpress(req, res, req.originalUrl, 300))) {
+      markCfAutoPreferredIfConfigured();
       return;
     }
     return res.status(502).json({ ok: false, error: err?.message || "Categories unavailable" });
@@ -1995,7 +2005,7 @@ app.all("/api/cinepulse/v1/*", async (req, res) => {
 });
 
 app.get("/api/server-health", async (req, res) => {
-  if (shouldPreferCloudflareRelay(req)) {
+  if (shouldUseCfRelay(req)) {
     if (await relayJsonToExpress(req, res, req.originalUrl, 0)) return;
     if (isCloudflareStrictOnly()) {
       return res.status(502).json({ ok: false, error: "Server health check failed" });
@@ -2248,7 +2258,7 @@ app.get("/api/suggest", async (req, res) => {
   const safeMode = req.query.safe === "1";
   const subjectType = String(req.query.subjectType || "0");
   if (!q) return res.json({ ok: true, query: "", items: [], suggestions: [] });
-  if (shouldPreferCloudflareRelay(req)) {
+  if (shouldUseCfRelay(req)) {
     if (await relayJsonToExpress(req, res, req.originalUrl, 60)) return;
     if (isCloudflareStrictOnly()) {
       return res.status(502).json({ ok: false, error: "Suggestions unavailable" });
@@ -2292,9 +2302,9 @@ app.get("/api/suggest", async (req, res) => {
       (Number(b.views) || 0) - (Number(a.views) || 0)
     );
     const merged = candidates.slice(0, 40);
-    if (!merged.length && q.length >= 2) {
+    if (!merged.length && q.length >= 2 && hasConfiguredCfRelay()) {
       if (await relayJsonToExpress(req, res, req.originalUrl, 60, 10000, d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0))) {
-        markCloudflareAutoPreferred();
+        markCfAutoPreferredIfConfigured();
         return;
       }
     }
@@ -2312,8 +2322,8 @@ app.get("/api/suggest", async (req, res) => {
       suggestions
     });
   } catch (err) {
-    if (await relayJsonToExpress(req, res, req.originalUrl, 60)) {
-      markCloudflareAutoPreferred();
+    if (hasConfiguredCfRelay() && (await relayJsonToExpress(req, res, req.originalUrl, 60))) {
+      markCfAutoPreferredIfConfigured();
       return;
     }
     return res.status(502).json({ ok: false, error: err?.message || "Suggestions unavailable" });
@@ -2321,7 +2331,7 @@ app.get("/api/suggest", async (req, res) => {
 });
 
 app.get("/api/home-feed", async (req, res) => {
-  if (shouldPreferCloudflareRelay(req)) {
+  if (shouldUseCfRelay(req)) {
     if (await relayJsonToExpress(req, res, req.originalUrl, 60)) return;
     if (isCloudflareStrictOnly()) {
       return res.status(503).json({ ok: false, error: "Home feed unavailable" });
@@ -2330,17 +2340,17 @@ app.get("/api/home-feed", async (req, res) => {
   try {
     const data = await getMlbdHomeFeed();
     const isCompleteLive = Boolean(data?.ok && !data?.isArchiveFallback && Array.isArray(data?.sections) && data.sections.length > 0);
-    if (!isCompleteLive) {
+    if (!isCompleteLive && hasConfiguredCfRelay()) {
       if (await relayJsonToExpress(req, res, req.originalUrl, 60)) {
-        markCloudflareAutoPreferred();
+        markCfAutoPreferredIfConfigured();
         return;
       }
     }
     res.setHeader("Cache-Control", isCompleteLive ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
     return res.json(data);
   } catch (err) {
-    if (await relayJsonToExpress(req, res, req.originalUrl, 60)) {
-      markCloudflareAutoPreferred();
+    if (hasConfiguredCfRelay() && (await relayJsonToExpress(req, res, req.originalUrl, 60))) {
+      markCfAutoPreferredIfConfigured();
       return;
     }
     return res.status(503).json({ ok: false, error: err?.message || "Home feed unavailable" });
@@ -2348,7 +2358,7 @@ app.get("/api/home-feed", async (req, res) => {
 });
 
 app.get("/api/catalog", async (req, res) => {
-  if (shouldPreferCloudflareRelay(req)) {
+  if (shouldUseCfRelay(req)) {
     if (await relayJsonToExpress(req, res, req.originalUrl, 30)) return;
     if (isCloudflareStrictOnly()) {
       return res.status(503).json({ ok: false, error: "Catalog unavailable" });
@@ -2366,7 +2376,7 @@ app.get("/api/catalog", async (req, res) => {
         !Array.isArray(data?.items) ||
         !data.items.length
       );
-      if (needsLiveRelay) {
+      if (needsLiveRelay && hasConfiguredCfRelay()) {
         const cfRes = await fetchJsonFromCloudflareRelay(req.originalUrl, {
           req,
           timeoutMs: 12000,
@@ -2376,7 +2386,7 @@ app.get("/api/catalog", async (req, res) => {
             relayData?.contentSource !== "archive"
         });
         if (cfRes?.ok && cfRes.data) {
-          markCloudflareAutoPreferred();
+          markCfAutoPreferredIfConfigured();
           setApiNoEdgeCache(res, 30);
           res.setHeader("X-Content-Relay", "cloudflare-pages");
           return res.json(cfRes.data);
@@ -2406,7 +2416,7 @@ app.get("/api/catalog", async (req, res) => {
           !Array.isArray(data?.items) ||
           !data.items.length
         );
-        if (needsLiveRelay) {
+        if (needsLiveRelay && hasConfiguredCfRelay()) {
           const cfRes = await fetchJsonFromCloudflareRelay(req.originalUrl, {
             req,
             timeoutMs: 12000,
@@ -2416,7 +2426,7 @@ app.get("/api/catalog", async (req, res) => {
               relayData?.contentSource !== "archive"
           });
           if (cfRes?.ok && cfRes.data) {
-            markCloudflareAutoPreferred();
+            markCfAutoPreferredIfConfigured();
             return cfRes.data;
           }
         }
@@ -2425,8 +2435,8 @@ app.get("/api/catalog", async (req, res) => {
     );
     return sendPreGzipped(req, res, out, out?.payload?.items?.length ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
   } catch (err) {
-    if (await relayJsonToExpress(req, res, req.originalUrl, 30)) {
-      markCloudflareAutoPreferred();
+    if (hasConfiguredCfRelay() && (await relayJsonToExpress(req, res, req.originalUrl, 30))) {
+      markCfAutoPreferredIfConfigured();
       return;
     }
     return res.status(503).json({ ok: false, error: err?.message || "Catalog unavailable" });
@@ -2438,7 +2448,7 @@ app.get("/api/details", async (req, res) => {
   if (!pathParam) {
     return res.status(400).json({ ok: false, error: "Missing path parameter" });
   }
-  if (shouldPreferCloudflareRelay(req)) {
+  if (shouldUseCfRelay(req)) {
     if (await relayJsonToExpress(req, res, req.originalUrl, 60)) return;
     if (isCloudflareStrictOnly()) {
       return res.status(503).json({ ok: false, error: "Title details unavailable" });
@@ -2450,9 +2460,9 @@ app.get("/api/details", async (req, res) => {
         path: pathParam,
         title: String(req.query.title || "")
       }));
-      if (!mbPayload?.detail || mbPayload?.detail?.hasResource === false) {
+      if ((!mbPayload?.detail || mbPayload?.detail?.hasResource === false) && hasConfiguredCfRelay()) {
         if (await relayJsonToExpress(req, res, req.originalUrl, 60)) {
-          markCloudflareAutoPreferred();
+          markCfAutoPreferredIfConfigured();
           return;
         }
       }
@@ -2462,17 +2472,17 @@ app.get("/api/details", async (req, res) => {
     const data = await getMlbdDetails(pathParam, String(req.query.title || ""), {
       dubLock: req.query.dubLock === "1"
     });
-    if (!data?.detail?.hasResource) {
+    if (!data?.detail?.hasResource && hasConfiguredCfRelay()) {
       if (await relayJsonToExpress(req, res, req.originalUrl, 60)) {
-        markCloudflareAutoPreferred();
+        markCfAutoPreferredIfConfigured();
         return;
       }
     }
     res.setHeader("Cache-Control", data?.detail?.hasResource ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1200" : "no-store");
     return res.json(data);
   } catch (err) {
-    if (await relayJsonToExpress(req, res, req.originalUrl, 60)) {
-      markCloudflareAutoPreferred();
+    if (hasConfiguredCfRelay() && (await relayJsonToExpress(req, res, req.originalUrl, 60))) {
+      markCfAutoPreferredIfConfigured();
       return;
     }
     return res.status(503).json({ ok: false, error: err?.message || "Title details unavailable" });
@@ -2482,7 +2492,7 @@ app.get("/api/details", async (req, res) => {
 app.get("/api/go", async (req, res) => {
   const token = String(req.query.t || "").trim();
   const targetUrl = resolveSafeMlbdToken(token);
-  if (!targetUrl || shouldPreferCloudflareRelay(req)) {
+  if (!targetUrl || shouldUseCfRelay(req)) {
     if (await relayStreamToExpress(req, res, req.originalUrl, { redirect: "manual", timeoutMs: 12000 })) return;
     if (!targetUrl || isCloudflareStrictOnly()) {
       return res.status(targetUrl ? 502 : 400).type("text/plain").send(targetUrl ? "Download gateway unavailable" : "Invalid or expired download redirect token");
@@ -2599,7 +2609,7 @@ app.get("/api/mlbd-hls.m3u8", async (req, res) => {
     return true;
   };
 
-  if (!targetUrl || shouldPreferCloudflareRelay(req)) {
+  if (!targetUrl || shouldUseCfRelay(req)) {
     if (await relayHlsFromCloudflare()) return;
     if (!targetUrl || isCloudflareStrictOnly()) {
       return res.status(targetUrl ? 502 : 400).type("text/plain").send(targetUrl ? "HLS playlist unavailable" : "Invalid or expired MovieStreamBD HLS token");
@@ -2697,10 +2707,10 @@ app.all("/api/mlbd-stream.mp4", async (req, res) => {
   }
   const token = String(Array.isArray(req.query.t) ? req.query.t[0] : (req.query.t || "")).trim();
   const targetUrl = resolveSafeMlbdToken(token);
-  const canFallbackToCf = getEligibleRelayBases(req).length > 0 && !isCloudflareStrictOnly();
+  const canFallbackToCf = hasConfiguredCfRelay() && getEligibleRelayBases(req).length > 0 && !isCloudflareStrictOnly();
   const forceDownload = req.query.download === "1";
 
-  if (!targetUrl || shouldPreferCloudflareRelay(req)) {
+  if (!targetUrl || (isCloudflareStrictOnly() && shouldUseCfRelay(req))) {
     if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000 })) return;
     if (!targetUrl || isCloudflareStrictOnly()) {
       return res.status(targetUrl ? 502 : 400).type("text/plain").send(targetUrl ? "MovieStreamBD stream unavailable" : "Invalid or expired MovieStreamBD stream token");
@@ -2735,11 +2745,9 @@ app.all("/api/movie-api/download-file", async (req, res) => {
   if (req.method !== "GET" && req.method !== "HEAD") {
     return res.status(405).set("Allow", "GET, HEAD").send("Method not allowed");
   }
-  if (shouldPreferCloudflareRelay(req)) {
+  if (isCloudflareStrictOnly() && shouldUseCfRelay(req)) {
     if (await relayStreamToExpress(req, res, req.originalUrl, { redirect: "manual", timeoutMs: 0 })) return;
-    if (isCloudflareStrictOnly()) {
-      return res.status(502).json({ ok: false, error: "Download upstream unavailable" });
-    }
+    return res.status(502).json({ ok: false, error: "Download upstream unavailable" });
   }
   try {
     const incomingUrl = new URL(req.originalUrl, getBaseUrl(req));
@@ -2845,7 +2853,7 @@ app.all("/api/movie-api/download-file", async (req, res) => {
     const refreshTargetUrl = async ({ expectedSize: lockSize, offset }) => {
       if (!reqPath && !reqTitle) return null;
       const effectiveSize = Number(lockSize || expectedSize || 0) || 0;
-      if (!cachedRefreshCandidates || !cachedRefreshCandidates.length || Date.now() - cachedRefreshAt > 45000) {
+      if (!cachedRefreshCandidates || !cachedRefreshCandidates.length || Date.now() - cachedRefreshAt > 10000) {
         const resDisc = await discoverOrderedCandidates(effectiveSize, Math.max(resumeOffset, Number(offset) || 1));
         cachedRefreshCandidates = [...(resDisc.ordered || [])];
         cachedRefreshAt = Date.now();
@@ -2876,6 +2884,7 @@ app.all("/api/movie-api/download-file", async (req, res) => {
       throwOnInvalid: true,
       expectedSize,
       strictResumeRange: resumeOffset > 0,
+      stableEtagKey: `${reqPath}|${reqTitle}|${reqQuality}|${expectedSize || ""}|${query.get("se") || 0}|${query.get("ep") || 1}`,
       refreshTargetUrl: (reqPath || reqTitle) ? refreshTargetUrl : null
     };
 
@@ -2944,22 +2953,10 @@ app.all("/api/movie-api/download-file", async (req, res) => {
     const finalFilename = String(query.get("filename") || streamPayload?.title || streamPayload?.stream?.title || reqTitle || "MovieStreamBD-Video").trim();
     for (const candidate of orderedCandidates) {
       if (res.headersSent || res.destroyed || res.writableEnded) return;
-      const directCandidate = String(candidate.directUrl || (candidate.directPlayback ? candidate.url : "") || "").trim();
       const candSize = Number(candidate.size || 0) || 0;
-      const resumeSizeMatches = !resumeOffset || !expectedSize || !candSize || Math.abs(candSize - expectedSize) <= 4096;
-      if (
-        resumeOffset === 0 &&
-        resumeSizeMatches &&
-        candidate.directAttachment === true &&
-        candidate.serverOk !== false &&
-        /^https?:\/\//i.test(directCandidate) &&
-        !/movielink/i.test(directCandidate) &&
-        !isKnownProtectedMediaHost(directCandidate)
-      ) {
-        res.setHeader("Referrer-Policy", "no-referrer");
-        res.setHeader("Cache-Control", "no-store");
-        return res.redirect(302, directCandidate);
-      }
+      const tol = expectedSize > 10 * 1024 * 1024 ? Math.max(4096, Math.round(expectedSize * 0.0005)) : 4096;
+      const resumeSizeMatches = !resumeOffset || !expectedSize || !candSize || Math.abs(candSize - expectedSize) <= tol;
+      if (!resumeSizeMatches) continue;
 
       const resolved = resolveUpstreamFromCandidate(candidate);
       if (!resolved?.targetUrl) continue;
@@ -2981,13 +2978,13 @@ app.all("/api/movie-api/download-file", async (req, res) => {
     }
 
     if (!res.headersSent) {
-      if (await relayStreamToExpress(req, res, req.originalUrl, { redirect: "manual", timeoutMs: 0 })) return;
+      if (hasConfiguredCfRelay() && (await relayStreamToExpress(req, res, req.originalUrl, { redirect: "manual", timeoutMs: 0 }))) return;
       const errStatus = Number(lastErr?.httpStatus || 0) === 409 || Number(lastErr?.httpStatus || 0) === 416 ? lastErr.httpStatus : 502;
       return res.status(errStatus).json({ ok: false, error: lastErr?.message || "All download sources returned invalid responses" });
     }
   } catch (error) {
     if (!res.headersSent) {
-      if (await relayStreamToExpress(req, res, req.originalUrl, { redirect: "manual", timeoutMs: 0 })) return;
+      if (hasConfiguredCfRelay() && (await relayStreamToExpress(req, res, req.originalUrl, { redirect: "manual", timeoutMs: 0 }))) return;
       return res.status(502).json({ ok: false, error: error?.message || "Download failed" });
     }
   }
@@ -3058,8 +3055,8 @@ function resolveProbeTargetForSource(src) {
 }
 
 const streamResolutionCache = new Map();
-const STREAM_RES_CACHE_TTL_MS = 45000;
-const STREAM_RES_CACHE_MAX = 120;
+const STREAM_RES_CACHE_TTL_MS = 90000;
+const STREAM_RES_CACHE_MAX = 150;
 
 function getCachedStreamResolution(key) {
   const hit = streamResolutionCache.get(key);
@@ -3096,7 +3093,7 @@ async function probeSingleSourceSpeed(probe) {
     };
   }
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 850);
+  const timer = setTimeout(() => ac.abort(), 500);
   const t0 = performance.now();
   const canTryDirectNoReferer = !probe.isPlaylist && !isKnownProtectedMediaHost(probe.targetUrl);
   try {
@@ -3134,8 +3131,8 @@ async function probeSingleSourceSpeed(probe) {
     let bps = 0;
     if (up.ok || up.status === 206) {
       const sample = await readProbeBandwidthSample(up.body?.getReader?.(), t0, {
-        minTargetBytes: probe.isPlaylist ? 2048 : 16384,
-        deadlineMs: 550
+        minTargetBytes: probe.isPlaylist ? 1024 : 8192,
+        deadlineMs: 300
       });
       bytes = sample.bytes;
       firstBytes = sample.firstBytes;
@@ -3354,7 +3351,7 @@ app.all("/api/movie-api/*", async (req, res) => {
   }
 
   try {
-    if (legacy !== "home" && legacy !== "status" && shouldPreferCloudflareRelay(req)) {
+    if (legacy !== "home" && legacy !== "status" && shouldUseCfRelay(req)) {
       const relayMaxAge = legacy === "stream" ? 0 : legacy === "details" ? 60 : 30;
       if (await relayJsonToExpress(req, res, incomingUrl.pathname + incomingUrl.search, relayMaxAge)) {
         return;
@@ -3379,9 +3376,9 @@ app.all("/api/movie-api/*", async (req, res) => {
         () => getMlbdDetails(reqPath, String(query.get("title") || ""), { dubLock: dubLockKey === "1" })
       );
       const payload = out?.payload;
-      if (!payload?.detail?.hasResource) {
+      if (!payload?.detail?.hasResource && hasConfiguredCfRelay()) {
         if (await relayJsonToExpress(req, res, incomingUrl.pathname + incomingUrl.search, 60)) {
-          markCloudflareAutoPreferred();
+          markCfAutoPreferredIfConfigured();
           return;
         }
       }
@@ -3445,7 +3442,7 @@ app.all("/api/movie-api/*", async (req, res) => {
     if (legacy === "home") {
       const reqLang = String(query.get("lang") || "").trim().toLowerCase();
       const reqSource = String(query.get("source") || "").trim().toLowerCase();
-      if ((reqLang || (reqSource && reqSource !== "all")) && shouldPreferCloudflareRelay(req)) {
+      if ((reqLang || (reqSource && reqSource !== "all")) && shouldUseCfRelay(req)) {
         if (await relayJsonToExpress(req, res, incomingUrl.pathname + incomingUrl.search, 30)) {
           return;
         }
@@ -4048,8 +4045,7 @@ app.all("/api/movie-api/*", async (req, res) => {
           return { ok: true, channels: merged, matches: normalizedCpMatches.length ? normalizedCpMatches : merged };
         }
       );
-      const hasChannels = Array.isArray(out?.payload?.channels) && out.payload.channels.length > 0;
-      return sendPreGzipped(req, res, out, hasChannels ? "public, max-age=20, s-maxage=30, stale-while-revalidate=60" : "no-store");
+      return sendPreGzipped(req, res, out, "no-store");
     }
 
     if (legacy === "bottom-tabs" || legacy === "app-info") {
@@ -4339,7 +4335,6 @@ app.all("/api/movie-api/*", async (req, res) => {
         (sourceCount > 0 && curSources.every(s => s?.isTrailer))
       );
       const hasHealthyPlayable = curSources.some(s => !s?.isTrailer && s?.serverOk !== false);
-      const topSourceSlowOrBad = sourceCount > 0 && (!curSources[0]?.serverOk || Number(curSources[0]?.serverLatencyMs || 0) > 1400);
       const reqTitle = String(query.get("title") || "").trim();
       const applyFullStreamBackup = async (backupSources, backupSubs, providerTag) => {
         const cleanFull = backupSources.filter(s => s && !s.isTrailer);
@@ -4360,12 +4355,12 @@ app.all("/api/movie-api/*", async (req, res) => {
         sourceCount = curSources.length;
       };
 
-      if ((sourceCount === 0 || topSourceSlowOrBad || (!hasHealthyPlayable && !payload?.isUpcoming)) && reqTitle) {
+      if ((sourceCount === 0 || (!hasHealthyPlayable && !payload?.isUpcoming)) && reqTitle) {
         try {
           const wantMovie = (Number(query.get("se") || 0) || 0) === 0;
           const mlbdBackup = await Promise.race([
             findExactTitleMlbdBackup(reqTitle, wantMovie),
-            new Promise(r => setTimeout(() => r(null), (sourceCount > 0 && !isTrailerOnlyInitial) ? 1500 : 8000))
+            new Promise(r => setTimeout(() => r(null), (sourceCount > 0 && !isTrailerOnlyInitial) ? 1500 : 4500))
           ]);
           if (mlbdBackup?.path) {
             const bStream = await Promise.race([
@@ -4449,11 +4444,12 @@ app.all("/api/movie-api/*", async (req, res) => {
     const statusCode = payload?.ok === false && !(Array.isArray(payload?.sources) && payload.sources.length) ? 502 : 200;
     if (
       legacy !== "status" &&
+      hasConfiguredCfRelay() &&
       (statusCode >= 400 || !isUsableRelayJson(incomingUrl.pathname, payload))
     ) {
-      const relayMaxAge = legacy === "stream" ? 0 : legacy === "details" ? 60 : 30;
+      const relayMaxAge = (legacy === "stream" || legacy === "sports") ? 0 : legacy === "details" ? 60 : 30;
       if (await relayJsonToExpress(req, res, incomingUrl.pathname + incomingUrl.search, relayMaxAge)) {
-        markCloudflareAutoPreferred();
+        markCfAutoPreferredIfConfigured();
         return;
       }
     }
@@ -4463,7 +4459,7 @@ app.all("/api/movie-api/*", async (req, res) => {
       payload.activeMlbdMirror = getActiveMlbdReferer();
       payload.cloudflareRelay = getCloudflareRelayConfig();
     }
-    const cacheMaxAge = legacy === "stream"
+    const cacheMaxAge = (legacy === "stream" || legacy === "sports")
       ? 0
       : legacy === "details"
         ? (payload?.detail?.hasResource !== false ? 60 : 0)
@@ -4474,10 +4470,10 @@ app.all("/api/movie-api/*", async (req, res) => {
     return res.status(statusCode).json(payload);
   } catch (error) {
     console.warn(`[MovieBox API fallback] ${legacy}:`, error?.message || error);
-    if (legacy !== "status") {
-      const relayMaxAge = legacy === "stream" ? 0 : legacy === "details" ? 60 : 30;
+    if (legacy !== "status" && hasConfiguredCfRelay()) {
+      const relayMaxAge = (legacy === "stream" || legacy === "sports") ? 0 : legacy === "details" ? 60 : 30;
       if (await relayJsonToExpress(req, res, incomingUrl.pathname + incomingUrl.search, relayMaxAge)) {
-        markCloudflareAutoPreferred();
+        markCfAutoPreferredIfConfigured();
         return;
       }
     }
@@ -5822,7 +5818,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     if (!out.heroRotationIntervalMs) out.heroRotationIntervalMs = HERO_ROTATION_INTERVAL_MS;
     return out;
   };
-  if (shouldPreferCloudflareRelay(null)) {
+  if (shouldUseCfRelay(null)) {
     const cfHome = await fetchJsonFromCloudflareRelay(homePath, { timeoutMs: 6500 });
     if (cfHome?.ok && cfHome.data) {
       const payload = normalizeRelayedHome(cfHome.data);
@@ -6146,12 +6142,12 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     payload.sections.length ||
     payload.trending.length
   );
-  if (!hasAnyHomeItems || !isCompleteHomePayload(payload)) {
+  if ((!hasAnyHomeItems || !isCompleteHomePayload(payload)) && hasConfiguredCfRelay()) {
     const cfHome = await fetchJsonFromCloudflareRelay(homePath, { timeoutMs: 6000 }).catch(() => null);
     if (cfHome?.ok && cfHome.data) {
       const cfPayload = normalizeRelayedHome(cfHome.data);
       if (homeCompletenessScore(cfPayload) > homeCompletenessScore(payload) || !hasAnyHomeItems) {
-        markCloudflareAutoPreferred();
+        markCfAutoPreferredIfConfigured();
         const jsonStr = JSON.stringify(cfPayload);
         const gzipBuf = await gzipAsync(Buffer.from(jsonStr, "utf8"), { level: 4 }).catch(() => null);
         return { payload: cfPayload, jsonStr, gzipBuf, builtAt: Date.now() };

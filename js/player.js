@@ -1520,8 +1520,8 @@
       if (!src || poolLength <= 1 || playbackMode === "data-saver") return true;
       const clientScores = readClientServerScores();
       const cs = clientScores[sourceServerKey(src.url)];
-      if (cs && cs.ok && cs.latencyMs <= 900) return true;
-      if (src.serverOk === true && Number(src.serverLatencyMs || 0) <= 900) return true;
+      if (cs && cs.ok && cs.latencyMs <= 1500) return true;
+      if (src.serverOk === true && Number(src.serverLatencyMs || 0) <= 2000) return true;
       return false;
     };
 

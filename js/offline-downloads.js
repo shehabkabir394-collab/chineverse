@@ -6,8 +6,8 @@
   const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB IndexedDB block granularity
   const RANGE_FETCH_SIZE = 10 * 1024 * 1024; // 10 MiB HTTP Range spans: 2.5x fewer requests, prevents CDN 429 bursts
   const READ_IDLE_TIMEOUT_MS = 28000;
-  const MAX_RETRIES = 12;
-  const MAX_SOURCE_REFRESHES = 6;
+  const MAX_RETRIES = 20;
+  const MAX_SOURCE_REFRESHES = 14;
 
   const activeJobs = new Map(); // id -> { abortController, promise }
   const swActiveIds = new Set();
@@ -645,6 +645,7 @@
         const st = Number(err?.httpStatus || 0);
         const immediateSwitch =
           err instanceof TypeError || err?.name === "TimeoutError" || st === 400 || st === 401 || st === 403 || st === 404 || st === 409 || st === 410 || st === 416;
+        const tol = totalBytes > 10 * 1024 * 1024 ? Math.max(4096, Math.round(totalBytes * 0.0005)) : 4096;
         if (
           activeFallback &&
           !switchedToFallback &&
@@ -655,7 +656,7 @@
           let canSwitch = true;
           if (offset > 0 && totalBytes > 0) {
             const fbTotal = await probeTotalLength(activeFallback, signal).catch(() => 0);
-            if (!fbTotal || Math.abs(fbTotal - totalBytes) > 4096) {
+            if (!fbTotal || Math.abs(fbTotal - totalBytes) > tol) {
               canSwitch = false;
             }
           }
@@ -678,7 +679,8 @@
               let canUseFresh = true;
               if (offset > 0 && totalBytes > 0) {
                 const freshTotal = await probeTotalLength(fresh.url, signal).catch(() => 0);
-                if (!freshTotal || Math.abs(freshTotal - totalBytes) > 4096) {
+                const isInternalProxy = /^\/api\/(?:movie-api\/download-file|cinepulse-media|mlbd-stream\.mp4)/i.test(fresh.url);
+                if (freshTotal > 0 ? Math.abs(freshTotal - totalBytes) > tol : !isInternalProxy) {
                   canUseFresh = false;
                 }
               }

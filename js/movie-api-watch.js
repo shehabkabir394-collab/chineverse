@@ -1863,14 +1863,53 @@
     return /^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(String(p || ""));
   }
 
+  const WATCH_STOP_WORDS = new Set(["the", "a", "an", "and", "or", "of", "in", "on", "at", "to", "for", "with", "by", "from", "movie", "film", "series", "drama", "full", "hd", "hindi", "dubbed", "bangla", "bengali", "sub", "subtitle", "dual", "audio", "season", "episode"]);
+  function normWatchTitleTokens(raw) {
+    return String(raw || "")
+      .toLowerCase()
+      .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
+      .replace(/\b(?:19|20)\d{2}\b|\b(?:480|720|1080|2160)p\b/g, " ")
+      .replace(/[^a-z0-9\s]+/g, " ")
+      .split(/\s+/)
+      .filter(t => t && !WATCH_STOP_WORDS.has(t));
+  }
+  function extractWatchInstallments(raw) {
+    const out = new Set();
+    const roman = { ii: "2", iii: "3", iv: "4", v: "5", vi: "6", vii: "7", viii: "8", ix: "9", x: "10" };
+    const words = { one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8", nine: "9", ten: "10" };
+    const lower = String(raw || "").toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\b(?:19|20)\d{2}\b/g, " ");
+    for (const m of lower.matchAll(/\b(?:part|pt|season|se|chapter|vol|volume)\s*[:.-]?\s*(\d+|ii|iii|iv|v|vi|one|two|three|four|five|six)\b/gi)) {
+      out.add(roman[m[1]] || words[m[1]] || String(Number(m[1]) || m[1]));
+    }
+    for (const m of lower.matchAll(/(?:^|\s)(\d+|ii|iii|iv|v)(?=$|\s|:|-)/gi)) {
+      const k = roman[m[1]] || String(Number(m[1]) || m[1]);
+      if (Number(k) >= 2 && Number(k) <= 15) out.add(k);
+    }
+    return [...out].sort().join(",");
+  }
+  function watchTitleScore(a, b) {
+    if (extractWatchInstallments(a) !== extractWatchInstallments(b)) return 0;
+    const ta = normWatchTitleTokens(a);
+    const tb = normWatchTitleTokens(b);
+    if (!ta.length || !tb.length) return 0;
+    const sa = new Set(ta);
+    const sb = new Set(tb);
+    let hit = 0;
+    for (const t of sa) if (sb.has(t)) hit++;
+    return hit / Math.max(sa.size, sb.size);
+  }
   async function resolveWatchPathBySearch(queryTitle) {
     const clean = String(queryTitle || "").trim();
     if (!clean) return "";
     try {
       const { res, data } = await safeFetchJson(`/api/movie-api/search?q=${encodeURIComponent(clean)}`, { cache: "no-store" });
       if (!res?.ok) return "";
-      const first = (Array.isArray(data?.items) ? data.items : []).find(x => x?.path && isValidWatchPath(x.path));
-      return first?.path || "";
+      const list = (Array.isArray(data?.items) ? data.items : [])
+        .filter(x => x?.path && isValidWatchPath(x.path))
+        .map(x => ({ x, score: watchTitleScore(clean, x.title || "") }))
+        .filter(e => e.score >= 0.78)
+        .sort((a, b) => b.score - a.score);
+      return list[0]?.x?.path || "";
     } catch {
       return "";
     }

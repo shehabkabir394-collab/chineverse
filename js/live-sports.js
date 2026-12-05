@@ -138,38 +138,52 @@
   }
 
   function streams(x) {
-    return [
-      ...new Set(
-        deepValues(x, [
-          "url",
-          "src",
-          "file",
-          "streamUrl",
-          "stream_url",
-          "m3u8",
-          "hls",
-          "link",
-          "playUrl",
-          "play_url",
-          "stream",
-          "source",
-          "sources",
-          "streams",
-          "server",
-          "playback",
-          "urlList"
-        ])
-          .map(safe)
-          .filter(Boolean)
-      )
+    const raw = [
+      x?.playPath,
+      x?.url,
+      x?.streamUrl,
+      x?.playUrl,
+      ...deepValues(x, [
+        "url",
+        "src",
+        "file",
+        "streamUrl",
+        "stream_url",
+        "m3u8",
+        "hls",
+        "link",
+        "playUrl",
+        "play_url",
+        "stream",
+        "source",
+        "sources",
+        "streams",
+        "server",
+        "playback",
+        "urlList"
+      ])
     ];
+    const clean = [...new Set(raw.map(safe).filter(Boolean))];
+    return clean.sort((a, b) => {
+      const rank = u => {
+        const pathOnly = u.split(/[?#]/)[0];
+        return (
+          (/\/api\/sports-hls\//i.test(pathOnly) ? 4 : 0) +
+          (/\.m3u8$/i.test(pathOnly) ? 3 : 0) +
+          (/^https:|^\/api\//i.test(u) ? 2 : 0)
+        );
+      };
+      return rank(b) - rank(a);
+    });
   }
 
   function isHls(u, x) {
+    const pathOnly = String(u || "").split(/[?#]/)[0];
+    if (/\.html?$/i.test(pathOnly)) return false;
     return (
-      /\.m3u8(?:$|[?#])/i.test(u) ||
-      /\/api\/sports-hls\//i.test(u) ||
-      /m3u8|hls/i.test(val(x, ["type", "format", "protocol", "streamType", "stream_type"]))
+      /\.m3u8$/i.test(pathOnly) ||
+      /\/api\/sports-hls\//i.test(pathOnly) ||
+      (/m3u8|hls/i.test(val(x, ["type", "format", "protocol", "streamType", "stream_type"])) && !/\/play\//i.test(pathOnly))
     );
   }
 
@@ -307,17 +321,16 @@
     );
   }
 
-  function renderPlaySources(item, activeUrl) {
-    if (!channelBar) return;
+  function getPlaySources(item) {
     const sources = Array.isArray(item?.playSource) ? item.playSource : [];
-    const primaryHls = safe(item?.playPath || item?.url || item?.streamUrl || "");
+    const primaryHls = safe(item?.playPath || item?.url || item?.streamUrl || item?.playUrl || "");
     const normalized = [];
     const seenUrls = new Set();
     if (primaryHls) {
       seenUrls.add(primaryHls);
       normalized.push({ label: "Server 1 (HD HLS)", url: primaryHls });
     }
-    sources.forEach((src, idx) => {
+    sources.forEach(src => {
       const rawUrl = typeof src === "string" ? src : (src?.url || src?.playUrl || src?.streamUrl || src?.path || "");
       const u = safe(rawUrl);
       if (!u || seenUrls.has(u)) return;
@@ -325,6 +338,17 @@
       const label = (typeof src === "object" && (src?.title || src?.name || src?.label)) || `Channel ${normalized.length + 1}`;
       normalized.push({ label, url: u });
     });
+    for (const extraUrl of streams(item)) {
+      if (!extraUrl || seenUrls.has(extraUrl)) continue;
+      seenUrls.add(extraUrl);
+      normalized.push({ label: `Server ${normalized.length + 1}`, url: extraUrl });
+    }
+    return normalized;
+  }
+
+  function renderPlaySources(item, activeUrl) {
+    if (!channelBar) return;
+    const normalized = getPlaySources(item);
     if (normalized.length <= 1) {
       channelBar.hidden = true;
       channelBar.innerHTML = "";
@@ -340,13 +364,40 @@
     channelBar.onclick = e => {
       const btn = e.target.closest("[data-sports-src]");
       if (!btn?.dataset.sportsSrc) return;
-      play(item, btn.dataset.sportsSrc);
+      play(item, btn.dataset.sportsSrc, { manual: true });
     };
   }
 
-  async function play(item, overrideUrl = "") {
+  async function refreshMatchItemTokens(staleItem) {
+    try {
+      const qs = activeLeagueId ? `?leagueId=${encodeURIComponent(activeLeagueId)}` : "";
+      const r = await fetch(`/api/movie-api/sports${qs}`, { headers: { Accept: "application/json" }, cache: "no-store" });
+      if (!r.ok) return null;
+      const d = await r.json().catch(() => null);
+      const list = findArray(d);
+      if (!list.length) return null;
+      allRawItems = [...list].sort((a, b) => {
+        const sa = (a?.live ? 2 : 0) + (streamOf(a) ? 4 : 0);
+        const sb = (b?.live ? 2 : 0) + (streamOf(b) ? 4 : 0);
+        return sb - sa;
+      });
+      const targetId = String(staleItem?.id || "").trim();
+      const targetName = nameOf(staleItem).trim().toLowerCase();
+      return (
+        allRawItems.find(x => targetId && String(x?.id || "").trim() === targetId) ||
+        allRawItems.find(x => targetName && nameOf(x).trim().toLowerCase() === targetName) ||
+        null
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  async function play(item, overrideUrl = "", retryState = {}) {
     const url = overrideUrl ? safe(overrideUrl) : streamOf(item);
     const matchName = nameOf(item);
+    const attempted = retryState.attempted instanceof Set ? retryState.attempted : new Set();
+    if (url) attempted.add(url);
     renderPlaySources(item, url);
     if (!url) {
       status.textContent = item?.live
@@ -389,15 +440,35 @@
 
     status.textContent = "Stream সংযোগ করা হচ্ছে…";
 
+    const tryFailover = async reasonLabel => {
+      if (seq !== playSeq) return;
+      const nextCand = getPlaySources(item).find(s => s?.url && !attempted.has(s.url));
+      if (nextCand) {
+        status.textContent = `অন্য server (${nextCand.label}) চেষ্টা করা হচ্ছে…`;
+        await play(item, nextCand.url, { ...retryState, attempted });
+        return;
+      }
+      if (!retryState.refreshed) {
+        status.textContent = "নতুন stream link আনা হচ্ছে…";
+        const freshItem = await refreshMatchItemTokens(item);
+        if (seq !== playSeq) return;
+        if (freshItem && streamOf(freshItem)) {
+          await play(freshItem, "", { refreshed: true, attempted: new Set() });
+          return;
+        }
+      }
+      status.textContent = item?.live
+        ? `${reasonLabel} — এই ম্যাচের স্ট্রিম সাময়িকভাবে অফলাইন থাকতে পারে। অন্য server বা ↻ Refresh চেষ্টা করুন।`
+        : "এই ম্যাচের লাইভ স্ট্রিম বর্তমানে চালু নেই (ম্যাচ শেষ বা শুরু হয়নি)। ● LIVE লেখা ম্যাচ দেখুন।";
+    };
+
     video.onplaying = () => {
       if (seq === playSeq) status.textContent = "● LIVE: " + matchName;
     };
     video.onerror = () => {
       if (seq !== playSeq) return;
       const e = video.error;
-      status.textContent = item?.live
-        ? "ভিডিও চালু হয়নি (error " + (e?.code || "unknown") + ")। কিছুক্ষণ পর আবার চেষ্টা করুন।"
-        : "এই ম্যাচটি এখনো শুরু হয়নি বা শেষ হয়ে গেছে — ● LIVE লেখা ম্যাচ সিলেক্ট করুন।";
+      tryFailover("ভিডিও চালু হয়নি (error " + (e?.code || "unknown") + ")");
     };
 
     const ua = navigator.userAgent || "";
@@ -458,11 +529,11 @@
         maxMaxBufferLength: saverInit ? 18 : 60,
         backBufferLength: saverInit ? 30 : 60,
         capLevelToPlayerSize: saverInit,
-        manifestLoadingTimeOut: 15000,
-        fragLoadingTimeOut: 20000,
-        manifestLoadingMaxRetry: 3,
-        fragLoadingMaxRetry: 4,
-        levelLoadingMaxRetry: 4,
+        manifestLoadingTimeOut: 12000,
+        fragLoadingTimeOut: 16000,
+        manifestLoadingMaxRetry: 2,
+        fragLoadingMaxRetry: 3,
+        levelLoadingMaxRetry: 3,
         xhrSetup: xhr => {
           xhr.withCredentials = false;
         }
@@ -481,11 +552,9 @@
           hls?.recoverMediaError();
           return;
         }
-        status.textContent = item?.live
-          ? "HLS error: " + d.details + " — এই ম্যাচের স্ট্রিম সাময়িকভাবে অফলাইন থাকতে পারে। অন্য ● LIVE ম্যাচ চেষ্টা করুন।"
-          : "এই ম্যাচের লাইভ স্ট্রিম বর্তমানে চালু নেই (ম্যাচ শেষ বা শুরু হয়নি)। ● LIVE লেখা ম্যাচ দেখুন।";
         hls?.destroy();
         hls = null;
+        tryFailover("HLS error: " + d.details);
       });
 
       hls.on(HlsCtor.Events.MEDIA_ATTACHED, () => {
@@ -549,8 +618,10 @@
         const matchIdx = items.findIndex(item => {
           const id = String(item?.id || "").trim().toLowerCase();
           const nm = nameOf(item).trim().toLowerCase();
-          const tPair = `${item?.team1Name || ""}-${item?.team2Name || ""}`.trim().toLowerCase();
-          return (id && id === requestedMatch) || tPair === requestedMatch || nm.includes(requestedMatch);
+          const t1 = String(item?.team1?.name || item?.team1Name || "").trim().toLowerCase();
+          const t2 = String(item?.team2?.name || item?.team2Name || "").trim().toLowerCase();
+          const tPair = `${t1}-${t2}`;
+          return (id && id === requestedMatch) || (tPair !== "-" && tPair === requestedMatch) || nm.includes(requestedMatch);
         });
         if (matchIdx >= 0) {
           const matchedCard = grid.querySelector(`[data-index="${matchIdx}"]`);
@@ -577,35 +648,36 @@
 
   async function loadLeagues() {
     if (!leaguesBar) return;
+    let leagues = [];
     try {
       const r = await fetch("/api/movie-api/sports-leagues", { headers: { Accept: "application/json" } });
-      const d = await r.json();
-      const leagues = (Array.isArray(d?.leagues) ? d.leagues : []).filter(l => l && String(l.id ?? "") !== "0");
-      const chips = [
-        `<button type="button" class="catalog-chip ${!activeLeagueId ? "active" : ""}" data-league-id="">All Leagues</button>`,
-        `<button type="button" class="catalog-chip ${liveOnly ? "active" : ""}" id="sportsLiveOnlyBtn">● LIVE Only</button>`,
-        ...leagues.map(
-          l =>
-            `<button type="button" class="catalog-chip ${String(activeLeagueId) === String(l.id) ? "active" : ""}" data-league-id="${esc(String(l.id))}">${esc(l.name || "League")}</button>`
-        )
-      ];
-      leaguesBar.innerHTML = chips.join("");
-      leaguesBar.onclick = async e => {
-        if (e.target.closest("#sportsLiveOnlyBtn")) {
-          liveOnly = !liveOnly;
-          e.target.closest("#sportsLiveOnlyBtn").classList.toggle("active", liveOnly);
-          applyLeagueAndLiveFilter({ autoSelectRequested: false });
-          return;
-        }
-        const btn = e.target.closest("[data-league-id]");
-        if (!btn) return;
-        activeLeagueId = btn.dataset.leagueId || "";
-        leaguesBar.querySelectorAll("[data-league-id]").forEach(el => {
-          el.classList.toggle("active", (el.dataset.leagueId || "") === activeLeagueId);
-        });
-        await load({ usePreload: false });
-      };
+      const d = await r.json().catch(() => null);
+      leagues = (Array.isArray(d?.leagues) ? d.leagues : []).filter(l => l && String(l.id ?? "") !== "0");
     } catch {}
+    const chips = [
+      `<button type="button" class="catalog-chip ${!activeLeagueId ? "active" : ""}" data-league-id="">All Leagues</button>`,
+      `<button type="button" class="catalog-chip ${liveOnly ? "active" : ""}" id="sportsLiveOnlyBtn">● LIVE Only</button>`,
+      ...leagues.map(
+        l =>
+          `<button type="button" class="catalog-chip ${String(activeLeagueId) === String(l.id) ? "active" : ""}" data-league-id="${esc(String(l.id))}">${esc(l.name || "League")}</button>`
+      )
+    ];
+    leaguesBar.innerHTML = chips.join("");
+    leaguesBar.onclick = async e => {
+      if (e.target.closest("#sportsLiveOnlyBtn")) {
+        liveOnly = !liveOnly;
+        e.target.closest("#sportsLiveOnlyBtn").classList.toggle("active", liveOnly);
+        applyLeagueAndLiveFilter({ autoSelectRequested: false });
+        return;
+      }
+      const btn = e.target.closest("[data-league-id]");
+      if (!btn) return;
+      activeLeagueId = btn.dataset.leagueId || "";
+      leaguesBar.querySelectorAll("[data-league-id]").forEach(el => {
+        el.classList.toggle("active", (el.dataset.leagueId || "") === activeLeagueId);
+      });
+      await load({ usePreload: false, forceFresh: true });
+    };
   }
 
   async function load({ usePreload = true, forceFresh = false } = {}) {
@@ -613,7 +685,7 @@
     if (!activeLeagueId && usePreload && !forceFresh) {
       try {
         const cached = JSON.parse(localStorage.getItem("cv_sports_cache_v1") || "null");
-        if (cached && cached.ts && Date.now() - cached.ts < 5 * 60 * 1000 && Array.isArray(cached.channels) && cached.channels.length) {
+        if (cached && cached.ts && Date.now() - cached.ts < 60 * 1000 && Array.isArray(cached.channels) && cached.channels.length) {
           allRawItems = cached.channels;
           applyLeagueAndLiveFilter({ autoSelectRequested: false });
           paintedCached = true;
@@ -635,7 +707,7 @@
         const qs = activeLeagueId ? `?leagueId=${encodeURIComponent(activeLeagueId)}` : "";
         const r = await fetch(`/api/movie-api/sports${qs}`, {
           headers: { Accept: "application/json" },
-          cache: forceFresh ? "no-store" : "default"
+          cache: "no-store"
         });
         data = await r.json();
         if (!r.ok) throw Error(data.error || "HTTP " + r.status);
@@ -645,7 +717,7 @@
         allRawItems = [];
         if (!paintedCached) {
           grid.innerHTML = "";
-          status.textContent = activeLeagueId ? "এই league-এ বর্তমানে কোনো ম্যাচ পাওয়া যায়নি।" : "API connected, কিন্তু channel list পাওয়া যায়নি।";
+          status.textContent = activeLeagueId ? "এই league-এ বর্তমানে কোনো ম্যাচ পাওয়া যায়নি।" : "এই মুহূর্তে কোনো লাইভ ম্যাচ পাওয়া যায়নি — কিছুক্ষণ পর Refresh দিন।";
         }
         return;
       }

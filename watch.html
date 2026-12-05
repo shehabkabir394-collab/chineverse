@@ -33,9 +33,10 @@
         if(!p.get("offline")&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(path)){
           var url="/api/movie-api/details?path="+encodeURIComponent(path)+"&title="+encodeURIComponent(title);
           window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"default"}).then(function(r){return r.json();}).catch(function(){return null;})};
-          if(/^\/mb\//i.test(path)&&!p.get("episode")){
-            var mSid=/(?:^|\/)title-([^/?#]+)/i.exec(path);
-            var sUrl="/api/movie-api/stream?path="+encodeURIComponent(path)+(mSid&&mSid[1]?"&subjectId="+encodeURIComponent(mSid[1]):"")+"&title="+encodeURIComponent(title)+"&se=0&ep=0";
+          if(/^\/(?:mb|movie)\//i.test(path)&&!p.get("episode")){
+            var isMbPath=/^\/mb\//i.test(path);
+            var mSid=isMbPath?/(?:^|\/)title-([^/?#]+)/i.exec(path):null;
+            var sUrl="/api/movie-api/stream?path="+encodeURIComponent(path)+(mSid&&mSid[1]?"&subjectId="+encodeURIComponent(mSid[1]):"")+"&title="+encodeURIComponent(title)+(isMbPath?"&se=0&ep=0":"&se=0&ep=1");
             window.__cvWatchStreamPreload={path:path,se:0,promise:fetch(sUrl,{cache:"default"}).then(function(r){return r.json().then(function(d){return{ok:r.ok,data:d};});}).catch(function(){return null;})};
           }
         }
@@ -54,9 +55,9 @@
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
   <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261201-app-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
-  <script defer src="js/player.js?v=20261203-fix-2"></script>
-  <script defer src="js/offline-downloads.js?v=20261202-dl-4"></script>
-  <script defer src="js/movie-api-watch.js?v=20261205-speed-1"></script>
+  <script defer src="js/player.js?v=20261205-fix-3"></script>
+  <script defer src="js/offline-downloads.js?v=20261205-dl-6"></script>
+  <script defer src="js/movie-api-watch.js?v=20261205-fix-2"></script>
   <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>
