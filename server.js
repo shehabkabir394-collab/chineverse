@@ -2362,10 +2362,26 @@ app.get("/api/catalog", async (req, res) => {
     const page = Math.max(1, Number(req.query.page) || 1);
     if (q) {
       const data = await getMlbdCatalog({ path: pathParam, q, page });
-      if (!Array.isArray(data?.items) || !data.items.length) {
-        if (await relayJsonToExpress(req, res, req.originalUrl, 30)) {
+      const needsLiveRelay = Boolean(
+        data?.isArchiveFallback === true ||
+        data?.contentSource === "archive" ||
+        !Array.isArray(data?.items) ||
+        !data.items.length
+      );
+      if (needsLiveRelay) {
+        const cfRes = await fetchJsonFromCloudflareRelay(req.originalUrl, {
+          req,
+          timeoutMs: 12000,
+          validate: relayData =>
+            isUsableRelayJson(req.originalUrl, relayData) &&
+            relayData?.isArchiveFallback !== true &&
+            relayData?.contentSource !== "archive"
+        });
+        if (cfRes?.ok && cfRes.data) {
           markCloudflareAutoPreferred();
-          return;
+          setApiNoEdgeCache(res, 30);
+          res.setHeader("X-Content-Relay", "cloudflare-pages");
+          return res.json(cfRes.data);
         }
       }
       setApiNoEdgeCache(res, data?.items?.length ? 30 : 0);
@@ -2386,8 +2402,21 @@ app.get("/api/catalog", async (req, res) => {
         if (Array.isArray(data?.items)) {
           data.items = (preserveOrder ? data.items : sortCatalogNewestFirst(data.items)).map(compactCatalogCard);
         }
-        if (!Array.isArray(data?.items) || !data.items.length) {
-          const cfRes = await fetchJsonFromCloudflareRelay(req.originalUrl, { req, timeoutMs: 12000 });
+        const needsLiveRelay = Boolean(
+          data?.isArchiveFallback === true ||
+          data?.contentSource === "archive" ||
+          !Array.isArray(data?.items) ||
+          !data.items.length
+        );
+        if (needsLiveRelay) {
+          const cfRes = await fetchJsonFromCloudflareRelay(req.originalUrl, {
+            req,
+            timeoutMs: 12000,
+            validate: relayData =>
+              isUsableRelayJson(req.originalUrl, relayData) &&
+              relayData?.isArchiveFallback !== true &&
+              relayData?.contentSource !== "archive"
+          });
           if (cfRes?.ok && cfRes.data) {
             markCloudflareAutoPreferred();
             return cfRes.data;
