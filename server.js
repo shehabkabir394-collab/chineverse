@@ -4190,7 +4190,7 @@ app.all("/api/movie-api/*", async (req, res) => {
       (!payload || payload.ok === false ||
         (legacy === "details" && (!payload.detail || payload.detail?.hasResource === false)) ||
         (legacy === "captions" && !(Array.isArray(payload.captions) && payload.captions.length) && !(Array.isArray(payload.subtitles) && payload.subtitles.length)) ||
-        (legacy === "related" && !(Array.isArray(payload.items) && payload.items.length)) ||
+        (legacy === "related" && !(Array.isArray(payload.items) && payload.items.some(x => x?.poster || x?.rawPoster))) ||
         (legacy === "comments" && !(Array.isArray(payload.comments) && payload.comments.length) && !(Array.isArray(payload.items) && payload.items.length)) ||
         (legacy === "staff" && !(Array.isArray(payload.items) && payload.items.length) && !payload.staff))
     ) {
@@ -4200,6 +4200,54 @@ app.all("/api/movie-api/*", async (req, res) => {
         if (normCp && normCp.ok !== false) {
           payload = normCp;
         }
+      }
+    }
+    if (legacy === "related") {
+      const reqSubjId = String(query.get("subjectId") || "").trim();
+      const reqRelPath = String(query.get("path") || "").trim();
+      const rawItems = Array.isArray(payload?.items) ? payload.items : [];
+      const postered = rawItems.filter(x => x?.path && (x?.poster || x?.rawPoster));
+      if (!postered.length) {
+        const cachedHome = mergedHomeCache?.payload;
+        let pool = [
+          ...(Array.isArray(cachedHome?.recentlyUploaded) ? cachedHome.recentlyUploaded : []),
+          ...(Array.isArray(cachedHome?.mlbdTrending) ? cachedHome.mlbdTrending : []),
+          ...(Array.isArray(cachedHome?.mlbdLatest) ? cachedHome.mlbdLatest : []),
+          ...(Array.isArray(cachedHome?.curated?.hindiMovies) ? cachedHome.curated.hindiMovies : []),
+          ...(Array.isArray(cachedHome?.curated?.hindiSeries) ? cachedHome.curated.hindiSeries : []),
+          ...(Array.isArray(cachedHome?.trending) ? cachedHome.trending : [])
+        ];
+        if (!pool.some(x => x?.path && (x?.poster || x?.rawPoster))) {
+          const [mlHomeRes, mlTrendRes] = await Promise.allSettled([
+            getMlbdHomeFeed(),
+            getMlbdCatalog({ path: "/mostwatch/7d", page: 1 })
+          ]);
+          const mlHome = mlHomeRes.status === "fulfilled" ? mlHomeRes.value : null;
+          const mlTrend = mlTrendRes.status === "fulfilled" ? mlTrendRes.value : null;
+          pool = [
+            ...(Array.isArray(mlTrend?.items) ? mlTrend.items : []),
+            ...(Array.isArray(mlHome?.trending) ? mlHome.trending : []),
+            ...(Array.isArray(mlHome?.latest) ? mlHome.latest : []),
+            ...((Array.isArray(mlHome?.sections) ? mlHome.sections : []).flatMap(s => s?.items || []))
+          ];
+        }
+        const fallbackItems = dedupeCatalogItems(pool)
+          .filter(x =>
+            x?.path &&
+            (x?.poster || x?.rawPoster) &&
+            !isNigerianContent(x) &&
+            !isMusicOrClipSubject(x) &&
+            (!reqSubjId || String(x.subjectId || "") !== reqSubjId) &&
+            (!reqRelPath || x.path !== reqRelPath)
+          )
+          .slice(0, 18)
+          .map(compactCatalogCard);
+        if (fallbackItems.length) {
+          payload = { ...(payload && typeof payload === "object" ? payload : {}), ok: true, items: fallbackItems };
+        }
+      } else {
+        const rest = rawItems.filter(x => x?.path && !(x?.poster || x?.rawPoster));
+        payload = { ...payload, ok: true, items: [...postered, ...rest].slice(0, 18) };
       }
     }
     if (payload && payload.ok === false && /^Unknown MovieBox API endpoint/i.test(payload.error || "")) {

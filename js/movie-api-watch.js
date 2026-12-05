@@ -13,8 +13,13 @@
     item?.poster || item?.posterUrl || item?.poster_url || item?.cover || item?.coverUrl ||
     item?.coverImage || item?.cover_image || item?.previewImage || item?.preview_image ||
     item?.bannerImage || item?.banner_image || item?.image || item?.imageUrl || item?.image_url ||
-    item?.thumbnail || item?.thumbnailUrl || item?.thumbnail_url || item?.pic || item?.img
+    item?.thumbnail || item?.thumbnailUrl || item?.thumbnail_url || item?.pic || item?.img ||
+    item?.stills?.[0]?.url || item?.rawPoster
   );
+  const rawPosterOf = item => {
+    const u = imageValue(item?.rawPoster);
+    return /^(?:https?:\/\/|\/\/|\/api\/)/i.test(String(u || "")) ? String(u) : "";
+  };
   const safeImg = u => (/^(?:https?:\/\/|\/\/|\/api\/)/i.test(String(u || "")) ? String(u) : "");
   const isWatchUpcoming = detail => {
     if (!detail || typeof detail !== "object") return false;
@@ -1501,27 +1506,90 @@
     }
   }
 
+  function extractHomePool(hd) {
+    if (!hd || typeof hd !== "object") return [];
+    const curated = hd.curated && typeof hd.curated === "object" ? hd.curated : {};
+    const mb = hd.moviebox && typeof hd.moviebox === "object" ? hd.moviebox : {};
+    const ml = hd.movielinkbd && typeof hd.movielinkbd === "object" ? hd.movielinkbd : {};
+    const fromSections = list => (Array.isArray(list) ? list : []).flatMap(s => (Array.isArray(s?.items) ? s.items : []));
+    return [
+      ...(Array.isArray(hd.recentlyUploaded) ? hd.recentlyUploaded : []),
+      ...(Array.isArray(hd.mlbdTrending) ? hd.mlbdTrending : []),
+      ...(Array.isArray(hd.mlbdLatest) ? hd.mlbdLatest : []),
+      ...(Array.isArray(hd.mlbdBangla) ? hd.mlbdBangla : []),
+      ...(Array.isArray(curated.hindiMovies) ? curated.hindiMovies : []),
+      ...(Array.isArray(curated.hindiSeries) ? curated.hindiSeries : []),
+      ...(Array.isArray(curated.indiaBangladeshTrending) ? curated.indiaBangladeshTrending : []),
+      ...(Array.isArray(curated.bengali) ? curated.bengali : []),
+      ...(Array.isArray(curated.top10) ? curated.top10 : []),
+      ...(Array.isArray(curated.latestMovies) ? curated.latestMovies : []),
+      ...(Array.isArray(curated.southIndian) ? curated.southIndian : []),
+      ...(Array.isArray(curated.kDramas) ? curated.kDramas : []),
+      ...(Array.isArray(curated.anime) ? curated.anime : []),
+      ...(Array.isArray(curated.hollywood) ? curated.hollywood : []),
+      ...(Array.isArray(hd.trending) ? hd.trending : []),
+      ...(Array.isArray(hd.banners) ? hd.banners : []),
+      ...fromSections(hd.sections),
+      ...fromSections(hd.mlbdSections),
+      ...(Array.isArray(mb.items) ? mb.items : []),
+      ...(Array.isArray(mb.trending) ? mb.trending : []),
+      ...fromSections(mb.sections),
+      ...fromSections(mb.shelves),
+      ...(Array.isArray(ml.items) ? ml.items : []),
+      ...(Array.isArray(ml.latestUploads) ? ml.latestUploads : []),
+      ...(Array.isArray(ml.bangla) ? ml.bangla : []),
+      ...(Array.isArray(ml.bollywood) ? ml.bollywood : []),
+      ...(Array.isArray(ml.south) ? ml.south : []),
+      ...fromSections(ml.sections)
+    ];
+  }
+
   async function loadRelated(detail) {
     const grid = $("#cvForYouGrid");
     if (!grid) return;
-    let items = [];
+    const currentSubj = String(detail?.subjectId || "").trim();
+    const collected = [];
+    const seenKeys = new Set();
+    const pushCandidates = list => {
+      for (const x of Array.isArray(list) ? list : []) {
+        if (!x || typeof x !== "object" || !x.path) continue;
+        if (x.path === path) continue;
+        if (currentSubj && String(x.subjectId || "") === currentSubj) continue;
+        const key = String(x.path || x.subjectId || x.title || "").trim().toLowerCase();
+        if (!key || seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        collected.push(x);
+      }
+    };
+
     try {
-      const { data: d } = await safeFetchJson(`/api/movie-api/related?subjectId=${encodeURIComponent(detail.subjectId || "")}&title=${encodeURIComponent(detail.title || "")}`);
-      items = Array.isArray(d?.items) ? d.items : [];
+      const relQs = new URLSearchParams({
+        subjectId: currentSubj,
+        title: detail?.title || "",
+        path: path || detail?.path || ""
+      });
+      const { data: d } = await safeFetchJson(`/api/movie-api/related?${relQs.toString()}`);
+      pushCandidates(d?.items);
     } catch {}
 
-    if (!items.length) {
-      try {
-        const cachedHome = JSON.parse(localStorage.getItem("cv_home_cache_v2") || "null")?.data;
-        if (cachedHome) {
-          items = [...(cachedHome?.recentlyUploaded || []), ...(cachedHome?.curated?.hindiMovies || []), ...(cachedHome?.curated?.hindiSeries || []), ...(cachedHome?.trending || [])];
-        }
-      } catch {}
+    const countPostered = () => collected.filter(x => safeImg(posterOf(x))).length;
+
+    if (countPostered() < 12) {
+      for (const cacheKey of ["cv_home_cache_v5", "cv_home_cache_v4", "cv_home_cache_v2"]) {
+        try {
+          const cachedHome = JSON.parse(localStorage.getItem(cacheKey) || "null")?.data;
+          if (cachedHome) {
+            pushCandidates(extractHomePool(cachedHome));
+          }
+        } catch {}
+        if (countPostered() >= 12) break;
+      }
     }
-    if (!items.length) {
+
+    if (countPostered() < 12) {
       try {
         const { data: hd } = await safeFetchJson("/api/movie-api/home");
-        items = [...(hd?.curated?.hindiMovies || []), ...(hd?.curated?.hindiSeries || []), ...(hd?.trending || [])];
+        pushCandidates(extractHomePool(hd));
       } catch {}
     }
 
@@ -1530,27 +1598,34 @@
       const t = Date.parse(String(raw || ""));
       return Number.isFinite(t) && t > 0 ? t : 0;
     };
-    const usable = items
-      .filter(x => x?.path && x.path !== path)
+    const posteredPool = collected.filter(x => safeImg(posterOf(x)));
+    const sourcePool = posteredPool.length ? posteredPool : collected;
+    const usable = sourcePool
       .sort((a, b) => parseTs(b) - parseTs(a) || (Number(b.views) || 0) - (Number(a.views) || 0))
       .slice(0, 12);
     if (!usable.length) {
-      grid.innerHTML = `<div class="cv-status-banner">No Hindi-dubbed recommendations available.</div>`;
+      grid.innerHTML = `<div class="cv-status-banner">No recommendations available.</div>`;
       return;
     }
 
     grid.innerHTML = usable
-      .map(x => {
-        const poster = safeImg(posterOf(x) || x?.rawPoster);
-        const rawFb = /^(?:https?:\/\/|\/\/|\/api\/)/i.test(String(x?.rawPoster || "")) ? String(x.rawPoster) : "";
-        const fbAttr = rawFb && rawFb !== poster ? ` data-fallback-src="${esc(rawFb)}"` : "";
+      .map((x, idx) => {
+        const poster = safeImg(posterOf(x));
+        const fbCandidates = [
+          rawPosterOf(x),
+          safeImg(imageValue(x?.previewImage || x?.bannerImage || x?.cover || x?.coverUrl || x?.poster))
+        ];
+        const rawFb = fbCandidates.find(u => u && u !== poster) || "";
+        const fbAttr = rawFb ? ` data-fallback-src="${esc(rawFb)}"` : "";
+        const loadAttr = idx < 6 ? `loading="eager"` : `loading="lazy"`;
+        const prioAttr = idx < 4 ? ` fetchpriority="high"` : "";
         const lang = x._hindiCatalog || x.isHindiDubbed ? "Hindi Dubbed" : String(x.language || x.typeBadge || "").split("·")[0].trim();
         const rate = x.rating && Number(x.rating) > 0 ? `★ ${esc(x.rating)}` : "";
         return `
           <a class="cv-card" href="watch.html?path=${encodeURIComponent(x.path)}&title=${encodeURIComponent(x.title || "")}">
             <div class="cv-card-thumb">
               ${poster
-                ? `<img loading="lazy" decoding="async" referrerpolicy="no-referrer" src="${esc(poster)}"${fbAttr} data-poster-img="1" alt="${esc(x.title || "")}"><div class="cv-card-fallback" hidden>${esc(x.title || "")}</div>`
+                ? `<img ${loadAttr}${prioAttr} decoding="async" referrerpolicy="no-referrer" src="${esc(poster)}"${fbAttr} data-poster-img="1" alt="${esc(x.title || "")}"><div class="cv-card-fallback" hidden>${esc(x.title || "")}</div>`
                 : `<div class="cv-card-fallback">${esc(x.title || "")}</div>`}
               <div class="cv-card-top">
                 ${lang ? `<span class="cv-card-lang">${esc(lang)}</span>` : ""}

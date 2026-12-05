@@ -812,22 +812,72 @@ export async function onRequest({ request, env, params }) {
       }, 200, paged.items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
     }
 
-    const payload = await handleMovieBoxRoute(legacy, query);
+    let payload = await handleMovieBoxRoute(legacy, query);
     if (payload && payload.ok === false && /^Unknown MovieBox API endpoint/i.test(payload.error || "")) {
       return json(payload, 404);
     }
     const needsCpFallback = Boolean(
       env?.CINEPULSE_API_KEY &&
       (
-        payload?.ok === false ||
+        !payload ||
+        payload.ok === false ||
+        (legacy === "details" && (!payload.detail || payload.detail?.hasResource === false)) ||
+        (legacy === "captions" && !(Array.isArray(payload.captions) && payload.captions.length) && !(Array.isArray(payload.subtitles) && payload.subtitles.length)) ||
+        (legacy === "related" && !(Array.isArray(payload.items) && payload.items.some(x => x?.poster || x?.rawPoster))) ||
+        (legacy === "comments" && !(Array.isArray(payload.comments) && payload.comments.length) && !(Array.isArray(payload.items) && payload.items.length)) ||
+        (legacy === "staff" && !(Array.isArray(payload.items) && payload.items.length) && !payload.staff) ||
         (legacy === "sports" && (!Array.isArray(payload?.channels) || !payload.channels.length)) ||
         (legacy === "stream" && (!Array.isArray(payload?.sources) || !payload.sources.length) && payload?.isUpcoming !== true)
       )
     );
     if (needsCpFallback) {
       const cpPayload = await tryCinePulseFallback(legacy, query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
-      if (cpPayload) {
-        return json(cpPayload, 200, "no-store");
+      if (cpPayload && cpPayload.ok !== false) {
+        if (legacy !== "related" || (Array.isArray(cpPayload.items) && cpPayload.items.some(x => x?.poster || x?.rawPoster))) {
+          if (legacy !== "related") {
+            return json(cpPayload, 200, "no-store");
+          }
+          payload = cpPayload;
+        }
+      }
+    }
+    if (legacy === "related") {
+      const reqSubjId = String(query.get("subjectId") || "").trim();
+      const reqRelPath = String(query.get("path") || "").trim();
+      const rawItems = Array.isArray(payload?.items) ? payload.items : [];
+      const postered = rawItems.filter(x => x?.path && (x?.poster || x?.rawPoster));
+      if (postered.length) {
+        const rest = rawItems.filter(x => x?.path && !(x?.poster || x?.rawPoster));
+        payload = { ...payload, ok: true, items: [...postered, ...rest].slice(0, 18) };
+      } else {
+        const [mlHomeRes, mlTrendRes] = await Promise.allSettled([
+          getMlbdHomeFeed(),
+          getMlbdCatalog({ path: "/mostwatch/7d", page: 1 })
+        ]);
+        const mlHome = mlHomeRes.status === "fulfilled" ? mlHomeRes.value : null;
+        const mlTrend = mlTrendRes.status === "fulfilled" ? mlTrendRes.value : null;
+        const pool = [
+          ...(Array.isArray(mlTrend?.items) ? mlTrend.items : []),
+          ...(Array.isArray(mlHome?.trending) ? mlHome.trending : []),
+          ...(Array.isArray(mlHome?.latest) ? mlHome.latest : []),
+          ...((Array.isArray(mlHome?.sections) ? mlHome.sections : []).flatMap(s => s?.items || []))
+        ];
+        const seenRel = new Set();
+        const mlbdRel = [];
+        for (const item of pool) {
+          if (!item?.path || !(item?.poster || item?.rawPoster)) continue;
+          if (isNigerianContent(item) || isMusicOrClipSubject(item)) continue;
+          if (reqSubjId && String(item.subjectId || "") === reqSubjId) continue;
+          if (reqRelPath && item.path === reqRelPath) continue;
+          const key = item.path || item.subjectId || item.title;
+          if (!key || seenRel.has(key)) continue;
+          seenRel.add(key);
+          mlbdRel.push(item);
+          if (mlbdRel.length >= 18) break;
+        }
+        if (mlbdRel.length) {
+          payload = { ok: true, items: mlbdRel };
+        }
       }
     }
     const statusCode = payload?.ok === false ? 502 : 200;
@@ -837,7 +887,9 @@ export async function onRequest({ request, env, params }) {
         ? (payload?.detail?.hasResource !== false ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1200" : "no-store")
         : legacy === "filter-options"
           ? "public, max-age=600, s-maxage=1800, stale-while-revalidate=3600"
-          : "public, max-age=120, s-maxage=300, stale-while-revalidate=600";
+          : (legacy === "related" && !(Array.isArray(payload?.items) && payload.items.some(x => x?.poster || x?.rawPoster)))
+            ? "no-store"
+            : "public, max-age=120, s-maxage=300, stale-while-revalidate=600";
     return json(payload, statusCode, cacheControl);
   } catch (error) {
     try {

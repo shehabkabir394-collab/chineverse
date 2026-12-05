@@ -2822,14 +2822,17 @@ export async function handleMovieBoxRoute(legacy, query) {
           : Promise.resolve(null),
         getHindiDubbedPool()
       ]);
-      const recItems = recRes.status === "fulfilled" && recRes.value?.data?.items
-        ? indexList(recRes.value.data.items).filter(x => x.isHindiDubbed || /hindi/i.test(`${x.title} ${x.language}`))
+      const recAll = recRes.status === "fulfilled" && recRes.value?.data?.items
+        ? indexList(recRes.value.data.items)
         : [];
+      const recHindi = recAll.filter(x => x.isHindiDubbed || /hindi/i.test(`${x.title} ${x.language}`));
       const hindiPool = hindiPoolRes.status === "fulfilled" ? hindiPoolRes.value : [];
-      const combined = [...recItems, ...hindiPool]
-        .filter(x => x && String(x.subjectId || "") !== String(subjectId || ""));
+      const combined = [...recHindi, ...hindiPool, ...recAll]
+        .filter(x => x && x.path && String(x.subjectId || "") !== String(subjectId || ""));
       const deduped = [...new Map(combined.map(x => [x.subjectId || x.path, x])).values()];
-      return { ok: true, items: sortByReleaseNewest(deduped).slice(0, 18) };
+      const withPoster = deduped.filter(x => x.poster || x.rawPoster);
+      const ranked = withPoster.length ? withPoster : deduped;
+      return { ok: true, items: sortByReleaseNewest(ranked).slice(0, 18) };
     }
 
     case "comments": {
