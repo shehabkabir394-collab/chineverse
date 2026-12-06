@@ -34,6 +34,7 @@ import {
   MOVIEBOX_PLAYER_REFERER,
   MOVIEBOX_REFERER,
   MOVIEBOX_UA,
+  buildSportsHlsHeaderCandidates,
   handleMovieBoxRoute,
   signMediaToken,
   sortByReleaseNewest,
@@ -747,22 +748,24 @@ app.get("/api/sports-hls/:file", async (req, res) => {
     }
   }
   try {
-    const reqHeaders = {
-      "User-Agent": MOVIEBOX_UA,
-      Referer: "https://aisports.mobi/",
-      Accept: "*/*"
-    };
-    const range = req.get("range");
-    if (range) reqHeaders.Range = range;
-
-    const upstream = await fetch(targetUrl, {
-      headers: reqHeaders,
-      redirect: "follow",
-      signal: AbortSignal.timeout(20000)
-    });
-    if (!upstream.ok && upstream.status !== 206) {
+    const range = req.get("range") || "";
+    const candidates = buildSportsHlsHeaderCandidates(targetUrl, range);
+    let upstream = null;
+    for (const reqHeaders of candidates) {
+      upstream = await fetch(targetUrl, {
+        headers: reqHeaders,
+        redirect: "follow",
+        signal: AbortSignal.timeout(20000)
+      });
+      if (upstream.ok || upstream.status === 206) break;
+      if (upstream.status !== 401 && upstream.status !== 403) break;
+      try { await upstream.body?.cancel?.(); } catch {}
+    }
+    if (!upstream || (!upstream.ok && upstream.status !== 206)) {
       if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000, onlySuccess: true })) return;
-      return res.status(upstream.status).send("Live sports stream unavailable");
+      const st = upstream?.status || 502;
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(st).send(st === 404 ? "Live sports stream is offline (match not started or ended)" : "Live sports stream unavailable");
     }
     const ct = (upstream.headers.get("content-type") || "").toLowerCase();
     const cl = Number(upstream.headers.get("content-length") || 0);

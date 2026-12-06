@@ -70,6 +70,7 @@ const CINEPULSE_ROUTES = {
   upcoming: "upcoming",
   "sports/matches": "sports/matches",
   "sports/leagues": "sports/leagues",
+  "sports-leagues": "sports/leagues",
   "bottom-tabs": "bottom-tabs",
   "app-info": "app-info",
   status: "status"
@@ -888,7 +889,8 @@ export async function onRequest(context) {
         (legacy === "related" && !(Array.isArray(payload.items) && payload.items.some(x => x?.poster || x?.rawPoster))) ||
         (legacy === "comments" && !(Array.isArray(payload.comments) && payload.comments.length) && !(Array.isArray(payload.items) && payload.items.length)) ||
         (legacy === "staff" && !(Array.isArray(payload.items) && payload.items.length) && !payload.staff) ||
-        (legacy === "sports" && (!Array.isArray(payload?.channels) || !payload.channels.length)) ||
+        ((legacy === "sports" || legacy === "sports/matches") && (!Array.isArray(payload?.channels) || !payload.channels.length)) ||
+        ((legacy === "sports/leagues" || legacy === "sports-leagues") && (!Array.isArray(payload?.leagues) || payload.leagues.length <= 1)) ||
         (legacy === "stream" && (!Array.isArray(payload?.sources) || !payload.sources.length) && payload?.isUpcoming !== true)
       )
     );
@@ -943,7 +945,9 @@ export async function onRequest(context) {
       }
     }
     const statusCode = payload?.ok === false ? 502 : 200;
-    const cacheControl = legacy === "stream"
+    const isSportsRoute = legacy === "sports" || legacy === "sports/matches";
+    const isEmptyLeagues = (legacy === "sports/leagues" || legacy === "sports-leagues") && (!Array.isArray(payload?.leagues) || payload.leagues.length <= 1);
+    const cacheControl = (legacy === "stream" || isSportsRoute || isEmptyLeagues)
       ? "no-store"
       : legacy === "details"
         ? (payload?.detail?.hasResource !== false ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1200" : "no-store")

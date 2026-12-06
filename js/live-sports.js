@@ -26,15 +26,21 @@
     return "";
   };
 
+  const HTTP_ONLY_BROKEN_TLS_HOSTS = /(?:^|\.)sportsteam368\.com$/i;
+
   const safe = u => {
     const raw = String(u || "").trim();
     if (!raw) return "";
     if (/^\/api\//i.test(raw)) return raw;
     try {
       const x = new URL(raw, location.href);
-      if (x.origin === location.origin || x.protocol === "https:") return x.href;
+      if (x.origin === location.origin || x.protocol === "https:") {
+        if (x.protocol === "https:" && HTTP_ONLY_BROKEN_TLS_HOSTS.test(x.hostname)) return "";
+        return x.href;
+      }
       if (x.protocol === "http:") {
         if (location.protocol === "http:") return x.href;
+        if (HTTP_ONLY_BROKEN_TLS_HOSTS.test(x.hostname)) return "";
         x.protocol = "https:";
         return x.href;
       }
@@ -42,6 +48,12 @@
     } catch {
       return "";
     }
+  };
+
+  const matchPhase = x => {
+    if (x?.live || x?.status === "MatchIng") return "live";
+    if (x?.status === "MatchEnded" || /^ended\b/i.test(String(x?.quality || x?.league || ""))) return "ended";
+    return "upcoming";
   };
 
   const NAME = [
@@ -231,15 +243,24 @@
       const s1 = x.team1.score !== undefined && x.team1.score !== "" ? String(x.team1.score) : "";
       const s2 = x.team2.score !== undefined && x.team2.score !== "" ? String(x.team2.score) : "";
       const scoreText = s1 !== "" && s2 !== "" ? `${s1} - ${s2}` : "VS";
-      const timeText = x.timeDesc || (x.live ? "LIVE NOW" : "Upcoming");
-      const liveBadge = x?.live
+      const phase = matchPhase(x);
+      const timeText = x.timeDesc || (phase === "live" ? "LIVE NOW" : phase === "ended" ? "Full Time" : "Upcoming");
+      const liveBadge = phase === "live"
         ? (stream ? "● LIVE STREAM" : "● LIVE SCORE")
-        : esc(x?.quality || "MATCH");
+        : phase === "ended"
+          ? "ENDED"
+          : esc(x?.quality || "SOON");
       const footerNotice = stream
-        ? ""
-        : (x?.live
+        ? (phase === "ended"
+            ? '<small class="sports-no-stream" style="color:#94a3b8">Match Ended</small>'
+            : phase === "upcoming"
+              ? '<small class="sports-no-stream" style="color:#cbd5e1">Starts at kickoff</small>'
+              : "")
+        : (phase === "live"
             ? '<small class="sports-no-stream" style="color:#94a3b8">Live Score Only</small>'
-            : '<small class="sports-no-stream">Stream not started</small>');
+            : phase === "ended"
+              ? '<small class="sports-no-stream" style="color:#94a3b8">Match Ended</small>'
+              : '<small class="sports-no-stream">Stream not started</small>');
       return (
         '<article class="sports-card sports-card-match" tabindex="0" role="button" data-index="' + i + '">' +
         '<div class="sports-match-head">' +
@@ -399,10 +420,13 @@
     const attempted = retryState.attempted instanceof Set ? retryState.attempted : new Set();
     if (url) attempted.add(url);
     renderPlaySources(item, url);
+    const phase = matchPhase(item);
     if (!url) {
-      status.textContent = item?.live
+      status.textContent = phase === "live"
         ? `${matchName} — এই মুহূর্তে লাইভ স্কোর চলছে (ভিডিও স্ট্রিম এখনো যুক্ত হয়নি)।`
-        : `${matchName} — এই ম্যাচের stream এখনো শুরু হয়নি।`;
+        : phase === "ended"
+          ? `${matchName} — ম্যাচটি শেষ হয়ে গেছে। ● LIVE লেখা চলমান ম্যাচ দেখুন।`
+          : `${matchName} — ম্যাচটি এখনো শুরু হয়নি, শুরু হলে স্ট্রিম চালু হবে।`;
       return;
     }
     const seq = ++playSeq;
@@ -457,9 +481,11 @@
           return;
         }
       }
-      status.textContent = item?.live
-        ? `${reasonLabel} — এই ম্যাচের স্ট্রিম সাময়িকভাবে অফলাইন থাকতে পারে। অন্য server বা ↻ Refresh চেষ্টা করুন।`
-        : "এই ম্যাচের লাইভ স্ট্রিম বর্তমানে চালু নেই (ম্যাচ শেষ বা শুরু হয়নি)। ● LIVE লেখা ম্যাচ দেখুন।";
+      status.textContent = phase === "live"
+        ? `${reasonLabel} — এই ম্যাচের লাইভ স্ট্রিম সাময়িকভাবে অফলাইন আছে। অন্য server বা ↻ Refresh চেষ্টা করুন।`
+        : phase === "ended"
+          ? `${matchName} — ম্যাচটি শেষ হয়ে গেছে তাই লাইভ স্ট্রিম বন্ধ রয়েছে। ● LIVE লেখা ম্যাচ দেখুন।`
+          : `${matchName} — ম্যাচটি এখনো শুরু হয়নি (${item?.timeDesc || "Scheduled"})। ম্যাচ শুরু হলে লাইভ স্ট্রিম চালু হবে।`;
     };
 
     video.onplaying = () => {

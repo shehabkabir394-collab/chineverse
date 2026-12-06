@@ -26,6 +26,18 @@ export async function onRequest(context) {
   const { request, env } = context;
   const url = new URL(request.url);
 
+  // Redirect www.moviestreambd.fun to apex domain so offline storage (IndexedDB/SW) stays on one origin
+  if (
+    url.hostname.toLowerCase() === "www.moviestreambd.fun" &&
+    (request.method === "GET" || request.method === "HEAD") &&
+    !url.pathname.startsWith("/api/")
+  ) {
+    const target = new URL(url.href);
+    target.protocol = "https:";
+    target.hostname = "moviestreambd.fun";
+    return Response.redirect(target.toString(), 301);
+  }
+
   // Apply origin and host protections to MovieBox and CinePulse proxy APIs; leave other routes untouched.
   if (!url.pathname.startsWith("/api/movie-api/") && !url.pathname.startsWith("/api/cinepulse/")) {
     return context.next();

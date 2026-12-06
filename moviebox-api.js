@@ -181,10 +181,55 @@ export const MOVIEBOX_MIRRORS = [
   "https://moviebox01.com"
 ];
 export const MOVIEBOX_SPORT_API = "https://h5-sport-api.aoneroom.com";
+export const MOVIEBOX_SPORT_MIRRORS = [
+  MOVIEBOX_SPORT_API,
+  MOVIEBOX_API,
+  "https://movie-box.co",
+  "https://moviebox.ph",
+  "https://moviebox01.com"
+];
 export const MOVIEBOX_REFERER = "https://moviebox01.com/";
 export const MOVIEBOX_PLAYER_REFERER = "https://movie-box.co/";
 export const MOVIEBOX_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+export function buildSportsHlsHeaderCandidates(targetUrl, rangeHeader = "") {
+  let host = "";
+  let origin = "";
+  try {
+    const parsed = new URL(targetUrl);
+    host = parsed.hostname.toLowerCase();
+    origin = parsed.origin;
+  } catch {}
+  const base = {
+    "User-Agent": MOVIEBOX_UA,
+    Accept: "*/*",
+    "Accept-Language": "en-US,en;q=0.9"
+  };
+  if (rangeHeader) base.Range = rangeHeader;
+
+  const profiles = [];
+  if (host.endsWith("aisports.mobi") || host.includes("aisports")) {
+    profiles.push(
+      { ...base, Referer: "https://aisports.mobi/", Origin: "https://aisports.mobi" },
+      { ...base, Referer: "https://aisports.mobi/" },
+      { ...base, Referer: MOVIEBOX_PLAYER_REFERER, Origin: MOVIEBOX_PLAYER_REFERER.slice(0, -1) }
+    );
+  } else if (host.includes("aoneroom.com") || host.includes("hakunaymatata") || host.includes("moviebox") || host.includes("movie-box")) {
+    profiles.push(
+      { ...base, Referer: MOVIEBOX_PLAYER_REFERER, Origin: MOVIEBOX_PLAYER_REFERER.slice(0, -1) },
+      { ...base, Referer: MOVIEBOX_REFERER },
+      { ...base, Referer: "https://aisports.mobi/" }
+    );
+  } else {
+    if (origin) profiles.push({ ...base, Referer: `${origin}/`, Origin: origin });
+    profiles.push(
+      { ...base, Referer: "https://aisports.mobi/", Origin: "https://aisports.mobi" },
+      { ...base }
+    );
+  }
+  return profiles;
+}
 
 const DEFAULT_TOKEN_SECRET = Array.from(
   sha256Bytes(textEncoder.encode("chineverse-media-proxy-v1")),
@@ -441,7 +486,9 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
 
   const run = (async () => {
     const isMainApi = url.startsWith(MOVIEBOX_API);
-    const hosts = isMainApi ? MOVIEBOX_MIRRORS : [null];
+    const isSportApi = !isMainApi && url.startsWith(MOVIEBOX_SPORT_API);
+    const basePrefix = isMainApi ? MOVIEBOX_API : (isSportApi ? MOVIEBOX_SPORT_API : "");
+    const hosts = isMainApi ? MOVIEBOX_MIRRORS : (isSportApi ? MOVIEBOX_SPORT_MIRRORS : [null]);
     let useBearer = Boolean(options.useBearer || /\/wefeed-h5api-bff\/subject\/search(?:$|[?#])/.test(url));
     if (useBearer) {
       await ensureMbGuestToken();
@@ -455,11 +502,11 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
         await new Promise(r => setTimeout(r, 350 + Math.floor(Math.random() * 200)));
       }
       for (const host of hosts) {
-        const targetUrl = host && isMainApi ? host + url.slice(MOVIEBOX_API.length) : url;
+        const targetUrl = host && basePrefix ? host + url.slice(basePrefix.length) : url;
         const customHeaders = { ...(options.headers || {}) };
-        if (host && host !== MOVIEBOX_API && (!customHeaders.Referer || customHeaders.Referer === MOVIEBOX_REFERER)) {
+        if (host && host !== basePrefix && (!customHeaders.Referer || customHeaders.Referer === MOVIEBOX_REFERER)) {
           customHeaders.Referer = `${host}/`;
-        } else if (host && host !== MOVIEBOX_API && customHeaders.Referer?.startsWith(MOVIEBOX_PLAYER_REFERER)) {
+        } else if (host && host !== basePrefix && customHeaders.Referer?.startsWith(MOVIEBOX_PLAYER_REFERER)) {
           customHeaders.Referer = `${host}/${customHeaders.Referer.slice(MOVIEBOX_PLAYER_REFERER.length)}`;
         }
         const reqHeaders = buildMovieBoxHeaders(customHeaders, { useBearer });
@@ -536,8 +583,17 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
             useBearer = true;
             continue;
           }
-          if (status === 429 || json?.code === 429 || status >= 500) {
+          if (status === 401 || status === 403 || status === 429 || json?.code === 429 || status >= 500) {
             continue;
+          }
+          if (isSportApi && (!ok || (json?.code !== undefined && json.code !== 0))) {
+            continue;
+          }
+          if (options.requireNonEmptyList) {
+            const listData = Array.isArray(json?.data?.list) ? json.data.list : (Array.isArray(json?.data) ? json.data : []);
+            if (!listData.length) {
+              continue;
+            }
           }
           if (ttlMs > 0 && ok && json && json.code === 0) {
             setCacheEntry(cacheKey, json, ttlMs);
@@ -2917,7 +2973,11 @@ export async function handleMovieBoxRoute(legacy, query) {
     case "sports/matches": {
       const leagueId = String(query?.get?.("leagueId") || "").trim();
       const spQs = leagueId && leagueId !== "0" ? `?leagueId=${encodeURIComponent(leagueId)}` : "";
-      const j = await mbFetch(`${MOVIEBOX_SPORT_API}/wefeed-h5api-bff/live/match-list-v5${spQs}`, {}, 25000);
+      const j = await mbFetch(
+        `${MOVIEBOX_SPORT_API}/wefeed-h5api-bff/live/match-list-v5${spQs}`,
+        { maxRounds: 1, timeoutMs: 10000, requireNonEmptyList: !spQs },
+        15000
+      );
       const list = Array.isArray(j?.data?.list) ? j.data.list : [];
       const rank = m => {
         const isLive = m.status === "MatchIng";
@@ -2976,16 +3036,29 @@ export async function handleMovieBoxRoute(legacy, query) {
           live: isLive
         };
       });
-      return { ok: true, channels, hasMore: Boolean(j?.data?.hasMore) };
+      return { ok: true, channels, matches: channels, hasMore: Boolean(j?.data?.hasMore) };
     }
 
+    case "sports-leagues":
     case "sports/leagues": {
-      const j = await mbFetch(`${MOVIEBOX_SPORT_API}/wefeed-h5api-bff/live/league-tab`, {}, 300000);
-      const rawList = Array.isArray(j?.data?.list) ? j.data.list : (Array.isArray(j?.data) ? j.data : []);
-      const leagues = rawList.map(l => ({
-        id: String(l?.id ?? "0"),
-        name: String(l?.localName || l?.name || "All").trim() || "All"
-      }));
+      let leagues = [];
+      try {
+        const j = await mbFetch(
+          `${MOVIEBOX_SPORT_API}/wefeed-h5api-bff/live/league-tab`,
+          { maxRounds: 1, timeoutMs: 10000, requireNonEmptyList: true },
+          300000
+        );
+        const rawList = Array.isArray(j?.data?.list) ? j.data.list : (Array.isArray(j?.data) ? j.data : []);
+        leagues = rawList
+          .map(l => ({
+            id: String(l?.id ?? "0"),
+            name: String(l?.localName || l?.name || "All").trim() || "All"
+          }))
+          .filter(l => l.name);
+      } catch {}
+      if (!leagues.length) {
+        leagues = [{ id: "0", name: "All" }];
+      }
       return { ok: true, leagues };
     }
 

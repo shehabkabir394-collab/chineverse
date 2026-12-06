@@ -751,7 +751,10 @@
       }
     });
     if (window.CineVerseOffline?.ready) {
-      window.CineVerseOffline.ready().then(() => refresh());
+      const readyVal = window.CineVerseOffline.ready;
+      Promise.resolve(typeof readyVal === "function" ? readyVal() : readyVal)
+        .then(() => refresh())
+        .catch(() => {});
     }
     refresh();
   }

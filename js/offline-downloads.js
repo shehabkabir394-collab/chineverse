@@ -745,15 +745,20 @@
     } catch {}
   }
 
-  function triggerBlobSave(blob, filename) {
+  function triggerBlobSave(blob, filename, revokeAfterMs = 180000) {
     const a = document.createElement("a");
     const u = URL.createObjectURL(blob);
     a.href = u;
     a.download = filename;
+    a.style.display = "none";
     document.body.appendChild(a);
     a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(u), 45000);
+    setTimeout(() => {
+      try { a.remove(); } catch {}
+    }, 100);
+    setTimeout(() => {
+      try { URL.revokeObjectURL(u); } catch {}
+    }, Math.max(45000, Number(revokeAfterMs) || 180000));
   }
 
   function triggerDirectStreamSave(url, filename) {
@@ -1058,11 +1063,20 @@
     return { count: contiguousCount, bytes: contiguousBytes };
   }
 
+  function ensureOfflineShellCached(force = false) {
+    try {
+      if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+        sendSwCommand({ type: "SW_CACHE_OFFLINE_SHELL", force: Boolean(force) }, 2500).catch(() => {});
+      }
+    } catch {}
+  }
+
   function startDownload(opts, onProgress) {
     const id = opts.id || buildId(opts.path, opts.se, opts.ep);
     if (activeJobs.has(id)) {
       return activeJobs.get(id).promise;
     }
+    ensureOfflineShellCached(false);
 
     if (
       !opts.forceInPage &&
@@ -1247,6 +1261,7 @@
         record.error = "";
         record.updatedAt = Date.now();
         await putVideoRecord(record);
+        ensureOfflineShellCached(false);
         onProgress?.({ id, downloadedBytes: record.downloadedBytes, totalBytes: record.totalBytes, speedBps: 0, status: "complete" });
         emitChange({ id, status: "complete", downloadedBytes: record.downloadedBytes, totalBytes: record.totalBytes });
         return record;
@@ -1352,25 +1367,117 @@
     }
   }
 
+  async function getSortedChunkKeys(db, id) {
+    const tx = db.transaction("chunks", "readonly");
+    const idx = tx.objectStore("chunks").index("videoId");
+    const rawKeys = await reqToPromise(idx.getAllKeys(id));
+    return (Array.isArray(rawKeys) ? rawKeys : []).sort((a, b) => {
+      const na = Number(String(a).split("::").pop()) || 0;
+      const nb = Number(String(b).split("::").pop()) || 0;
+      return na - nb;
+    });
+  }
+
+  async function streamChunksToWriter(id, writer) {
+    const db = await openDb();
+    const keys = await getSortedChunkKeys(db, id);
+    if (!keys.length) throw new Error("No video data saved yet");
+    let written = 0;
+    for (const key of keys) {
+      const tx = db.transaction("chunks", "readonly");
+      const rec = await reqToPromise(tx.objectStore("chunks").get(key));
+      if (!rec?.data) continue;
+      const bytes = new Uint8Array(rec.data);
+      if (bytes.byteLength > 0) {
+        await writer.write(bytes);
+        written += bytes.byteLength;
+      }
+    }
+    if (written <= 0) throw new Error("No video data saved yet");
+    return written;
+  }
+
+  async function materializeOpfsFile(id, mimeType = "video/mp4") {
+    if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return null;
+    let root = null;
+    let tempName = "";
+    let writable = null;
+    try {
+      root = await navigator.storage.getDirectory();
+      tempName = `cv-dl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
+      const handle = await root.getFileHandle(tempName, { create: true });
+      if (typeof handle?.createWritable !== "function") {
+        await root.removeEntry(tempName).catch(() => {});
+        return null;
+      }
+      writable = await handle.createWritable();
+      await streamChunksToWriter(id, writable);
+      await writable.close();
+      writable = null;
+      const rawFile = await handle.getFile();
+      const typedFile = rawFile.type === mimeType ? rawFile : rawFile.slice(0, rawFile.size, mimeType);
+      const cleanup = () => {
+        if (root && tempName) {
+          root.removeEntry(tempName).catch(() => {});
+        }
+      };
+      return { file: typedFile, size: rawFile.size, cleanup };
+    } catch {
+      if (writable) {
+        try { await writable.abort(); } catch {}
+      }
+      if (root && tempName) {
+        await root.removeEntry(tempName).catch(() => {});
+      }
+      return null;
+    }
+  }
+
+  async function probeSwMediaRoute(routeUrl, timeoutMs = 1600) {
+    if (typeof navigator === "undefined" || !navigator.serviceWorker?.controller) return false;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(routeUrl, { method: "HEAD", cache: "no-store", signal: ctrl.signal });
+      const cl = Number(res.headers.get("content-length") || 0);
+      const acceptRanges = String(res.headers.get("accept-ranges") || "").toLowerCase();
+      return Boolean(res.ok && cl > 0 && acceptRanges.includes("bytes"));
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function getVideoBlob(id) {
     const db = await openDb();
     const meta = await getDownload(id);
     if (!meta) throw new Error("Offline video not found");
-    const tx = db.transaction("chunks", "readonly");
-    const idx = tx.objectStore("chunks").index("videoId");
-    const records = await reqToPromise(idx.getAll(id));
-    const sorted = (Array.isArray(records) ? records : []).sort((a, b) => a.index - b.index);
-    if (!sorted.length) throw new Error("No video data saved yet");
-    const blob = new Blob(
-      sorted.map(r => r.data),
-      { type: meta.mimeType || "video/mp4" }
-    );
+    const keys = await getSortedChunkKeys(db, id);
+    if (!keys.length) throw new Error("No video data saved yet");
+    const parts = [];
+    for (const key of keys) {
+      const tx = db.transaction("chunks", "readonly");
+      const rec = await reqToPromise(tx.objectStore("chunks").get(key));
+      if (rec?.data && rec.data.byteLength > 0) {
+        parts.push(new Blob([rec.data], { type: meta.mimeType || "video/mp4" }));
+      }
+    }
+    if (!parts.length) throw new Error("No video data saved yet");
+    const blob = new Blob(parts, { type: meta.mimeType || "video/mp4" });
     return { meta, blob };
   }
 
   async function getPlayableMedia(id) {
-    const { meta, blob } = await getVideoBlob(id);
-    const videoUrl = URL.createObjectURL(blob);
+    const db = await openDb();
+    const meta = await getDownload(id);
+    if (!meta) throw new Error("Offline video not found");
+    const keys = await getSortedChunkKeys(db, id);
+    if (!keys.length) throw new Error("No video data saved yet");
+
+    const mime = meta.mimeType || "video/mp4";
+    const createdBlobUrls = [];
+    const opfsCleanups = [];
     const subUrls = [];
     const subtitles = (Array.isArray(meta.subtitles) ? meta.subtitles : []).map(s => {
       const subUrl = URL.createObjectURL(new Blob([String(s.vttText || "WEBVTT\n\n")], { type: "text/vtt" }));
@@ -1381,41 +1488,132 @@
         url: subUrl
       };
     });
+
+    const createBlobFallback = async () => {
+      const estimatedBytes = Number(meta.committedBytes || meta.downloadedBytes || meta.totalBytes || 0);
+      if (estimatedBytes >= 96 * 1024 * 1024) {
+        const opfs = await materializeOpfsFile(id, mime);
+        if (opfs?.file) {
+          const u = URL.createObjectURL(opfs.file);
+          createdBlobUrls.push(u);
+          opfsCleanups.push(opfs.cleanup);
+          return u;
+        }
+      }
+      const { blob } = await getVideoBlob(id);
+      const u = URL.createObjectURL(blob);
+      createdBlobUrls.push(u);
+      return u;
+    };
+
+    const swStreamUrl = `/sw-offline-stream/${encodeURIComponent(id)}`;
+    let videoUrl = "";
+    let mode = "blob";
+
+    // Prefer zero-RAM Service Worker Range stream when active & verified (prevents OOM on mobile)
+    if (await probeSwMediaRoute(swStreamUrl)) {
+      videoUrl = swStreamUrl;
+      mode = "sw-stream";
+    } else {
+      videoUrl = await createBlobFallback();
+      mode = opfsCleanups.length ? "opfs-file" : "blob";
+    }
+
     return {
       meta,
       videoUrl,
+      mode,
       posterUrl: meta.posterDataUrl || "",
       subtitles,
+      createBlobFallback,
       revoke: () => {
-        try { URL.revokeObjectURL(videoUrl); } catch {}
+        for (const u of createdBlobUrls) {
+          try { URL.revokeObjectURL(u); } catch {}
+        }
+        createdBlobUrls.length = 0;
+        for (const fn of opfsCleanups) {
+          try { fn(); } catch {}
+        }
+        opfsCleanups.length = 0;
         for (const u of subUrls) {
           try { URL.revokeObjectURL(u); } catch {}
         }
+        subUrls.length = 0;
       }
     };
+  }
+
+  async function clearPendingExportFlag(id, meta) {
+    try {
+      if (meta && meta.pendingDeviceExport) {
+        await putVideoRecord({ ...meta, pendingDeviceExport: false, updatedAt: Date.now() }).catch(() => {});
+      }
+      if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+        sendSwCommand({ type: "SW_DL_CLEAR_EXPORT_FLAG", id }, 800).catch(() => {});
+      }
+    } catch {}
   }
 
   async function exportToDevice(id) {
     const meta = await getDownload(id);
     if (!meta) throw new Error("Offline video not found");
-    const clean = String(meta.title || "MovieStreamBD").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim();
-    const ep = meta.episodeLabel ? ` - ${meta.episodeLabel}` : "";
+    const db = await openDb();
+    const keys = await getSortedChunkKeys(db, id);
+    if (!keys.length) throw new Error("No video data saved yet");
+
+    const clean = String(meta.title || "MovieStreamBD")
+      .replace(/[\\/:*?"<>|\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120) || "MovieStreamBD-Video";
+    const ep = meta.episodeLabel ? ` - ${String(meta.episodeLabel).replace(/[\\/:*?"<>|\r\n]+/g, " ").trim()}` : "";
     const filename = `${clean}${ep} - ${meta.quality || "HD"}.mp4`;
+    const mime = meta.mimeType || "video/mp4";
+    const estBytes = Number(meta.committedBytes || meta.downloadedBytes || meta.totalBytes || 0);
 
-    if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
-      const exportUrl = `/sw-download-export/${encodeURIComponent(id)}?filename=${encodeURIComponent(filename)}`;
+    // 1. Desktop File System Access picker (zero RAM, 100% offline, any size)
+    const pickerWriter = await tryOpenDirectDiskWriter(filename);
+    if (pickerWriter) {
+      try {
+        await streamChunksToWriter(id, pickerWriter);
+        await pickerWriter.close();
+        await clearPendingExportFlag(id, meta);
+        return filename;
+      } catch (err) {
+        try { await pickerWriter.abort(); } catch {}
+        throw err;
+      }
+    }
+
+    // 2. OPFS disk-backed File + blob: download (zero RAM, works 100% offline even when Android DownloadManager bypasses SW!)
+    const opfs = await materializeOpfsFile(id, mime);
+    if (opfs?.file && opfs.size > 0) {
+      triggerBlobSave(opfs.file, filename, 300000);
+      setTimeout(() => opfs.cleanup(), 10 * 60 * 1000);
+      await clearPendingExportFlag(id, meta);
+      return filename;
+    }
+
+    // 3. Direct Blob save for small/medium files when OPFS createWritable is unavailable (e.g. iOS Safari)
+    if (estBytes > 0 && estBytes <= 380 * 1024 * 1024) {
+      const { blob } = await getVideoBlob(id);
+      triggerBlobSave(blob, filename, 240000);
+      await clearPendingExportFlag(id, meta);
+      return filename;
+    }
+
+    // 4. Verified SW attachment stream fallback for very large files when OPFS is unavailable
+    const exportUrl = `/sw-download-export/${encodeURIComponent(id)}?filename=${encodeURIComponent(filename)}`;
+    if (await probeSwMediaRoute(exportUrl)) {
       triggerDirectStreamSave(exportUrl, filename);
+      await clearPendingExportFlag(id, meta);
       return filename;
     }
 
+    // 5. Final fallback: Blob assembly from IDB chunks
     const { blob } = await getVideoBlob(id);
-    const writer = await tryOpenDirectDiskWriter(filename);
-    if (writer) {
-      await writer.write(blob);
-      await writer.close();
-      return filename;
-    }
-    triggerBlobSave(blob, filename);
+    triggerBlobSave(blob, filename, 240000);
+    await clearPendingExportFlag(id, meta);
     return filename;
   }
 
@@ -1445,6 +1643,9 @@
       try { active.abortController.abort(); } catch {}
       activeJobs.delete(id);
     }
+    swActiveIds.clear();
+    swQueuedIds.clear();
+    await sendSwCommand({ type: "SW_DL_CLEAR_ALL" }, 1200).catch(() => {});
     try {
       const db = await openDb();
       const tx = db.transaction(["videos", "chunks"], "readwrite");

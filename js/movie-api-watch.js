@@ -131,6 +131,7 @@
     const barFill = $("#cvOfflineBarFill");
     const pauseBtn = $("#cvOfflinePauseBtn");
     const playLink = $("#cvOfflinePlayLink");
+    const barExportBtn = $("#cvOfflineBarExportBtn");
     const rmBtn = $("#cvOfflineRemoveBtn");
     if (!btn || !window.CineVerseOffline || offlineId) return;
 
@@ -168,6 +169,7 @@
         playLink.hidden = false;
         playLink.href = `watch.html?offline=${encodeURIComponent(rec.id)}`;
       }
+      if (barExportBtn) barExportBtn.hidden = false;
       if (rmBtn) rmBtn.hidden = false;
     } else if (rec.status === "downloading" || window.CineVerseOffline.isActive(id)) {
       btn.classList.add("active");
@@ -183,6 +185,7 @@
         pauseBtn.textContent = "Pause";
       }
       if (playLink) playLink.hidden = true;
+      if (barExportBtn) barExportBtn.hidden = true;
       if (rmBtn) rmBtn.hidden = false;
     } else {
       btn.classList.remove("active");
@@ -200,6 +203,7 @@
         pauseBtn.textContent = "Resume";
       }
       if (playLink) playLink.hidden = true;
+      if (barExportBtn) barExportBtn.hidden = true;
       if (rmBtn) rmBtn.hidden = false;
     }
   }
@@ -1768,21 +1772,69 @@
       `;
 
       const video = $("#movieWatchVideo");
-      if (video && window.CineVersePlayer) {
+      const statusLine = $("#cvStreamStatusText");
+      const mountOfflineSource = sourceUrl => {
+        if (!video) return;
         video.hidden = false;
         video.muted = false;
         video.defaultMuted = false;
-        playerApi = window.CineVersePlayer.mount({
-          video,
-          sources: [{ url: media.videoUrl, quality: meta.quality || "HD", mime: meta.mimeType || "video/mp4" }],
-          subtitles: media.subtitles || [],
-          storageKey: `cv-off-${meta.id || offlineId}`,
-          title: meta.title || "Offline Video",
-          backUrl: "saved.html?tab=offline",
-          onOpenSettings: openSettingsModal,
-          onStateChange: syncPlayerUiState
+        if (window.CineVersePlayer) {
+          if (playerApi?.destroy) {
+            try { playerApi.destroy(); } catch {}
+          }
+          playerApi = window.CineVersePlayer.mount({
+            video,
+            sources: [{ url: sourceUrl, quality: meta.quality || "HD", mime: meta.mimeType || "video/mp4" }],
+            subtitles: media.subtitles || [],
+            storageKey: `cv-off-${meta.id || offlineId}`,
+            title: meta.title || "Offline Video",
+            backUrl: "saved.html?tab=offline",
+            onOpenSettings: openSettingsModal,
+            onStateChange: syncPlayerUiState
+          });
+          syncPlayerUiState();
+        } else {
+          video.controls = true;
+          video.src = sourceUrl;
+          for (const sub of media.subtitles || []) {
+            const tr = document.createElement("track");
+            tr.kind = "subtitles";
+            tr.label = sub.label || "Subtitle";
+            tr.srclang = sub.language || "und";
+            tr.src = sub.url;
+            video.appendChild(tr);
+          }
+          video.load();
+        }
+      };
+
+      if (video) {
+        let switchedToBlobFallback = false;
+        video.addEventListener("error", async () => {
+          if (switchedToBlobFallback || media.mode !== "sw-stream" || typeof media.createBlobFallback !== "function") {
+            return;
+          }
+          switchedToBlobFallback = true;
+          if (statusLine) statusLine.textContent = "Switching offline playback engine…";
+          try {
+            const fallbackUrl = await media.createBlobFallback();
+            if (!fallbackUrl) return;
+            const resumeTime = Number(video.currentTime || 0);
+            mountOfflineSource(fallbackUrl);
+            if (resumeTime > 1) {
+              video.addEventListener("loadedmetadata", () => {
+                try { video.currentTime = resumeTime; } catch {}
+              }, { once: true });
+            }
+            if (statusLine) statusLine.textContent = "Playing from in-app offline storage · Works without internet";
+          } catch (fbErr) {
+            if (statusLine) {
+              statusLine.style.color = "#fca5a5";
+              statusLine.textContent = fbErr?.message || "Offline playback failed — try Save MP4 to Device.";
+            }
+          }
         });
-        syncPlayerUiState();
+        mountOfflineSource(media.videoUrl);
       }
 
       $("#cvWatchTopSettings")?.addEventListener("click", openSettingsModal);
@@ -2111,9 +2163,10 @@
                   <div id="cvOfflineBarText" style="color:#e2e8f0;margin-bottom:5px">Preparing offline download…</div>
                   <div style="height:6px;border-radius:999px;background:rgba(255,255,255,.12);overflow:hidden"><i id="cvOfflineBarFill" style="display:block;width:0%;height:100%;background:linear-gradient(90deg,#fb7185,#ef4444);transition:width .2s"></i></div>
                 </div>
-                <div style="display:flex;gap:8px;align-items:center">
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                   <button type="button" id="cvOfflinePauseBtn" class="cv-util-pill" style="padding:6px 12px">Pause</button>
                   <a id="cvOfflinePlayLink" class="cv-util-pill" href="saved.html?tab=offline" hidden style="padding:6px 12px;border-color:rgba(74,222,128,.45);color:#86efac">▶ Play Offline</a>
+                  <button type="button" id="cvOfflineBarExportBtn" class="cv-util-pill" style="padding:6px 12px" hidden>⬇ Save MP4</button>
                   <button type="button" id="cvOfflineRemoveBtn" class="cv-util-pill" style="padding:6px 12px" hidden>Delete</button>
                 </div>
               </div>
@@ -2198,6 +2251,17 @@
       $("#cvWatchReportBtn")?.addEventListener("click", openBrokenLinkReportModal);
       $("#cvUtilOfflineSave")?.addEventListener("click", triggerWatchOfflineAction);
       $("#cvOfflinePauseBtn")?.addEventListener("click", triggerWatchOfflineAction);
+      $("#cvOfflineBarExportBtn")?.addEventListener("click", async () => {
+        const id = currentOfflineKey();
+        if (!id || !window.CineVerseOffline) return;
+        try {
+          showToast("Preparing MP4 file…");
+          const fname = await window.CineVerseOffline.exportToDevice(id);
+          showToast(`Saved: ${fname}`);
+        } catch (err) {
+          if (err?.name !== "AbortError") showToast(err?.message || "Export failed");
+        }
+      });
       $("#cvOfflineRemoveBtn")?.addEventListener("click", async () => {
         const id = currentOfflineKey();
         if (!id || !window.CineVerseOffline) return;

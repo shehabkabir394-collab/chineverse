@@ -16,6 +16,7 @@ const CHANNEL_NAME = "cv-downloads-v1";
 const activeJobs = new Map(); // id -> { abortController, promise, startedAt }
 const queuedJobs = new Map(); // id -> jobPayload
 const liveProgress = new Map(); // id -> { id, status, downloadedBytes, totalBytes, speedBps, updatedAt, mode }
+const chunkSpanCache = new Map(); // id -> { totalBytes, spans: [{ key, start, end, size }] }
 let queueRunning = false;
 let dbPromise = null;
 let bc = null;
@@ -75,44 +76,118 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261205-5";
-const API_CACHE = "moviestreambd-api-v20261205-2";
-const PRECACHE_URLS = [
-  "/",
-  "/index.html",
-  "/sports.html",
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-1";
+const API_CACHE = "moviestreambd-api-v20261206-1";
+
+const OFFLINE_CRITICAL_URLS = [
+  "/saved.html",
   "/watch.html",
   "/manifest.webmanifest",
   "/favicon.svg",
+  "/css/watch-enhancements.css?v=20261126-fix-2",
   "/css/cineverse-app-redesign.css?v=20261128-speed-1",
-  "/css/live-sports.css?v=20261205-fix-1",
   "/css/movie-api-account.css?v=20261125-ui-3",
   "/css/liquid-glass-theme.css?v=20261201-app-1",
-  "/js/movie-api-home.js?v=20261205-speed-2",
-  "/js/live-sports.js?v=20261205-fix-1",
-  "/js/movie-api-watch.js?v=20261205-speed-1",
+  "/js/player.js?v=20261205-fix-3",
+  "/js/offline-downloads.js?v=20261206-offline-1",
+  "/js/saved.js?v=20261128-speed-1",
+  "/js/movie-api-watch.js?v=20261206-offline-1",
   "/js/movie-api-discovery.js?v=20261130-cp-2",
-  "/js/movie-api-account.js?v=20261201-app-2"
+  "/js/movie-api-account.js?v=20261206-sw-1"
 ];
 
-async function precacheAppShell() {
+const PRECACHE_URLS = [
+  "/",
+  "/index.html",
+  ...OFFLINE_CRITICAL_URLS,
+  "/download.html",
+  "/sports.html",
+  "/catalog.html",
+  "/css/live-sports.css?v=20261205-fix-1",
+  "/js/movie-api-home.js?v=20261205-sports-3",
+  "/js/movie-api-download.js?v=20261205-gw-1",
+  "/js/live-sports.js?v=20261206-sports-1"
+];
+
+function getHtmlPathAliases(pathname) {
+  const clean = String(pathname || "/").replace(/\/{2,}/g, "/");
+  if (clean === "/" || clean === "/index.html" || clean === "/index") {
+    return ["/", "/index.html"];
+  }
+  const set = new Set([clean]);
+  if (/\.html?$/i.test(clean)) {
+    const bare = clean.replace(/\.html?$/i, "") || "/";
+    set.add(bare);
+  } else if (/^\/[a-z0-9_-]+$/i.test(clean)) {
+    set.add(`${clean}.html`);
+  }
+  return [...set];
+}
+
+async function storeCacheEntryWithAliases(cache, requestUrlStr, res) {
+  if (!res || !res.ok) return false;
+  let finalUrl = null;
   try {
-    await new Promise(resolve => setTimeout(resolve, 1200));
+    finalUrl = res.url ? new URL(res.url) : new URL(requestUrlStr, self.location.origin);
+    if (finalUrl.origin !== self.location.origin) return false;
+  } catch {
+    return false;
+  }
+  const reqUrl = new URL(requestUrlStr, self.location.origin);
+  const ct = String(res.headers.get("content-type") || "").toLowerCase();
+  const bodyBuf = res.redirected ? await res.clone().arrayBuffer() : null;
+  const makeCleanRes = () => {
+    if (!res.redirected) return res.clone();
+    const hdrs = new Headers(res.headers);
+    hdrs.delete("content-encoding");
+    return new Response(bodyBuf, {
+      status: res.status || 200,
+      statusText: res.statusText || "OK",
+      headers: hdrs
+    });
+  };
+  if (ct.includes("text/html")) {
+    const keys = new Set([
+      ...getHtmlPathAliases(reqUrl.pathname),
+      ...getHtmlPathAliases(finalUrl.pathname)
+    ]);
+    await Promise.allSettled([...keys].map(k => cache.put(k, makeCleanRes())));
+    return true;
+  }
+  await Promise.allSettled([
+    cache.put(requestUrlStr, makeCleanRes()),
+    cache.put(reqUrl.pathname, makeCleanRes())
+  ]);
+  return true;
+}
+
+async function precacheUrlList(urls, { delayMs = 0, skipIfCached = false } = {}) {
+  try {
+    if (delayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
     const cache = await caches.open(APP_SHELL_CACHE);
-    for (let i = 0; i < PRECACHE_URLS.length; i += 2) {
-      const batch = PRECACHE_URLS.slice(i, i + 2);
+    const unique = [...new Set(urls)];
+    for (let i = 0; i < unique.length; i += 3) {
+      const batch = unique.slice(i, i + 3);
       await Promise.allSettled(
         batch.map(async url => {
           try {
-            const res = await fetch(url, { cache: "default" });
-            if (res && res.ok && !res.redirected && new URL(res.url).origin === self.location.origin) {
-              await cache.put(url, res);
+            if (skipIfCached) {
+              const hit = await cache.match(url);
+              if (hit) return;
             }
+            const res = await fetch(url, { cache: "default", redirect: "follow", credentials: "same-origin" });
+            await storeCacheEntryWithAliases(cache, url, res);
           } catch {}
         })
       );
     }
   } catch {}
+}
+
+async function precacheAppShell() {
+  await precacheUrlList(PRECACHE_URLS, { delayMs: 250 });
 }
 
 async function cleanupOldAppCaches() {
@@ -260,6 +335,7 @@ async function putVideoRecord(rec) {
 }
 
 async function putChunkAndUpdateRecord(videoId, index, uint8, record) {
+  chunkSpanCache.delete(videoId);
   const db = await openDb();
   const tx = db.transaction(["chunks", "videos"], "readwrite");
   tx.objectStore("chunks").put({
@@ -280,6 +356,7 @@ async function putChunkRecord(videoId, index, uint8) {
 }
 
 async function deleteDownloadRecord(id) {
+  chunkSpanCache.delete(id);
   const active = activeJobs.get(id);
   if (active) {
     try { active.abortController.abort(); } catch {}
@@ -1304,6 +1381,7 @@ self.addEventListener("backgroundfetchsuccess", event => {
         if (!response || !response.ok) throw new Error(`HTTP ${response?.status || 502}`);
 
         const db = await openDb();
+        chunkSpanCache.delete(id);
         // Replace partial chunks cleanly with full verified BackgroundFetch stream in 4 MiB chunks
         const clearTx = db.transaction("chunks", "readwrite");
         const idx = clearTx.objectStore("chunks").index("videoId");
@@ -1441,9 +1519,67 @@ self.addEventListener("notificationclick", event => {
   );
 });
 
-// Zero-RAM Range-aware streaming export from IndexedDB chunks straight to Device Downloads folder
-async function buildSwExportResponse(request, requestUrl) {
-  const rawId = requestUrl.pathname.slice("/sw-download-export/".length);
+async function getChunkSpansForVideo(db, id, expectedChunkCount = 0, expectedBytes = 0) {
+  const cached = chunkSpanCache.get(id);
+  if (
+    cached &&
+    cached.spans.length > 0 &&
+    (!expectedChunkCount || cached.spans.length === expectedChunkCount) &&
+    (!expectedBytes || cached.totalBytes === expectedBytes)
+  ) {
+    return cached;
+  }
+
+  const rawEntries = await new Promise((resolve, reject) => {
+    const out = [];
+    const tx = db.transaction("chunks", "readonly");
+    const idx = tx.objectStore("chunks").index("videoId");
+    const cursorReq = idx.openCursor(id);
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor) {
+        resolve(out);
+        return;
+      }
+      const val = cursor.value;
+      const key = val?.key ?? cursor.primaryKey;
+      const numIdx = Number.isFinite(Number(val?.index))
+        ? Number(val.index)
+        : (Number(String(key).split("::").pop()) || 0);
+      const sz = Number(val?.size || val?.data?.byteLength || 0);
+      if (sz > 0) out.push({ key, index: numIdx, size: sz });
+      cursor.continue();
+    };
+    cursorReq.onerror = () => reject(cursorReq.error || new Error("Failed to scan offline chunks"));
+  });
+
+  rawEntries.sort((a, b) => a.index - b.index);
+  let cursorOffset = 0;
+  const spans = [];
+  for (const item of rawEntries) {
+    spans.push({
+      key: item.key,
+      start: cursorOffset,
+      end: cursorOffset + item.size - 1,
+      size: item.size
+    });
+    cursorOffset += item.size;
+  }
+  const result = { totalBytes: cursorOffset, spans };
+  if (spans.length > 0) {
+    if (chunkSpanCache.size >= 40) {
+      const oldest = chunkSpanCache.keys().next().value;
+      if (oldest !== undefined) chunkSpanCache.delete(oldest);
+    }
+    chunkSpanCache.set(id, result);
+  }
+  return result;
+}
+
+// Zero-RAM Range-aware streaming playback & export directly from IndexedDB chunks (supports GET + HEAD)
+async function buildSwIndexedDbMediaResponse(request, requestUrl, { inline = false } = {}) {
+  const prefix = inline ? "/sw-offline-stream/" : "/sw-download-export/";
+  const rawId = requestUrl.pathname.slice(prefix.length);
   let id = "";
   try { id = decodeURIComponent(rawId); } catch { id = rawId; }
   if (!id) return new Response("Invalid download ID", { status: 400 });
@@ -1452,15 +1588,16 @@ async function buildSwExportResponse(request, requestUrl) {
   const meta = await getVideoRecord(id);
   if (!meta) return new Response("Offline video not found", { status: 404 });
 
-  const keysTx = db.transaction("chunks", "readonly");
-  const idx = keysTx.objectStore("chunks").index("videoId");
-  const rawKeys = await reqToPromise(idx.getAllKeys(id));
-  const sortedKeys = (Array.isArray(rawKeys) ? rawKeys : []).sort((a, b) => {
-    const na = Number(String(a).split("::").pop()) || 0;
-    const nb = Number(String(b).split("::").pop()) || 0;
-    return na - nb;
-  });
-  if (!sortedKeys.length) return new Response("No video data saved", { status: 404 });
+  const isComplete = meta.status === "complete";
+  const { totalBytes, spans: chunkSpans } = await getChunkSpansForVideo(
+    db,
+    id,
+    isComplete ? Number(meta.chunkCount || 0) : 0,
+    isComplete ? Number(meta.committedBytes || meta.downloadedBytes || 0) : 0
+  );
+  if (!chunkSpans.length || totalBytes <= 0) {
+    return new Response("No video data saved", { status: 404 });
+  }
 
   const qFilename = requestUrl.searchParams.get("filename") || meta.exportFilename || "";
   const cleanTitle = String(qFilename || `${meta.title || "MovieStreamBD"}${meta.episodeLabel ? ` - ${meta.episodeLabel}` : ""} - ${meta.quality || "HD"}.mp4`)
@@ -1472,29 +1609,10 @@ async function buildSwExportResponse(request, requestUrl) {
   const asciiFallback = finalName.replace(/[^\x20-\x7E]/g, "_").replace(/"/g, "");
 
   const rangeHeader = request?.headers?.get("range") || "";
-  const chunkSpans = [];
-  let totalBytes = 0;
-
-  if (rangeHeader || !Number(meta.committedBytes || meta.downloadedBytes)) {
-    let cursorOffset = 0;
-    for (const key of sortedKeys) {
-      const tx = db.transaction("chunks", "readonly");
-      const rec = await reqToPromise(tx.objectStore("chunks").get(key));
-      const sz = Number(rec?.size || rec?.data?.byteLength || 0);
-      if (sz > 0) {
-        chunkSpans.push({ key, start: cursorOffset, end: cursorOffset + sz - 1, size: sz });
-        cursorOffset += sz;
-      }
-    }
-    totalBytes = cursorOffset;
-  } else {
-    totalBytes = Number(meta.committedBytes || meta.downloadedBytes || meta.totalBytes || 0);
-  }
-
   let status = 200;
   let startByte = 0;
-  let endByte = Math.max(0, totalBytes - 1);
-  let sliceKeys = sortedKeys;
+  let endByte = totalBytes - 1;
+  let sliceSpans = chunkSpans;
   let startKeyOffset = 0;
 
   if (rangeHeader) {
@@ -1505,10 +1623,10 @@ async function buildSwExportResponse(request, requestUrl) {
     if (m[1] === "") {
       const suffixLen = Number(m[2]);
       startByte = Math.max(0, totalBytes - suffixLen);
-      endByte = Math.max(0, totalBytes - 1);
+      endByte = totalBytes - 1;
     } else {
       startByte = Number(m[1]);
-      endByte = m[2] !== "" ? Math.min(totalBytes - 1, Number(m[2])) : Math.max(0, totalBytes - 1);
+      endByte = m[2] !== "" ? Math.min(totalBytes - 1, Number(m[2])) : totalBytes - 1;
     }
     if (!Number.isFinite(startByte) || !Number.isFinite(endByte) || startByte >= totalBytes || startByte > endByte) {
       return new Response("Range Not Satisfiable", { status: 416, headers: { "Content-Range": `bytes */${totalBytes}` } });
@@ -1520,24 +1638,41 @@ async function buildSwExportResponse(request, requestUrl) {
       if (sp.start > endByte) break;
       filtered.push(sp);
     }
-    sliceKeys = filtered;
+    sliceSpans = filtered;
     startKeyOffset = filtered.length ? Math.max(0, startByte - filtered[0].start) : 0;
   }
 
-  const contentLength = totalBytes > 0 ? (endByte - startByte + 1) : 0;
+  const contentLength = endByte - startByte + 1;
+  const headers = {
+    "Content-Type": meta.mimeType || "video/mp4",
+    "Content-Disposition": inline
+      ? `inline; filename="${asciiFallback}"`
+      : `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(finalName)}`,
+    "Accept-Ranges": "bytes",
+    "Content-Length": String(contentLength),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  };
+  if (status === 206) {
+    headers["Content-Range"] = `bytes ${startByte}-${endByte}/${totalBytes}`;
+  }
+
+  if (request.method === "HEAD") {
+    return new Response(null, { status, headers });
+  }
+
   let cursorPos = 0;
   let remaining = contentLength;
 
   const stream = new ReadableStream({
     async pull(controller) {
-      while (cursorPos < sliceKeys.length && remaining > 0) {
-        const entry = sliceKeys[cursorPos];
+      while (cursorPos < sliceSpans.length && remaining > 0) {
+        const entry = sliceSpans[cursorPos];
         const isFirst = cursorPos === 0;
         cursorPos++;
-        const key = typeof entry === "string" ? entry : entry.key;
         try {
           const tx = db.transaction("chunks", "readonly");
-          const rec = await reqToPromise(tx.objectStore("chunks").get(key));
+          const rec = await reqToPromise(tx.objectStore("chunks").get(entry.key));
           if (!rec?.data) continue;
           let view = new Uint8Array(rec.data);
           if (status === 206 && isFirst && startKeyOffset > 0) {
@@ -1560,24 +1695,18 @@ async function buildSwExportResponse(request, requestUrl) {
     }
   });
 
-  const headers = {
-    "Content-Type": meta.mimeType || "video/mp4",
-    "Content-Disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(finalName)}`,
-    "Accept-Ranges": "bytes",
-    "Cache-Control": "no-store"
-  };
-  if (contentLength > 0) headers["Content-Length"] = String(contentLength);
-  if (status === 206) headers["Content-Range"] = `bytes ${startByte}-${endByte}/${totalBytes}`;
   return new Response(stream, { status, headers });
 }
 
 function unwrapRedirectedResponse(res) {
   if (!res || !res.redirected) return res;
   try {
+    const hdrs = new Headers(res.headers);
+    hdrs.delete("content-encoding");
     return new Response(res.body, {
       status: res.status || 200,
       statusText: res.statusText || "OK",
-      headers: new Headers(res.headers)
+      headers: hdrs
     });
   } catch {
     return res;
@@ -1605,61 +1734,106 @@ async function fetchWithTimeout(request, ms = 5000) {
   }
 }
 
+function buildOfflineRetryHtml(reqUrl) {
+  const safeHref = String(reqUrl?.href || "/").replace(/[<>"'&]/g, "");
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#050711">
+  <title>Slow Network / Offline — MovieStream BD</title>
+  <style>
+    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#050711;color:#f1f5f9;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:20px}
+    .card{max-width:420px;width:100%;padding:26px 22px;border-radius:18px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);text-align:center}
+    h1{margin:0 0 10px;font-size:20px;color:#fff}
+    p{margin:0 0 18px;font-size:14px;line-height:1.55;color:#cbd5e1}
+    .row{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
+    a,button{appearance:none;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#fff;padding:11px 16px;border-radius:12px;font-size:14px;font-weight:700;text-decoration:none;cursor:pointer}
+    .primary{background:linear-gradient(135deg,#fb7185,#ef4444);border-color:rgba(252,165,165,.45)}
+    .offline{border-color:rgba(74,222,128,.45);color:#86efac}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Connection slow or offline</h1>
+    <p>ইন্টারনেট স্লো বা বন্ধ থাকায় পেজটি লোড হয়নি। Retry দিন অথবা সেভ করা Offline Videos দেখুন।</p>
+    <div class="row">
+      <button type="button" class="primary" onclick="location.reload()">↻ Retry</button>
+      <a class="offline" href="/saved.html?tab=offline">📥 Offline Videos</a>
+      <a href="/">🏠 Home</a>
+    </div>
+    <p style="margin-top:14px;font-size:11px;color:#64748b;word-break:break-all">${safeHref}</p>
+  </div>
+</body>
+</html>`;
+}
+
+async function matchCachedHtmlAliases(cache, request, pathname) {
+  const aliases = getHtmlPathAliases(pathname);
+  for (const key of aliases) {
+    const hit = await cache.match(key, { ignoreSearch: true });
+    if (hit) return hit;
+  }
+  const direct = await cache.match(request, { ignoreSearch: true });
+  return direct || null;
+}
+
 async function handleAppShellNavigation(event, request, reqUrl) {
   const cache = await caches.open(APP_SHELL_CACHE);
-  const pathKey = reqUrl.pathname === "/" ? "/index.html" : reqUrl.pathname;
-  const storeHtml = netRes => {
-    if (!netRes || !netRes.ok || netRes.redirected) return;
-    const ct = String(netRes.headers.get("content-type") || "").toLowerCase();
-    if (!ct.includes("text/html")) return;
-    cache.put(pathKey, netRes.clone()).catch(() => {});
-    if (reqUrl.pathname === "/") {
-      cache.put("/", netRes.clone()).catch(() => {});
-    }
+  const isHomeRoute = reqUrl.pathname === "/" || reqUrl.pathname === "/index.html" || reqUrl.pathname === "/index";
+  const storeHtml = async netRes => {
+    try {
+      await storeCacheEntryWithAliases(cache, reqUrl.pathname, netRes);
+    } catch {}
   };
   const refreshInBg = () =>
-    fetchWithTimeout(request, 6000)
-      .then(netRes => {
-        storeHtml(netRes);
+    fetchWithTimeout(new Request(reqUrl.pathname, { cache: "no-cache", redirect: "follow", credentials: "same-origin" }), 10000)
+      .then(async netRes => {
+        if (netRes && netRes.ok) await storeHtml(netRes);
         return netRes;
       })
       .catch(() => null);
 
   if (request.cache !== "reload") {
-    const cached =
-      (await cache.match(request, { ignoreSearch: true })) ||
-      (await cache.match(pathKey, { ignoreSearch: true }));
+    const cached = await matchCachedHtmlAliases(cache, request, reqUrl.pathname);
     if (cached) {
-      if (event && typeof event.waitUntil === "function") {
-        event.waitUntil(refreshInBg());
-      } else {
-        refreshInBg();
+      if (self.navigator?.onLine !== false) {
+        if (event && typeof event.waitUntil === "function") {
+          event.waitUntil(refreshInBg());
+        } else {
+          refreshInBg();
+        }
       }
       return unwrapRedirectedResponse(cached);
     }
   }
 
-  try {
-    const netRes = await fetchWithTimeout(request, 3500);
-    if (netRes) {
-      if (netRes.type === "opaqueredirect" || (netRes.status >= 300 && netRes.status < 400)) {
-        return netRes;
+  const isOffline = self.navigator && self.navigator.onLine === false;
+  if (!isOffline) {
+    try {
+      // Wait up to 15s on slow mobile networks before giving up — prevents bouncing back while page loads
+      const netRes = await fetchWithTimeout(request, 15000);
+      if (netRes) {
+        if (netRes.type === "opaqueredirect" || (netRes.status >= 300 && netRes.status < 400)) {
+          return netRes;
+        }
+        if (netRes.ok) {
+          storeHtml(netRes.clone());
+          return unwrapRedirectedResponse(netRes);
+        }
       }
-      if (netRes.ok) {
-        storeHtml(netRes);
-        return netRes;
-      }
-    }
-  } catch {}
+    } catch {}
+  }
+
   const fallback =
-    (await cache.match(request, { ignoreSearch: true })) ||
-    (await cache.match(pathKey, { ignoreSearch: true })) ||
-    (await cache.match("/index.html")) ||
-    (await cache.match("/saved.html"));
+    (await matchCachedHtmlAliases(cache, request, reqUrl.pathname)) ||
+    (isHomeRoute ? (await cache.match("/index.html")) || (await cache.match("/")) : null);
   if (fallback) return unwrapRedirectedResponse(fallback);
-  return new Response("Offline — open Downloads to watch saved videos.", {
+
+  return new Response(buildOfflineRetryHtml(reqUrl), {
     status: 503,
-    headers: { "Content-Type": "text/plain; charset=utf-8" }
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
   });
 }
 
@@ -1761,7 +1935,7 @@ async function handleSwrApi(event, request) {
 
 async function handleNetworkFirstApi(event, request) {
   const cache = await caches.open(API_CACHE);
-  const netPromise = fetchWithTimeout(request, 2200)
+  const netPromise = fetchWithTimeout(request, 6500)
     .then(netRes => {
       if (netRes && netRes.ok) {
         cache.put(request, netRes.clone()).catch(() => {});
@@ -1793,17 +1967,25 @@ async function handleNetworkFirstApi(event, request) {
 self.addEventListener("fetch", event => {
   try {
     const req = event.request;
-    if (req.method !== "GET") return;
+    if (req.method !== "GET" && req.method !== "HEAD") return;
     const reqUrl = new URL(req.url);
     if (reqUrl.origin !== self.location.origin) return;
 
     if (reqUrl.pathname.startsWith("/sw-download-export/")) {
       event.respondWith(
-        buildSwExportResponse(req, reqUrl).catch(err => new Response(err?.message || "Export failed", { status: 500 }))
+        buildSwIndexedDbMediaResponse(req, reqUrl, { inline: false }).catch(err => new Response(err?.message || "Export failed", { status: 500 }))
       );
       return;
     }
 
+    if (reqUrl.pathname.startsWith("/sw-offline-stream/")) {
+      event.respondWith(
+        buildSwIndexedDbMediaResponse(req, reqUrl, { inline: true }).catch(err => new Response(err?.message || "Offline playback failed", { status: 500 }))
+      );
+      return;
+    }
+
+    if (req.method !== "GET") return;
     if (req.headers.has("range")) return;
 
     if (
@@ -1823,10 +2005,7 @@ self.addEventListener("fetch", event => {
       return;
     }
 
-    if (
-      reqUrl.pathname === "/api/movie-api/home" ||
-      reqUrl.pathname === "/api/movie-api/sports"
-    ) {
+    if (reqUrl.pathname === "/api/movie-api/home") {
       event.respondWith(handleNetworkFirstApi(event, req));
       return;
     }
@@ -1914,6 +2093,26 @@ self.addEventListener("message", event => {
     );
   } else if (msg.type === "SW_DL_DELETE") {
     event.waitUntil(deleteDownloadRecord(msg.id).then(() => reply({ ok: true })));
+  } else if (msg.type === "SW_DL_CLEAR_ALL") {
+    event.waitUntil(
+      (async () => {
+        for (const [id, active] of activeJobs.entries()) {
+          try { active.abortController.abort(); } catch {}
+          activeJobs.delete(id);
+        }
+        queuedJobs.clear();
+        liveProgress.clear();
+        chunkSpanCache.clear();
+        resolveQueueDrainIfIdle();
+        reply({ ok: true });
+      })()
+    );
+  } else if (msg.type === "SW_CACHE_OFFLINE_SHELL") {
+    event.waitUntil(
+      precacheUrlList(OFFLINE_CRITICAL_URLS, { delayMs: 0, skipIfCached: !msg.force })
+        .then(() => reply({ ok: true }))
+        .catch(() => reply({ ok: false }))
+    );
   } else if (msg.type === "SW_DL_CLIENT_YIELD") {
     const until = Number(msg.until) || Date.now() + 1800;
     if (until > clientBusyUntil) clientBusyUntil = until;

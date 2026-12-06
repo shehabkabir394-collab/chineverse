@@ -1,6 +1,7 @@
 .dev.vars
 .env
 .env.*
+!.env.example
 node_modules/
 package-lock.json
 tmp/

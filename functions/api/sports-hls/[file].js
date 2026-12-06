@@ -1,5 +1,5 @@
 import {
-  MOVIEBOX_UA,
+  buildSportsHlsHeaderCandidates,
   configureMediaSecret,
   signMediaToken,
   verifyMediaToken
@@ -19,22 +19,26 @@ export async function onRequest({ request, env, params }) {
   }
 
   try {
-    const reqHeaders = {
-      "User-Agent": MOVIEBOX_UA,
-      Referer: "https://aisports.mobi/",
-      Accept: "*/*"
-    };
-    const range = request.headers.get("range");
-    if (range) reqHeaders.Range = range;
-
-    const upstream = await fetch(targetUrl, {
-      method: request.method,
-      headers: reqHeaders,
-      redirect: "follow",
-      signal: AbortSignal.timeout(20000)
-    });
-    if (!upstream.ok && upstream.status !== 206) {
-      return new Response("Live sports stream unavailable", { status: upstream.status });
+    const range = request.headers.get("range") || "";
+    const candidates = buildSportsHlsHeaderCandidates(targetUrl, range);
+    let upstream = null;
+    for (const reqHeaders of candidates) {
+      upstream = await fetch(targetUrl, {
+        method: request.method,
+        headers: reqHeaders,
+        redirect: "follow",
+        signal: AbortSignal.timeout(20000)
+      });
+      if (upstream.ok || upstream.status === 206) break;
+      if (upstream.status !== 401 && upstream.status !== 403) break;
+      try { await upstream.body?.cancel?.(); } catch {}
+    }
+    if (!upstream || (!upstream.ok && upstream.status !== 206)) {
+      const st = upstream?.status || 502;
+      const msg = st === 404
+        ? "Live sports stream is offline (match not started or ended)"
+        : "Live sports stream unavailable";
+      return new Response(msg, { status: st, headers: { "Cache-Control": "no-store" } });
     }
 
     const ct = (upstream.headers.get("content-type") || "").toLowerCase();

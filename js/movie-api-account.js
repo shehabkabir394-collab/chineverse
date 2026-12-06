@@ -282,16 +282,12 @@
         .catch(() => {});
     };
     const scheduleRegister = () => {
-      if (typeof window.requestIdleCallback === "function") {
-        window.requestIdleCallback(() => setTimeout(registerNow, 1800), { timeout: 4000 });
-      } else {
-        setTimeout(registerNow, 3000);
-      }
+      setTimeout(registerNow, 150);
     };
-    if (document.readyState === "complete") {
-      scheduleRegister();
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", scheduleRegister, { once: true });
     } else {
-      window.addEventListener("load", scheduleRegister, { once: true });
+      scheduleRegister();
     }
   }
 
