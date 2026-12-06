@@ -488,25 +488,49 @@ export async function onRequest(context) {
     if (legacy === "details" && isMlbdPath(reqPath)) {
       const detKey = `${incoming.origin}/_edge-cache/mlbd-details?path=${encodeURIComponent(reqPath)}&dubLock=${query.get("dubLock") === "1" ? "1" : "0"}`;
       return await withEdgeSwrCache(detKey, { freshMs: 180000, staleMs: 1200000, waitUntil }, async () => {
-        const payload = await getMlbdDetails(reqPath, String(query.get("title") || ""), {
-          dubLock: query.get("dubLock") === "1"
-        });
+        const payload = await withCap(
+          getMlbdDetails(reqPath, String(query.get("title") || ""), {
+            dubLock: query.get("dubLock") === "1"
+          }),
+          11000,
+          { ok: false, error: "Title details timed out" }
+        );
         const okRes = Boolean(payload?.detail?.hasResource);
-        const res = json(payload, 200, okRes ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1200" : "no-store");
+        const res = json(payload, payload?.ok === false && !payload?.detail ? 504 : 200, okRes ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1200" : "no-store");
         if (!okRes) res.headers.set("x-edge-skip", "1");
         return res;
       });
     }
 
     if (legacy === "stream" && isMlbdPath(reqPath)) {
-      const payload = await getMlbdStream({
-        path: reqPath,
-        se: query.get("se") || 0,
-        ep: query.get("ep") || 1,
-        title: String(query.get("title") || ""),
-        dubLock: query.get("dubLock") === "1"
-      });
+      const payload = await withCap(
+        getMlbdStream({
+          path: reqPath,
+          se: query.get("se") || 0,
+          ep: query.get("ep") || 1,
+          title: String(query.get("title") || ""),
+          dubLock: query.get("dubLock") === "1"
+        }),
+        12000,
+        { ok: false, sources: [], error: "Stream lookup timed out" }
+      );
       return json(payload, 200, "no-store");
+    }
+
+    if (legacy === "details" && reqPath && query.get("fresh") !== "1") {
+      const mbDetKey = `${incoming.origin}/_edge-cache/mb-details?path=${encodeURIComponent(reqPath)}&lang=${encodeURIComponent(query.get("lang") || "en")}`;
+      return await withEdgeSwrCache(mbDetKey, { freshMs: 300000, staleMs: 1800000, waitUntil }, async () => {
+        let payload = await withCap(handleMovieBoxRoute("details", query), 10000, null);
+        if ((!payload || payload.ok === false || !payload.detail || payload.detail?.hasResource === false) && env?.CINEPULSE_API_KEY) {
+          const cpDet = await tryCinePulseFallback("details", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+          if (cpDet?.detail) payload = cpDet;
+        }
+        if (!payload) return json({ ok: false, error: "Details timed out" }, 504, "no-store");
+        const okRes = Boolean(payload?.detail && payload.detail?.hasResource !== false);
+        const res = json(payload, payload?.ok === false && !payload?.detail ? 502 : 200, okRes ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1800" : "no-store");
+        if (!okRes) res.headers.set("x-edge-skip", "1");
+        return res;
+      });
     }
 
     if (legacy === "home") {
@@ -892,7 +916,10 @@ export async function onRequest(context) {
       }, 200, paged.items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
     }
 
-    let payload = await handleMovieBoxRoute(legacy, query);
+    const routeCapMs = (legacy === "related" || legacy === "comments" || legacy === "staff" || legacy === "captions")
+      ? 6000
+      : (legacy === "stream" || legacy === "details" ? 11000 : 12000);
+    let payload = await withCap(handleMovieBoxRoute(legacy, query), routeCapMs, { ok: false, error: "Upstream timed out" });
     if (payload && payload.ok === false && /^Unknown MovieBox API endpoint/i.test(payload.error || "")) {
       return json(payload, 404);
     }

@@ -2783,34 +2783,42 @@
     if (!window.__cvWatchLinkPrefetchBound) {
       window.__cvWatchLinkPrefetchBound = true;
       const prefetchedWatch = new Set();
-      const warmWatchLink = anchor => {
-        if (!anchor || navigator.onLine === false) return;
+      let hoverTimer = 0;
+      let prefetchInFlight = false;
+      const warmWatchDetails = anchor => {
+        if (!anchor || prefetchInFlight || navigator.onLine === false) return;
         const conn = navigator.connection;
-        if (conn && (conn.saveData || /(?:^|-)2g$/i.test(String(conn.effectiveType || "")))) return;
+        if (conn && (conn.saveData || /(?:^|-)[23]g$/i.test(String(conn.effectiveType || "")))) return;
         const href = anchor.getAttribute("href") || "";
         if (!href.includes("watch.html")) return;
         try {
           const u = new URL(href, location.href);
-          let p = u.searchParams.get("path") || "";
+          const p = u.searchParams.get("path") || "";
           const t = u.searchParams.get("title") || "";
-          if (!p || prefetchedWatch.has(p) || prefetchedWatch.size > 24) return;
+          if (!p || prefetchedWatch.has(p) || prefetchedWatch.size > 12) return;
           prefetchedWatch.add(p);
+          prefetchInFlight = true;
           const dUrl = `/api/movie-api/details?path=${encodeURIComponent(p)}&title=${encodeURIComponent(t)}`;
-          fetch(dUrl, { priority: "low", cache: "default", headers: { Accept: "application/json" } }).catch(() => {});
-          if (/^\/(?:mb|movie)\//i.test(p)) {
-            const isMb = /^\/mb\//i.test(p);
-            const mSid = isMb ? (/(?:^|\/)title-([^/?#]+)/i.exec(p) || /^\/mb\/(\d+)(?:\/|$)/i.exec(p)) : null;
-            const sUrl = `/api/movie-api/stream?path=${encodeURIComponent(p)}${mSid && mSid[1] ? `&subjectId=${encodeURIComponent(mSid[1])}` : ""}&title=${encodeURIComponent(t)}${isMb ? "&se=0&ep=0" : "&se=0&ep=1"}`;
-            fetch(sUrl, { priority: "low", cache: "default", headers: { Accept: "application/json" } }).catch(() => {});
-          }
-        } catch {}
+          fetch(dUrl, { priority: "low", cache: "default", headers: { Accept: "application/json" } })
+            .catch(() => {})
+            .finally(() => { prefetchInFlight = false; });
+        } catch {
+          prefetchInFlight = false;
+        }
       };
-      const onIntent = ev => {
+      document.addEventListener("pointerenter", ev => {
+        if (ev.pointerType !== "mouse") return;
         const a = ev.target?.closest?.('a[href*="watch.html"]');
-        if (a) warmWatchLink(a);
-      };
-      document.addEventListener("pointerenter", onIntent, true);
-      document.addEventListener("touchstart", onIntent, { passive: true, capture: true });
+        if (!a) return;
+        clearTimeout(hoverTimer);
+        hoverTimer = setTimeout(() => warmWatchDetails(a), 220);
+      }, true);
+      document.addEventListener("pointerleave", ev => {
+        if (ev.pointerType !== "mouse") return;
+        if (ev.target?.closest?.('a[href*="watch.html"]')) {
+          clearTimeout(hoverTimer);
+        }
+      }, true);
     }
 
     try {

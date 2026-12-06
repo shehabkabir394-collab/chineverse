@@ -76,7 +76,7 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-3";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-4";
 const API_CACHE = "moviestreambd-api-v20261206-1";
 
 const OFFLINE_CRITICAL_URLS = [
@@ -91,9 +91,9 @@ const OFFLINE_CRITICAL_URLS = [
   "/js/player.js?v=20261205-fix-3",
   "/js/offline-downloads.js?v=20261206-offline-1",
   "/js/saved.js?v=20261128-speed-1",
-  "/js/movie-api-watch.js?v=20261206-dl-2",
+  "/js/movie-api-watch.js?v=20261206-fast-2",
   "/js/movie-api-discovery.js?v=20261130-cp-2",
-  "/js/movie-api-account.js?v=20261206-sw-1"
+  "/js/movie-api-account.js?v=20261206-fast-2"
 ];
 
 const PRECACHE_URLS = [
@@ -103,7 +103,7 @@ const PRECACHE_URLS = [
   "/sports.html",
   "/catalog.html",
   "/css/live-sports.css?v=20261205-fix-1",
-  "/js/movie-api-home.js?v=20261206-coll-1",
+  "/js/movie-api-home.js?v=20261206-fast-2",
   "/js/movie-api-download.js?v=20261205-gw-1",
   "/js/live-sports.js?v=20261206-sports-1"
 ];

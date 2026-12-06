@@ -284,9 +284,20 @@
 
   async function safeFetchJson(url, opts = {}) {
     let lastErr = null;
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 14000;
     for (let attempt = 0; attempt < 2; attempt++) {
+      let ctrl = null;
+      let timer = 0;
       try {
-        const res = await fetch(url, opts);
+        const fetchOpts = { ...opts };
+        delete fetchOpts.timeoutMs;
+        if (!fetchOpts.signal && typeof AbortController !== "undefined") {
+          ctrl = new AbortController();
+          fetchOpts.signal = ctrl.signal;
+          timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        }
+        const res = await fetch(url, fetchOpts);
+        if (timer) clearTimeout(timer);
         const text = await res.text();
         const trimmed = String(text || "").trim();
         const looksHtml = trimmed.startsWith("<") || /^<!doctype/i.test(trimmed);
@@ -313,6 +324,7 @@
         }
         return { res, data };
       } catch (err) {
+        if (timer) clearTimeout(timer);
         lastErr = err;
         if (attempt === 0) {
           await new Promise(resolve => setTimeout(resolve, 700));

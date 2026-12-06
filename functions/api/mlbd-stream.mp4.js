@@ -50,24 +50,24 @@ export async function onRequest({ request, env }) {
   if (ifRange) reqHeaders.set("If-Range", ifRange);
 
   try {
-    let upstream = await fetchWithConnectTimeout(targetUrl, request.method, reqHeaders, 30000);
+    let upstream = await fetchWithConnectTimeout(targetUrl, request.method, reqHeaders, 10000);
     if (request.method === "HEAD" && !upstream.ok) {
       try { await upstream.body?.cancel(); } catch {}
       const probeHeaders = new Headers(reqHeaders);
       probeHeaders.delete("If-Range");
       probeHeaders.set("Range", "bytes=0-0");
-      upstream = await fetchWithConnectTimeout(targetUrl, "GET", probeHeaders, 20000);
+      upstream = await fetchWithConnectTimeout(targetUrl, "GET", probeHeaders, 8000);
       try { await upstream.body?.cancel(); } catch {}
     }
     if (upstream.status === 403 || upstream.status === 429) {
       try { await upstream.body?.cancel(); } catch {}
       const triedRef = reqHeaders.get("Referer") || "";
-      for (const mirror of MLBD_MIRRORS.slice(0, 4)) {
+      for (const mirror of MLBD_MIRRORS.slice(0, 2)) {
         const altRef = `${mirror.baseUrl}/`;
         if (altRef === triedRef) continue;
         const altHeaders = new Headers(reqHeaders);
         altHeaders.set("Referer", altRef);
-        upstream = await fetchWithConnectTimeout(targetUrl, request.method, altHeaders, 20000);
+        upstream = await fetchWithConnectTimeout(targetUrl, request.method, altHeaders, 8000);
         if (upstream.ok || upstream.status === 206) break;
         try { await upstream.body?.cancel(); } catch {}
       }
@@ -76,7 +76,7 @@ export async function onRequest({ request, env }) {
       try { await upstream.body?.cancel(); } catch {}
       const retryHeaders = new Headers(reqHeaders);
       retryHeaders.delete("If-Range");
-      upstream = await fetchWithConnectTimeout(targetUrl, "GET", retryHeaders, 30000);
+      upstream = await fetchWithConnectTimeout(targetUrl, "GET", retryHeaders, 10000);
     }
 
     if (!upstream.ok && upstream.status !== 206) {

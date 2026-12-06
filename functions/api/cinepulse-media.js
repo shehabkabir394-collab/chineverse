@@ -12,7 +12,7 @@ import {
 } from "../../lib/media-delivery.js";
 
 const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
-const MAX_STREAM_CHUNK = 16 * 1024 * 1024;
+const MAX_STREAM_CHUNK = 4 * 1024 * 1024;
 
 function buildBoundedRangeHeader(rawRange) {
   if (!rawRange) {
@@ -44,13 +44,13 @@ function buildDownloadDisposition(rawName) {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(withExt)}`;
 }
 
-async function fetchMediaWithRetry(targetUrl, method, headers, retries = 3) {
+async function fetchMediaWithRetry(targetUrl, method, headers, retries = 1, timeoutMs = 10000) {
   let lastError = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const connectController = new AbortController();
     const timer = setTimeout(() => {
       connectController.abort(new DOMException("Connect timeout", "TimeoutError"));
-    }, 30000);
+    }, timeoutMs);
     try {
       const upstream = await fetch(targetUrl, {
         method,
@@ -92,13 +92,13 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
   const ifRange = request.headers.get("if-range");
   if (ifRange && !forceDownload) headers.set("if-range", ifRange);
 
-  let upstream = await fetchMediaWithRetry(targetUrl, request.method, headers, 3);
+  let upstream = await fetchMediaWithRetry(targetUrl, request.method, headers, forceDownload ? 2 : 1, forceDownload ? 20000 : 10000);
   if ((upstream.status === 403 || upstream.status === 429) && extraHeaders.Referer === MOVIEBOX_PLAYER_REFERER) {
     try { await upstream.body?.cancel(); } catch {}
     for (const altRef of ["https://moviebox.ph/", MOVIEBOX_REFERER]) {
       const altHeaders = new Headers(headers);
       altHeaders.set("Referer", altRef);
-      upstream = await fetchMediaWithRetry(targetUrl, request.method, altHeaders, 1);
+      upstream = await fetchMediaWithRetry(targetUrl, request.method, altHeaders, 0, 8000);
       if (upstream.ok || upstream.status === 206) break;
       try { await upstream.body?.cancel(); } catch {}
     }
@@ -110,7 +110,7 @@ async function proxyMediaStream(request, targetUrl, extraHeaders = {}, forceDown
       try { await upstream.body?.cancel(); } catch {}
       const retryHeaders = new Headers(headers);
       retryHeaders.delete("if-range");
-      upstream = await fetchMediaWithRetry(targetUrl, "GET", retryHeaders, 2);
+      upstream = await fetchMediaWithRetry(targetUrl, "GET", retryHeaders, 1, 10000);
     }
   }
 
