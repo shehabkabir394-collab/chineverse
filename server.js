@@ -738,9 +738,23 @@ app.get("/api/moviebox-subtitle/:file", async (req, res) => {
   }
 });
 
+function resolveSafeDirectSportsUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s.length > 2048) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:" || u.username || u.password) return "";
+    if (!/(?:^|\.)aisports\.mobi$/i.test(u.hostname)) return "";
+    if (!/\.m3u8$/i.test(u.pathname)) return "";
+    return u.href;
+  } catch {
+    return "";
+  }
+}
+
 // Live Sports HLS (.m3u8 + .ts) proxy with required aisports.mobi Referer
 app.get("/api/sports-hls/:file", async (req, res) => {
-  const targetUrl = verifyMediaToken(req.query.t);
+  const targetUrl = verifyMediaToken(req.query.t) || resolveSafeDirectSportsUrl(req.query.u);
   if (!targetUrl || shouldUseCfRelay(req)) {
     if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: 20000, onlySuccess: Boolean(targetUrl) })) return;
     if (!targetUrl || isCloudflareStrictOnly()) {

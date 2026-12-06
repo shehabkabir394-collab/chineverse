@@ -76,7 +76,7 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-4";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-5";
 const API_CACHE = "moviestreambd-api-v20261206-1";
 
 const OFFLINE_CRITICAL_URLS = [
@@ -105,7 +105,7 @@ const PRECACHE_URLS = [
   "/css/live-sports.css?v=20261205-fix-1",
   "/js/movie-api-home.js?v=20261206-fast-2",
   "/js/movie-api-download.js?v=20261205-gw-1",
-  "/js/live-sports.js?v=20261206-sports-1"
+  "/js/live-sports.js?v=20261206-sports-2"
 ];
 
 function getHtmlPathAliases(pathname) {

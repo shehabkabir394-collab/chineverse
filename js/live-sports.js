@@ -389,13 +389,107 @@
     };
   }
 
+  const DIRECT_SPORT_HOSTS = [
+    "https://h5-sport-api.aoneroom.com",
+    "https://h5-api.aoneroom.com"
+  ];
+
+  function normalizeDirectSportsMatch(m) {
+    if (!m || typeof m !== "object") return null;
+    const t1 = m.team1?.name || "Team A";
+    const t2 = m.team2?.name || "Team B";
+    const s1 = m.team1?.score ?? "";
+    const s2 = m.team2?.score ?? "";
+    const scoreText = s1 !== "" && s2 !== "" ? ` (${s1} - ${s2})` : "";
+    const isLive = m.status === "MatchIng";
+    const rawUrl = String(m.playPath || "").trim();
+    const proxiedUrl = rawUrl && /^https:\/\/[^/]*aisports\.mobi\/.*\.m3u8/i.test(rawUrl)
+      ? `/api/sports-hls/playlist.m3u8?u=${encodeURIComponent(rawUrl)}`
+      : rawUrl;
+    const t1Logo = safe(m.team1?.avatar || "");
+    const t2Logo = safe(m.team2?.avatar || "");
+    return {
+      id: String(m.id || ""),
+      name: `${t1} vs ${t2}${scoreText}`,
+      title: `${t1} vs ${t2}${scoreText}`,
+      team1Name: t1,
+      team2Name: t2,
+      team1Score: s1 !== "" ? String(s1) : "",
+      team2Score: s2 !== "" ? String(s2) : "",
+      team1: m.team1 ? { ...m.team1, avatar: t1Logo } : null,
+      team2: m.team2 ? { ...m.team2, avatar: t2Logo } : null,
+      logo: t1Logo || t2Logo,
+      team1Logo: t1Logo,
+      team2Logo: t2Logo,
+      streamUrl: proxiedUrl,
+      playUrl: proxiedUrl,
+      url: proxiedUrl,
+      playSource: Array.isArray(m.playSource) ? m.playSource : [],
+      playType: m.playType || "",
+      leagueId: String(m.leagueId || ""),
+      category: m.team1?.type || m.type || "Football",
+      sportType: m.type || m.team1?.type || "Sports",
+      leagueName: m.league || m.matchRound || m.type || m.team1?.type || "Live Sports",
+      startTime: Number(m.startTime || m.arrangedTime || 0),
+      timeDesc: m.timeDesc || "",
+      league: isLive
+        ? `LIVE · ${m.timeDesc || m.league || "Match in progress"}`
+        : m.status === "MatchNotStart"
+          ? `Upcoming · ${m.timeDesc || "Scheduled"}`
+          : `Ended · ${m.timeDesc || "Full Time"}`,
+      quality: isLive ? (proxiedUrl ? "LIVE HD" : "LIVE") : m.status === "MatchNotStart" ? "SOON" : "ENDED",
+      status: m.status || "",
+      live: isLive
+    };
+  }
+
+  async function fetchDirectSportsMatches(leagueId = "") {
+    const spQs = leagueId && leagueId !== "0" ? `?leagueId=${encodeURIComponent(leagueId)}` : "";
+    for (const host of DIRECT_SPORT_HOSTS) {
+      try {
+        const r = await fetch(`${host}/wefeed-h5api-bff/live/match-list-v5${spQs}`, {
+          headers: { Accept: "application/json" },
+          cache: "no-store"
+        });
+        if (!r.ok) continue;
+        const j = await r.json().catch(() => null);
+        const list = Array.isArray(j?.data?.list) ? j.data.list : [];
+        if (list.length) {
+          return list.map(normalizeDirectSportsMatch).filter(Boolean);
+        }
+      } catch {}
+    }
+    return [];
+  }
+
+  async function fetchDirectSportsLeagues() {
+    for (const host of DIRECT_SPORT_HOSTS) {
+      try {
+        const r = await fetch(`${host}/wefeed-h5api-bff/live/league-tab`, {
+          headers: { Accept: "application/json" }
+        });
+        if (!r.ok) continue;
+        const j = await r.json().catch(() => null);
+        const raw = Array.isArray(j?.data?.list) ? j.data.list : (Array.isArray(j?.data) ? j.data : []);
+        if (raw.length) {
+          return raw
+            .map(l => ({ id: String(l.id ?? l.leagueId ?? ""), name: String(l.name || l.title || l.leagueName || "").trim() }))
+            .filter(l => l.id && l.id !== "0" && l.name);
+        }
+      } catch {}
+    }
+    return [];
+  }
+
   async function refreshMatchItemTokens(staleItem) {
     try {
       const qs = activeLeagueId ? `?leagueId=${encodeURIComponent(activeLeagueId)}` : "";
       const r = await fetch(`/api/movie-api/sports${qs}`, { headers: { Accept: "application/json" }, cache: "no-store" });
-      if (!r.ok) return null;
-      const d = await r.json().catch(() => null);
-      const list = findArray(d);
+      const d = r.ok ? await r.json().catch(() => null) : null;
+      let list = findArray(d);
+      if (!list.length) {
+        list = await fetchDirectSportsMatches(activeLeagueId);
+      }
       if (!list.length) return null;
       allRawItems = [...list].sort((a, b) => {
         const sa = (a?.live ? 2 : 0) + (streamOf(a) ? 4 : 0);
@@ -680,6 +774,9 @@
       const d = await r.json().catch(() => null);
       leagues = (Array.isArray(d?.leagues) ? d.leagues : []).filter(l => l && String(l.id ?? "") !== "0");
     } catch {}
+    if (!leagues.length) {
+      leagues = await fetchDirectSportsLeagues();
+    }
     const chips = [
       `<button type="button" class="catalog-chip ${!activeLeagueId ? "active" : ""}" data-league-id="">All Leagues</button>`,
       `<button type="button" class="catalog-chip ${liveOnly ? "active" : ""}" id="sportsLiveOnlyBtn">● LIVE Only</button>`,
@@ -730,15 +827,21 @@
         data = await pre.catch(() => null);
       }
       if (!data || !findArray(data).length) {
-        const qs = activeLeagueId ? `?leagueId=${encodeURIComponent(activeLeagueId)}` : "";
-        const r = await fetch(`/api/movie-api/sports${qs}`, {
-          headers: { Accept: "application/json" },
-          cache: "no-store"
-        });
-        data = await r.json();
-        if (!r.ok) throw Error(data.error || "HTTP " + r.status);
+        try {
+          const qs = activeLeagueId ? `?leagueId=${encodeURIComponent(activeLeagueId)}` : "";
+          const r = await fetch(`/api/movie-api/sports${qs}`, {
+            headers: { Accept: "application/json" },
+            cache: "no-store"
+          });
+          if (r.ok) {
+            data = await r.json().catch(() => null);
+          }
+        } catch {}
       }
-      const rawItems = findArray(data);
+      let rawItems = findArray(data);
+      if (!rawItems.length) {
+        rawItems = await fetchDirectSportsMatches(activeLeagueId);
+      }
       if (!rawItems.length) {
         allRawItems = [];
         if (!paintedCached) {

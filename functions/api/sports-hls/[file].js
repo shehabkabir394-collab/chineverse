@@ -5,6 +5,21 @@ import {
   verifyMediaToken
 } from "../../../moviebox-api.js";
 
+function resolveSafeDirectSportsUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s.length > 2048) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:") return "";
+    if (u.username || u.password) return "";
+    if (!/(?:^|\.)aisports\.mobi$/i.test(u.hostname)) return "";
+    if (!/\.m3u8$/i.test(u.pathname)) return "";
+    return u.href;
+  } catch {
+    return "";
+  }
+}
+
 export async function onRequest({ request, env, params }) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405 });
@@ -13,7 +28,9 @@ export async function onRequest({ request, env, params }) {
   configureMediaSecret(env?.MEDIA_PROXY_SECRET);
 
   const incoming = new URL(request.url);
-  const targetUrl = verifyMediaToken(incoming.searchParams.get("t"));
+  const targetUrl =
+    verifyMediaToken(incoming.searchParams.get("t")) ||
+    resolveSafeDirectSportsUrl(incoming.searchParams.get("u"));
   if (!targetUrl) {
     return new Response("Invalid or missing sports stream token", { status: 400 });
   }
@@ -27,10 +44,10 @@ export async function onRequest({ request, env, params }) {
         method: request.method,
         headers: reqHeaders,
         redirect: "follow",
-        signal: AbortSignal.timeout(20000)
+        signal: AbortSignal.timeout(10000)
       });
       if (upstream.ok || upstream.status === 206) break;
-      if (upstream.status !== 401 && upstream.status !== 403) break;
+      if (upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 429) break;
       try { await upstream.body?.cancel?.(); } catch {}
     }
     if (!upstream || (!upstream.ok && upstream.status !== 206)) {

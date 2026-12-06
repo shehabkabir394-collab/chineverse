@@ -390,7 +390,9 @@ async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader) {
 
   const target = new URL("/api/v1/" + route, CINEPULSE_UPSTREAM);
   target.search = cpQuery.toString();
-  const timeoutMs = legacy === "stream" ? 5000 : 3500;
+  const timeoutMs = (legacy === "sports" || legacy === "sports/matches" || legacy === "sports-leagues" || legacy === "sports/leagues")
+    ? 6000
+    : (legacy === "stream" ? 5000 : 3500);
   try {
     const res = await fetch(target.toString(), {
       headers: { accept: acceptHeader || "application/json", "x-api-key": apiKey },
