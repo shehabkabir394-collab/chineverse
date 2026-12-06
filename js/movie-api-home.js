@@ -1026,68 +1026,207 @@
     `;
   }
 
+  const COLLECTION_POSTER_CACHE_KEY = "cv_collection_posters_v2";
+  const COLLECTION_POSTER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+  const hydratedCollectionCats = new Set();
+  const inFlightCollectionHydration = new Set();
+
   const CURATED_COLLECTION_SPECS = [
     {
       title: "Marvel Universe (MCU)",
       bnTitle: "মার্ভেল সুপারহিরো কালেকশন",
+      icon: "🦸",
       category: "/collection/mcu-marvel-cinematic-universe",
-      match: x => /\b(?:avengers|spider-?man|iron\s*man|captain\s*america|thor|doctor\s*strange|guardians|black\s*panther|deadpool|marvel|ant-?man|loki|venom)\b/i.test(`${x.title || ""} ${x.genre || ""}`)
+      match: x => /\b(?:avengers|spider-?man|iron\s*man|captain\s*america|thor|doctor\s*strange|guardians\s+of\s+the\s+galaxy|black\s*panther|deadpool|wolverine|marvel|ant-?man|loki|venom|punisher|daredevil|defenders|agent\s*carter|shang-?chi|eternals|hulk|black\s*widow|hawkeye|moon\s*knight|wandavision|fantastic\s*four|thunderbolts|x-?men)\b/i.test(`${x.title || ""}`),
+      prefer: x => {
+        const t = String(x.title || "");
+        if (/\b(?:avengers|spider-?man|iron\s*man|deadpool|captain\s*america|thor|doctor\s*strange|black\s*panther|guardians|wolverine)\b/i.test(t)) return 3;
+        if (/\b(?:punisher|daredevil|loki|venom|marvel|ant-?man|hulk|x-?men|fantastic\s*four)\b/i.test(t)) return 2;
+        return 1;
+      }
     },
     {
       title: "DC Universe",
       bnTitle: "ডিসি হিরো ও ডার্ক নাইট",
+      icon: "🦇",
       category: "/collection/dc-universe-dceu-dcu",
-      match: x => /\b(?:batman|superman|joker|aquaman|flash|wonder\s*woman|justice\s*league|shazam|black\s*adam|dc\b)\b/i.test(`${x.title || ""} ${x.genre || ""}`)
+      match: x => /\b(?:batman|dark\s*knight|superman|supergirl|joker|aquaman|the\s*flash|wonder\s*woman|justice\s*league|shazam|black\s*adam|suicide\s*squad|harley\s*quinn|peacemaker|blue\s*beetle|green\s*lantern|lanterns|clayface|penguin|gotham|man\s*of\s*steel|constantine|titans|dc\s+league)\b/i.test(`${x.title || ""}`),
+      prefer: x => {
+        const t = String(x.title || "");
+        if (/\b(?:batman|dark\s*knight|superman|joker|justice\s*league|wonder\s*woman|aquaman)\b/i.test(t)) return 3;
+        if (/\b(?:supergirl|flash|shazam|black\s*adam|lanterns|clayface|suicide\s*squad|penguin)\b/i.test(t)) return 2;
+        return 1;
+      }
     },
     {
       title: "Best Bangla Dubbed",
       bnTitle: "সেরা বাংলা ডাবড মুভি",
-      category: "/language/bangla-dubbed",
-      match: x => /bangla\s*dubbed|bengali\s*dubbed/i.test(`${x.language || ""} ${x.title || ""}`)
+      icon: "🇧🇩",
+      category: "/collection/best-bangla-dubbed-movies",
+      match: x => /(?:bangla|bengali)\s*(?:org\s*)?dub(?:bed)?/i.test(`${x.language || ""} ${x.title || ""}`),
+      prefer: x => {
+        const t = String(x.title || "");
+        if (/three\s*stooges|ep\s*0*1-\d{2,}/i.test(t)) return 0;
+        if (!x.isSeries && !/\bS0?\d+\b/i.test(t)) return 3;
+        return 1;
+      }
     },
     {
       title: "Hindi Dubbed Action",
       bnTitle: "হিন্দি ডাবড অ্যাকশন হিটস",
+      icon: "💥",
       category: "/language/hindi-dubbed",
-      match: x => (x._hindiCatalog || /hindi/i.test(`${x.language || ""} ${x.audioLanguage || ""}`)) && /action|thriller|adventure/i.test(`${x.genre || ""}`)
+      posterCategory: "/genre/action",
+      match: x => (x._hindiCatalog || /\bhindi\b/i.test(`${x.language || ""} ${x.audioLanguage || ""} ${x.title || ""}`)) && /\b(?:action|thriller|adventure|war|crime)\b/i.test(`${x.genre || ""}`) && !/\b(?:anime|animation|cartoon)\b/i.test(`${x.genre || ""} ${x.typeBadge || ""}`),
+      prefer: x => {
+        const t = `${x.title || ""} ${x.genre || ""} ${x.typeBadge || ""}`;
+        if (/\b(?:anime|cartoon|gopal\s*bhar|ranma|boss\s*appeared|roadies|bigg\s*boss|dadagiri|reality)\b/i.test(t)) return 0;
+        if (/\bhindi\b/i.test(t) && !/\bS0?\d+\b/i.test(String(x.title || ""))) return 3;
+        if (/\baction\b/i.test(t)) return 2;
+        return 1;
+      }
     },
     {
       title: "Bangla Web Series",
       bnTitle: "বাংলা ওয়েব সিরিজ ও নাটক",
+      icon: "📺",
       category: "/bengali-series",
-      match: x => /bangla|bengali|bangladesh/i.test(`${x.language || ""} ${x.country || ""} ${x.title || ""}`) && (x.isSeries || x.type === "series")
+      match: x => /(?:bangla|bengali|bangladesh)/i.test(`${x.language || ""} ${x.country || ""} ${x.title || ""}`) && (x.isSeries || x.type === "series" || /\bS0?\d+\b/i.test(x.title || "")) && !/\b(?:bigg\s*boss|dadagiri|gopal\s*bhar|three\s*stooges)\b/i.test(x.title || ""),
+      prefer: x => {
+        const t = String(x.title || "");
+        if (/\b(?:bigg\s*boss|dadagiri|gopal\s*bhar|three\s*stooges)\b/i.test(t)) return 0;
+        if (/\b(?:chorki|hoichoi|bongo|deepto|bengali|bangla)\b/i.test(`${t} ${x.language || ""} ${x.platform || ""}`)) return 3;
+        return 2;
+      }
     },
     {
       title: "K-Drama Favorites",
       bnTitle: "জনপ্রিয় কোরিয়ান ড্রামা",
+      icon: "🇰🇷",
       category: "/language/korean",
-      match: x => /korea|k-?drama/i.test(`${x.language || ""} ${x.country || ""} ${x.genre || ""}`)
+      match: x => /\b(?:korea|korean|k-?drama)\b/i.test(`${x.language || ""} ${x.country || ""} ${x.genre || ""}`),
+      prefer: x => (/\b(?:anime|animation)\b/i.test(`${x.genre || ""} ${x.typeBadge || ""}`) ? 0 : 2)
     },
     {
       title: "South Indian Blockbusters",
       bnTitle: "সাউথ ইন্ডিয়ান সুপারহিট",
+      icon: "🔥",
       category: "/southIndian",
-      match: x => /south\s*indian|tamil|telugu|malayalam|kannada/i.test(`${x.language || ""} ${x.genre || ""} ${x.title || ""}`)
+      match: x => /\b(?:south\s*indian|tamil|telugu|malayalam|kannada|tollywood|kollywood)\b/i.test(`${x.language || ""} ${x.genre || ""} ${x.title || ""}`),
+      prefer: x => {
+        const t = String(x.title || "");
+        if (/\b(?:anime|cartoon|ep\s*0*1-\d{2,})\b/i.test(t)) return 0;
+        if (!x.isSeries && !/\bS0?\d+\b/i.test(t)) return 3;
+        return 1;
+      }
     },
     {
       title: "Horror Night",
       bnTitle: "ভৌতিক ও হরর স্পেশাল",
+      icon: "👻",
       category: "/genre/horror",
-      match: x => /horror|ghost|conjuring|evil|zombie/i.test(`${x.genre || ""} ${x.title || ""}`)
+      match: x => /\b(?:horror|ghost|conjuring|evil|zombie|haunt|demon|vampire|bhoot|petnee|exorcist|insidious|annabelle|scream|dracula|torment|gothika)\b/i.test(`${x.genre || ""} ${x.title || ""}`),
+      prefer: x => {
+        const t = String(x.title || "");
+        if (/\b(?:comedy|cartoon|gopal|ep\s*0*1-\d{2,})\b/i.test(t)) return 0;
+        if (!x.isSeries && !/\bS0?\d+\b/i.test(t)) return 3;
+        return 1;
+      }
     },
     {
       title: "Family & Animation",
       bnTitle: "অ্যানিমেশন ও ফ্যামিলি",
+      icon: "🎨",
       category: "/genre/animation",
-      match: x => /animation|family|anime/i.test(`${x.genre || ""} ${x.typeBadge || ""}`)
+      match: x => /\b(?:animation|animated|anime|pixar|disney|dreamworks)\b/i.test(`${x.genre || ""} ${x.typeBadge || ""}`) && !/\b(?:family\s*full\s*house|rohit\s*sharma|bigg\s*boss)\b/i.test(x.title || ""),
+      prefer: x => {
+        const t = String(x.title || "");
+        if (/\b(?:rohit\s*sharma|talk\s*show|bigg\s*boss|dadagiri)\b/i.test(t)) return 0;
+        if (/\bgopal\s*bhar\b/i.test(t)) return 1;
+        return 3;
+      }
     },
     {
       title: "Thriller & Mystery",
       bnTitle: "থ্রিলার ও রহস্য গল্প",
+      icon: "🕵️",
       category: "/genre/thriller",
-      match: x => /thriller|mystery|crime|suspense/i.test(`${x.genre || ""}`)
+      match: x => /\b(?:thriller|mystery|crime|suspense|detective)\b/i.test(`${x.genre || ""}`) && !/\b(?:anime|animation|cartoon)\b/i.test(`${x.genre || ""} ${x.typeBadge || ""}`),
+      prefer: x => {
+        const t = `${x.title || ""} ${x.genre || ""} ${x.typeBadge || ""}`;
+        if (/\b(?:anime|animation|cartoon|classroom\s+of\s+the\s+elite)\b/i.test(t)) return 0;
+        if (!x.isSeries && !/\bS0?\d+\b/i.test(String(x.title || ""))) return 3;
+        return 1;
+      }
     }
   ];
+
+  function readCollectionPosterCache() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(COLLECTION_POSTER_CACHE_KEY) || "{}");
+      if (!raw || typeof raw !== "object") return {};
+      const now = Date.now();
+      const out = {};
+      for (const [k, entry] of Object.entries(raw)) {
+        if (entry && entry.ts && now - entry.ts < COLLECTION_POSTER_CACHE_TTL_MS && Array.isArray(entry.posters) && entry.posters.length) {
+          out[k] = entry.posters.filter(p => p && safeImg(p.img)).slice(0, 4);
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  function writeCollectionPosterCache(category, posters) {
+    if (!category || !Array.isArray(posters) || !posters.length) return;
+    try {
+      const existing = JSON.parse(localStorage.getItem(COLLECTION_POSTER_CACHE_KEY) || "{}");
+      const next = existing && typeof existing === "object" ? existing : {};
+      next[category] = {
+        ts: Date.now(),
+        posters: posters.slice(0, 4).map(p => ({ img: p.img, rawImg: p.rawImg || "", title: p.title || "" }))
+      };
+      localStorage.setItem(COLLECTION_POSTER_CACHE_KEY, JSON.stringify(next));
+    } catch {}
+  }
+
+  function pickTopCollectionPosters(items, spec, usedPosterKeys) {
+    const valid = (Array.isArray(items) ? items : []).filter(x => x && safeImg(posterOf(x)));
+    const ranked = [...valid].sort((a, b) => {
+      const sa = typeof spec.prefer === "function" ? spec.prefer(a) : 1;
+      const sb = typeof spec.prefer === "function" ? spec.prefer(b) : 1;
+      return sb - sa;
+    });
+    const chosen = [];
+    const seenLocal = new Set();
+    const takePass = allowShared => {
+      for (const item of ranked) {
+        if (chosen.length >= 4) break;
+        const img = safeImg(posterOf(item));
+        const key = String(homeItemNormKey(item, { preserveSeason: false }) || item.path || img).toLowerCase();
+        if (!img || seenLocal.has(key) || seenLocal.has(img)) continue;
+        if (!allowShared && usedPosterKeys && (usedPosterKeys.has(key) || usedPosterKeys.has(img))) continue;
+        seenLocal.add(key);
+        seenLocal.add(img);
+        chosen.push({
+          key,
+          img,
+          rawImg: rawPosterOf(item),
+          title: item.title || spec.title
+        });
+      }
+    };
+    takePass(false);
+    if (chosen.length < 4) takePass(true);
+    if (usedPosterKeys) {
+      for (const c of chosen) {
+        usedPosterKeys.add(c.key);
+        usedPosterKeys.add(c.img);
+      }
+    }
+    return chosen.map(({ img, rawImg, title }) => ({ img, rawImg, title }));
+  }
 
   function buildCollectionCards(allPool, curated) {
     const combinedPool = dedupeList([
@@ -1099,46 +1238,131 @@
       ...(curated?.hollywood || []),
       ...(curated?.anime || [])
     ]).filter(x => safeImg(posterOf(x)));
-    return CURATED_COLLECTION_SPECS.map((spec, idx) => {
-      const matched = combinedPool.filter(spec.match).slice(0, 4);
-      const padded = [...matched];
-      if (padded.length < 4) {
-        const start = (idx * 5) % Math.max(1, combinedPool.length);
-        for (let k = 0; k < combinedPool.length && padded.length < 4; k++) {
-          const cand = combinedPool[(start + k) % combinedPool.length];
-          if (cand && !padded.some(p => (p.path || p.title) === (cand.path || cand.title))) {
-            padded.push(cand);
-          }
-        }
+
+    const cachedMap = readCollectionPosterCache();
+    const usedKeys = new Set();
+
+    return CURATED_COLLECTION_SPECS.map(spec => {
+      const cached = cachedMap[spec.category];
+      if (cached && cached.length >= 4) {
+        for (const p of cached) usedKeys.add(p.img);
+        return { ...spec, posters: cached.slice(0, 4), needsHydrate: false };
+      }
+      // Strictly match ONLY items that belong to this collection — never pad with random titles
+      const strictMatched = combinedPool.filter(spec.match);
+      const picked = pickTopCollectionPosters(strictMatched, spec, usedKeys);
+      const merged = [];
+      const seenImgs = new Set();
+      for (const p of [...(cached || []), ...picked]) {
+        if (!p?.img || seenImgs.has(p.img)) continue;
+        seenImgs.add(p.img);
+        merged.push(p);
+        if (merged.length >= 4) break;
       }
       return {
         ...spec,
-        posters: padded.slice(0, 4).map(x => ({
-          img: safeImg(posterOf(x)),
-          rawImg: rawPosterOf(x),
-          title: x.title || spec.title
-        }))
+        posters: merged,
+        needsHydrate: merged.length < 4
       };
-    }).filter(c => c.posters.length > 0);
+    });
+  }
+
+  function renderCollectionCollageCells(col) {
+    return [0, 1, 2, 3]
+      .map(i => {
+        const p = col.posters[i];
+        if (p?.img) {
+          return `<div class="cv-collection-cell"><img ${posterImgAttrs(p.img, p.rawImg, p.title || col.title, false)}></div>`;
+        }
+        return `<div class="cv-collection-cell cv-collection-cell-placeholder" aria-hidden="true">${i === 0 && col.icon ? `<span>${col.icon}</span>` : ""}</div>`;
+      })
+      .join("");
   }
 
   function collectionCardMarkup(col) {
     const href = `catalog.html?category=${encodeURIComponent(col.category)}`;
-    const cells = [0, 1, 2, 3]
-      .map(i => {
-        const p = col.posters[i];
-        return `<div class="cv-collection-cell">${p?.img ? `<img ${posterImgAttrs(p.img, p.rawImg, p.title || col.title, false)}>` : ""}</div>`;
-      })
-      .join("");
     return `
-      <a class="cv-collection-card" href="${esc(href)}">
-        <div class="cv-collection-collage">${cells}</div>
+      <a class="cv-collection-card" href="${esc(href)}" data-collection-cat="${esc(col.category)}"${col.needsHydrate ? ' data-needs-hydrate="1"' : ""}>
+        <div class="cv-collection-collage">${renderCollectionCollageCells(col)}</div>
         <div class="cv-collection-meta">
           <b>${esc(col.title)}</b>
           <span>${esc(col.bnTitle)}</span>
         </div>
       </a>
     `;
+  }
+
+  async function hydrateCuratedCollectionPosters() {
+    if (!sectionsRoot) return;
+    const cards = [...sectionsRoot.querySelectorAll('.cv-collection-card[data-needs-hydrate="1"]')];
+    if (!cards.length) return;
+
+    const usedAcrossCards = new Set();
+    sectionsRoot.querySelectorAll(".cv-collection-card .cv-collection-cell img").forEach(img => {
+      const s = img.getAttribute("src");
+      if (s) usedAcrossCards.add(s);
+    });
+
+    const queue = cards
+      .map(el => {
+        const cat = el.getAttribute("data-collection-cat") || "";
+        const spec = CURATED_COLLECTION_SPECS.find(s => s.category === cat);
+        return spec && !hydratedCollectionCats.has(cat) && !inFlightCollectionHydration.has(cat)
+          ? { el, spec }
+          : null;
+      })
+      .filter(Boolean);
+
+    if (!queue.length) return;
+
+    const batchSize = 3;
+    for (let i = 0; i < queue.length; i += batchSize) {
+      const batch = queue.slice(i, i + batchSize);
+      await Promise.allSettled(
+        batch.map(async ({ el, spec }) => {
+          inFlightCollectionHydration.add(spec.category);
+          try {
+            const fetchCat = spec.posterCategory || spec.category;
+            let items = [];
+            const r = await fetch(`/api/movie-api/catalog?category=${encodeURIComponent(fetchCat)}&page=1`, {
+              headers: { Accept: "application/json" },
+              cache: "default"
+            });
+            if (r.ok) {
+              const d = await r.json().catch(() => null);
+              if (Array.isArray(d?.items)) items = d.items;
+            }
+            if (items.length < 4 && spec.posterCategory && spec.posterCategory !== spec.category) {
+              const r2 = await fetch(`/api/movie-api/catalog?category=${encodeURIComponent(spec.category)}&page=1`, {
+                headers: { Accept: "application/json" },
+                cache: "default"
+              });
+              if (r2.ok) {
+                const d2 = await r2.json().catch(() => null);
+                if (Array.isArray(d2?.items)) items = [...items, ...d2.items];
+              }
+            }
+            const strictItems = items.filter(spec.match);
+            const sourcePool = strictItems.length >= 4 ? strictItems : [...strictItems, ...items];
+            const picked = pickTopCollectionPosters(sourcePool, spec, usedAcrossCards);
+            if (picked.length > 0) {
+              hydratedCollectionCats.add(spec.category);
+              if (picked.length >= 4) {
+                writeCollectionPosterCache(spec.category, picked);
+              }
+              const liveCard = sectionsRoot.querySelector(`.cv-collection-card[data-collection-cat="${CSS.escape ? CSS.escape(spec.category) : spec.category}"]`) || el;
+              const collage = liveCard?.querySelector(".cv-collection-collage");
+              if (collage) {
+                collage.innerHTML = renderCollectionCollageCells({ ...spec, posters: picked });
+                liveCard.removeAttribute("data-needs-hydrate");
+              }
+            }
+          } catch {} finally {
+            inFlightCollectionHydration.delete(spec.category);
+          }
+        })
+      );
+    }
   }
 
   function renderSpotlight(slides) {
@@ -1963,6 +2187,7 @@
     const restBatch = allShelves.slice(initialCount);
     sectionsRoot.innerHTML = firstBatch.map((s, idx) => buildShelfHtml(s, idx)).join("");
     statusEl.hidden = true;
+    hydrateCuratedCollectionPosters();
 
     if (restBatch.length) {
       let cursor = 0;
@@ -1984,6 +2209,9 @@
         const offset = initialCount + cursor;
         cursor += slice.length;
         sentinel.insertAdjacentHTML("beforebegin", slice.map((s, idx) => buildShelfHtml(s, offset + idx)).join(""));
+        if (slice.some(s => s?.isCollectionShelf)) {
+          hydrateCuratedCollectionPosters();
+        }
         if (cursor >= restBatch.length) {
           shelfObserver?.disconnect();
           shelfObserver = null;

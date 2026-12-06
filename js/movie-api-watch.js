@@ -413,7 +413,7 @@
 
   function updateDownloadLink() {
     const dlBtn = $("#movieWatchDownload");
-    if (!dlBtn) return;
+    const fullCenterLink = $("#cvWatchDlCenterLink");
     const qs = new URLSearchParams({
       path: String(path || ""),
       title: String(watchDetail?.title || requestedTitle || ""),
@@ -424,7 +424,289 @@
       const numQ = activeQual.match(/\d{3,4}/)?.[0];
       qs.set("quality", numQ ? `${numQ}p` : activeQual);
     }
-    dlBtn.href = `download.html?${qs.toString()}`;
+    const href = `download.html?${qs.toString()}`;
+    if (dlBtn) dlBtn.href = href;
+    if (fullCenterLink) fullCenterLink.href = href;
+  }
+
+  function stripExternalBrandLabel(raw) {
+    return String(raw || "")
+      .replace(/movielinkbd(?:\.[a-z0-9-]+)*/gi, "MovieStreamBD")
+      .replace(/movie\s*link\s*bd/gi, "MovieStreamBD")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function formatInlineDlBytes(val) {
+    if (typeof val === "string" && /\b(?:mb|gb|kb|tb)\b/i.test(val)) return val.trim();
+    const n = Number(val || 0);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (n >= 1024 * 1024) return `${Math.round(n / (1024 * 1024))} MB`;
+    return `${Math.max(1, Math.round(n / 1024))} KB`;
+  }
+
+  function sanitizeInlineDlUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    try {
+      const u = new URL(s, location.origin);
+      if (!/^https?:$/i.test(u.protocol)) return "";
+      if (u.hostname === "okay-891h.onrender.com" && u.pathname === "/api/mb-stream.mp4") {
+        const t = u.searchParams.get("t") || "";
+        return t ? `/api/cinepulse-media?t=${encodeURIComponent(t)}` : "";
+      }
+      if (u.hostname === "okay-891h.onrender.com") return "";
+      for (const k of ["api_key", "apikey", "x-api-key", "x_api_key"]) {
+        u.searchParams.delete(k);
+      }
+      return u.origin === location.origin ? u.pathname + u.search : u.href;
+    } catch {
+      return "";
+    }
+  }
+
+  function decorateInlineDlUrl(rawUrl, filename) {
+    const clean = sanitizeInlineDlUrl(rawUrl);
+    if (!clean) return "";
+    try {
+      const u = new URL(clean, location.origin);
+      if (
+        u.origin === location.origin &&
+        (u.pathname === "/api/cinepulse-media" ||
+          u.pathname === "/api/mlbd-stream.mp4" ||
+          u.pathname === "/api/movie-api/download-file")
+      ) {
+        u.searchParams.set("download", "1");
+        if (filename) u.searchParams.set("filename", filename);
+        return u.pathname + u.search;
+      }
+      return u.origin === location.origin ? u.pathname + u.search : u.href;
+    } catch {
+      return clean;
+    }
+  }
+
+  function buildInlineDlFilename(ep, quality) {
+    const stem = String(watchDetail?.title || requestedTitle || "MovieStreamBD")
+      .replace(/[\\/:*?"<>|\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 96) || "MovieStreamBD";
+    const se = Number(ep?.seasonNumber ?? ep?.se ?? 0) || 0;
+    const epNum = Number(ep?.episodeNumber ?? ep?.number ?? 0) || 0;
+    const isMulti = episodes.length > 1 || (!watchDetail?.isMovie && (se > 0 || epNum > 0));
+    const epTag = isMulti
+      ? (se > 0 ? ` - S${String(se).padStart(2, "0")}E${String(epNum || 1).padStart(2, "0")}` : ` - EP${String(epNum || 1).padStart(2, "0")}`)
+      : "";
+    const qTag = String(quality || "HD").replace(/[\\/:*?"<>|\r\n]+/g, "").trim() || "HD";
+    return `${stem}${epTag} - ${qTag}.mp4`;
+  }
+
+  function renderInlineWatchDownloads(epIdx = selectedEpIdx, opts = {}) {
+    const box = $("#cvWatchDownloadsBox");
+    if (!box || offlineId) return;
+    const ep = episodes[epIdx] || episodes[0] || {};
+    const loadingStream = Boolean(opts.loadingStream);
+    const extraBtns = Array.isArray(opts.extraDownloadButtons) ? opts.extraDownloadButtons : [];
+
+    // 1. Collect Direct MP4 links (exclude HLS .m3u8 and HTML embeds)
+    const isHlsOrEmbed = (url, item) => {
+      const fmt = String(item?.format || item?.type || item?.mime || item?.mimeType || "").toLowerCase();
+      const u = String(url || "");
+      return (
+        fmt === "embed" ||
+        fmt === "text/html" ||
+        fmt.includes("hls") ||
+        fmt.includes("mpegurl") ||
+        fmt.includes("dash") ||
+        /\.m3u8(?:$|[?#])/i.test(u) ||
+        /\/api\/(?:mlbd-hls|ios-hls|sports-hls)/i.test(u) ||
+        /(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(u)
+      );
+    };
+
+    const mp4Candidates = [
+      ...(Array.isArray(currentPlayableSources) ? currentPlayableSources : []),
+      ...(Array.isArray(ep?.sources) ? ep.sources : []),
+      ...(Array.isArray(ep?.downloadButtons) ? ep.downloadButtons.filter(b => b && b.type === "mp4") : []),
+      ...extraBtns.filter(b => b && b.type === "mp4")
+    ];
+
+    const mp4Links = [];
+    const seenMp4 = new Set();
+    for (const s of mp4Candidates) {
+      const rawUrl = s?.downloadUrl || s?.url || s?.proxyUrl || "";
+      if (!rawUrl || isHlsOrEmbed(rawUrl, s)) continue;
+      const cleanUrl = sanitizeInlineDlUrl(rawUrl);
+      if (!cleanUrl) continue;
+      const qRaw = String(s?.quality || s?.resolution || "HD").trim();
+      const qNum = Number(qRaw.match(/\d{3,4}/)?.[0] || 0);
+      const quality = qNum ? `${qNum}p` : (/4k/i.test(qRaw) ? "4K" : qRaw || "HD");
+      const dedupeKey = (() => {
+        try {
+          const u = new URL(cleanUrl, location.origin);
+          const tok = u.searchParams.get("mb") || u.searchParams.get("mlbd") || u.searchParams.get("t") || u.pathname;
+          return `${tok}:${quality}`.toLowerCase();
+        } catch {
+          return `${cleanUrl}:${quality}`.toLowerCase();
+        }
+      })();
+      if (seenMp4.has(dedupeKey)) continue;
+      seenMp4.add(dedupeKey);
+      const fname = buildInlineDlFilename(ep, quality);
+      const href = decorateInlineDlUrl(cleanUrl, fname);
+      if (!href) continue;
+      const sizeText = formatInlineDlBytes(s?.sizeText || s?.sizeBytes || s?.size || 0);
+      const langText = String(s?.language || watchDetail?.language || "").split("·")[0].trim();
+      mp4Links.push({
+        quality,
+        qNum,
+        href,
+        fname,
+        sizeText,
+        langText,
+        isTrailer: Boolean(s?.isTrailer),
+        isExternal: /^https?:\/\//i.test(href)
+      });
+    }
+    mp4Links.sort((a, b) => (a.isTrailer ? 1 : 0) - (b.isTrailer ? 1 : 0) || b.qNum - a.qNum);
+
+    // 2. Collect Gateway / Mirror download links (480p / 720p / 1080p / 4K / Best Quality)
+    const rawGateway = [
+      ...(Array.isArray(ep?.downloadButtons) ? ep.downloadButtons : []),
+      ...extraBtns,
+      ...(episodes.length <= 1 && Array.isArray(watchDetail?.downloadButtons) ? watchDetail.downloadButtons : [])
+    ];
+    const gatewayLinks = [];
+    const seenGateway = new Set();
+    for (const b of rawGateway) {
+      if (!b?.url || b.type !== "gateway") continue;
+      const cleanUrl = sanitizeInlineDlUrl(b.url);
+      if (!cleanUrl || seenGateway.has(cleanUrl)) continue;
+      seenGateway.add(cleanUrl);
+      const label =
+        stripExternalBrandLabel(b.label || `Download ${b.quality || "HD"}`)
+          .replace(/^(?:MovieStreamBD\s*[-:|]\s*)+/i, "")
+          .trim() || `Download ${b.quality || "HD"}`;
+      const sizeText = formatInlineDlBytes(b.sizeText || b.size || "");
+      const provider = stripExternalBrandLabel(b.provider || "MovieStreamBD Mirror") || "MovieStreamBD Mirror";
+      gatewayLinks.push({ url: cleanUrl, label, sizeText, provider, quality: b.quality || "" });
+    }
+
+    // 3. Collect Subtitle download links (like "English Subtitle" button)
+    const rawSubs = [
+      ...(Array.isArray(currentSubtitles) ? currentSubtitles : []),
+      ...(Array.isArray(ep?.subtitles) ? ep.subtitles : []),
+      ...(episodes.length <= 1 && Array.isArray(watchDetail?.subtitles) ? watchDetail.subtitles : [])
+    ];
+    const subLinks = [];
+    const seenSub = new Set();
+    for (const sub of rawSubs) {
+      const cleanUrl = sanitizeInlineDlUrl(sub?.url || sub?.src || "");
+      if (!cleanUrl || seenSub.has(cleanUrl)) continue;
+      const label = String(sub?.label || sub?.language || sub?.lang || "").trim() || "Subtitle";
+      const labelKey = label.toLowerCase();
+      if (seenSub.has(`lbl:${labelKey}`)) continue;
+      seenSub.add(cleanUrl);
+      seenSub.add(`lbl:${labelKey}`);
+      subLinks.push({
+        url: cleanUrl,
+        label: /subtitle/i.test(label) ? label : `${label} Subtitle`
+      });
+      if (subLinks.length >= 2) break;
+    }
+
+    const totalCount = mp4Links.length + gatewayLinks.length + subLinks.length;
+    if (!totalCount && !loadingStream && isWatchUpcoming(watchDetail)) {
+      box.hidden = true;
+      return;
+    }
+
+    box.hidden = false;
+    const se = Number(ep?.seasonNumber ?? ep?.se ?? 0) || 0;
+    const epNum = Number(ep?.episodeNumber ?? ep?.number ?? epIdx + 1) || (epIdx + 1);
+    const epBadge = episodes.length > 1
+      ? `<span class="cv-watch-dl-ep-badge">${se > 0 ? `S${String(se).padStart(2, "0")} · ` : ""}EP ${String(epNum).padStart(2, "0")}</span>`
+      : "";
+
+    const cloudIcon = '<svg class="cv-dl-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 13v8"/><path d="m8 17 4 4 4-4"/><path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/></svg>';
+
+    const mp4Html = mp4Links
+      .map(s => {
+        const sub = [s.sizeText || "Direct MP4", s.langText, s.isTrailer ? "Trailer" : ""].filter(Boolean).join(" · ");
+        const extAttrs = s.isExternal ? ' referrerpolicy="no-referrer" rel="noopener noreferrer"' : "";
+        return `<a class="cv-watch-dl-btn is-direct" href="${esc(s.href)}" download="${esc(s.fname)}" data-inline-mp4="${esc(s.quality)}"${extAttrs}>
+          ${cloudIcon}
+          <span class="cv-watch-dl-btn-txt"><b>Download ${esc(s.quality)}</b><small>${esc(sub)}</small></span>
+          <i class="cv-watch-dl-arrow" aria-hidden="true">↓</i>
+        </a>`;
+      })
+      .join("");
+
+    const gatewayHtml = gatewayLinks
+      .map(b => {
+        const sub = [b.sizeText, b.provider].filter(Boolean).join(" · ");
+        return `<a class="cv-watch-dl-btn is-mirror" href="${esc(b.url)}" data-mlbd-gateway="1">
+          ${cloudIcon}
+          <span class="cv-watch-dl-btn-txt"><b>${esc(b.label)}</b><small>${esc(sub)}</small></span>
+          <i class="cv-watch-dl-arrow" aria-hidden="true">↗</i>
+        </a>`;
+      })
+      .join("");
+
+    const subHtml = subLinks
+      .map(s => `<a class="cv-watch-dl-btn is-sub" href="${esc(s.url)}" download rel="noopener noreferrer">
+          ${cloudIcon}
+          <span class="cv-watch-dl-btn-txt"><b>${esc(s.label)}</b><small>VTT / SRT Caption</small></span>
+          <i class="cv-watch-dl-arrow" aria-hidden="true">↓</i>
+        </a>`)
+      .join("");
+
+    const bodyHtml = totalCount
+      ? `<div class="cv-watch-dl-grid">${mp4Html}${gatewayHtml}${subHtml}</div>${loadingStream && !mp4Links.length ? `<div class="cv-watch-dl-hint">Checking direct MP4 server links…</div>` : ""}`
+      : loadingStream
+        ? `<div class="cv-watch-dl-loading">Loading download links…</div>`
+        : `<div class="cv-watch-dl-hint">এই ভিডিওর সরাসরি ডাউনলোড লিংক এখনো পাওয়া যায়নি। অন্য Audio Dub বা Episode চেষ্টা করুন।</div>`;
+
+    const primaryMp4 = mp4Links.find(x => !x.isTrailer) || mp4Links[0] || null;
+    const quickBarHtml = primaryMp4
+      ? `<div class="cv-watch-dl-quick">
+          <a class="cv-watch-dl-primary" href="${esc(primaryMp4.href)}" download="${esc(primaryMp4.fname)}" data-inline-mp4="${esc(primaryMp4.quality)}"${primaryMp4.isExternal ? ' referrerpolicy="no-referrer" rel="noopener noreferrer"' : ""}>
+            <span>⚡ ONE CLICK DOWNLOAD · ${esc(primaryMp4.quality)}<small>${esc([primaryMp4.sizeText || "Direct Server", primaryMp4.langText || "Direct MP4"].filter(Boolean).join(" · "))}</small></span>
+            <b aria-hidden="true">↓</b>
+          </a>
+          <button type="button" class="cv-watch-dl-offline" data-inline-offline-save="1">
+            <span>📥 SAVE OFFLINE<small>Watch without internet</small></span>
+            <b aria-hidden="true">▶</b>
+          </button>
+        </div>`
+      : "";
+
+    const dlCenterQs = new URLSearchParams({
+      path: String(path || ""),
+      title: String(watchDetail?.title || requestedTitle || ""),
+      episode: String(epIdx)
+    });
+
+    box.innerHTML = `
+      <div class="cv-watch-vlc-tip">
+        <span>🔇 মুভি প্লে করলে সাউন্ড না আসলে <b>VLC Player</b> দিয়ে প্লে করুন — সমস্যা ঠিক হবে।</span>
+        <a href="https://www.videolan.org/vlc/" target="_blank" rel="noopener noreferrer" class="cv-vlc-chip">▶ VLC Player ডাউনলোড</a>
+      </div>
+      <div class="cv-watch-dl-head">
+        <div class="cv-watch-dl-title">
+          <span aria-hidden="true">👇</span>
+          <h2>DOWNLOAD LINKS</h2>
+          <span aria-hidden="true">👇</span>
+          ${epBadge}
+        </div>
+        <a id="cvWatchDlCenterLink" class="cv-watch-dl-center" href="download.html?${esc(dlCenterQs.toString())}">More Options ↗</a>
+      </div>
+      ${quickBarHtml}
+      ${bodyHtml}
+      <div class="cv-watch-dl-foot">MovieStreamBD · Direct &amp; Verified Mirror Downloads</div>
+    `;
   }
 
   function syncPlayerUiState() {
@@ -934,6 +1216,7 @@
     currentPlayableSources = [];
     currentSubtitles = [];
     refreshOfflineBar();
+    renderInlineWatchDownloads(idx, { loadingStream: true });
 
     const se = Number(ep.seasonNumber ?? ep.se ?? 0) || 0;
     const epNum = ep.ep != null ? Number(ep.ep) : Number(ep.episodeNumber ?? ep.number ?? 1);
@@ -1234,6 +1517,10 @@
           (upcomingTitle
             ? "This title is Upcoming / Coming Soon and does not have a playable video yet."
             : "No direct video stream is available on this server right now. Tap Watch Official Trailer or Retry Stream.");
+        renderInlineWatchDownloads(idx, {
+          loadingStream: false,
+          extraDownloadButtons: Array.isArray(payload?.downloadButtons) ? payload.downloadButtons : []
+        });
         renderStageRetry(errText);
         return;
       }
@@ -1253,6 +1540,10 @@
       currentPlayableSources = directSources;
       currentSubtitles = subtitles;
       refreshOfflineBar();
+      renderInlineWatchDownloads(idx, {
+        loadingStream: false,
+        extraDownloadButtons: Array.isArray(payload?.downloadButtons) ? payload.downloadButtons : []
+      });
 
       const mountEmbedFallbackStage = embedList => {
         if (!Array.isArray(embedList) || !embedList.length) return false;
@@ -1448,6 +1739,7 @@
         }
         const msg = `Stream connection failed (${err?.message || "Network error"}). Tap Retry or try another audio dub.`;
         if (streamMsg) streamMsg.textContent = msg;
+        renderInlineWatchDownloads(idx, { loadingStream: false });
         const stage = root.querySelector(".cv-player-stage");
         if (stage) {
           stage.querySelector(".cv-stage-loading")?.remove();
@@ -2170,6 +2462,8 @@
                   <button type="button" id="cvOfflineRemoveBtn" class="cv-util-pill" style="padding:6px 12px" hidden>Delete</button>
                 </div>
               </div>
+
+              <section id="cvWatchDownloadsBox" class="cv-watch-dl-box" aria-label="Download links"></section>
             </div>
           </div>
 
@@ -2225,6 +2519,21 @@
 
       syncWatchlistButtons();
       renderEpisodeButtons(seasonGroups);
+      renderInlineWatchDownloads(initialEpIdx, { loadingStream: true });
+
+      $("#cvWatchDownloadsBox")?.addEventListener("click", e => {
+        const offTrigger = e.target.closest("[data-inline-offline-save]");
+        if (offTrigger) {
+          e.preventDefault();
+          triggerWatchOfflineAction();
+          return;
+        }
+        const mp4Link = e.target.closest("[data-inline-mp4]");
+        if (mp4Link) {
+          const q = mp4Link.dataset.inlineMp4 || "MP4";
+          showToast(`Direct Download শুরু হয়েছে (${q})…`);
+        }
+      });
 
       // Wire controls
       $("#cvToggleInfoBtn")?.addEventListener("click", e => {
