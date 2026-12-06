@@ -45,6 +45,10 @@ import {
   paginateCatalogItems,
   resolveRankingCategoryPath
 } from "../../../lib/catalog-rules.js";
+import {
+  passesPlatformContentRules,
+  resolvePlatformSpec
+} from "../../../lib/platform-rules.js";
 
 const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
 const CINEPULSE_ROUTES = {
@@ -736,6 +740,85 @@ export async function onRequest(context) {
         maxPage: Boolean(mbRes.value?.hasMore || mlbdRes.value?.hasMore) ? page + 1 : page,
         hasMore: Boolean(mbRes.value?.hasMore || mlbdRes.value?.hasMore)
       }, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
+    }
+
+    if (legacy === "platform") {
+      const pName = String(query.get("name") || query.get("platform") || "Netflix").trim();
+      const pPage = Math.max(1, Math.min(200, Math.floor(Number(query.get("page")) || 1)));
+      const reqSource = String(query.get("source") || "all").trim().toLowerCase() || "all";
+      const spec = resolvePlatformSpec(pName);
+      const slugs = Array.isArray(spec.mlbdSlugs) ? spec.mlbdSlugs.filter(Boolean) : [];
+
+      const fetchMlbdPlatform = async () => {
+        if (reqSource === "moviebox" || !slugs.length) return null;
+        for (const slug of slugs) {
+          try {
+            const res = await withCap(getMlbdCatalog({ path: slug, page: pPage }), 8000, null);
+            if (Array.isArray(res?.items) && res.items.length > 0) return res;
+          } catch {}
+        }
+        return null;
+      };
+
+      const [mlRes, mbRes] = await Promise.allSettled([
+        fetchMlbdPlatform(),
+        reqSource !== "movielinkbd" && spec.mbName
+          ? withCap(
+              handleMovieBoxRoute("platform", new URLSearchParams({ platform: spec.mbName, page: String(pPage) })),
+              8000,
+              null
+            )
+          : Promise.resolve(null)
+      ]);
+
+      const mlVal = mlRes.status === "fulfilled" ? mlRes.value : null;
+      const mbVal = mbRes.status === "fulfilled" ? mbRes.value : null;
+      const mlItems = Array.isArray(mlVal?.items) ? mlVal.items : [];
+      const mbItems = Array.isArray(mbVal?.items) ? mbVal.items : [];
+
+      let cpItems = [];
+      if (!mlItems.length && !mbItems.length && env?.CINEPULSE_API_KEY) {
+        const cpPlat = await tryCinePulseFallback("platform", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+        if (Array.isArray(cpPlat?.items)) cpItems = cpPlat.items;
+      }
+
+      const rawCombined = [...mlItems, ...mbItems, ...cpItems];
+      const seen = new Set();
+      const deduped = [];
+      for (const item of rawCombined) {
+        if (!item) continue;
+        const kind = item?.isSeries ? "s" : "m";
+        const titleKey = normalizeCatalogTitleKey(item?.title || "", { preserveSeason: true });
+        const key = (titleKey.length >= 3 ? `${kind}:${titleKey}` : "") || item?.path || String(item?.id || item?.title || "").trim().toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        deduped.push(item);
+      }
+      const filtered = deduped.filter(x => passesPlatformContentRules(x, spec.key));
+      const finalItems = sortByReleaseNewest(filtered.length ? filtered : mlItems.filter(x => x && !isNigerianContent(x))).map(item => ({
+        ...item,
+        platform: spec.label
+      }));
+
+      const rawMbTotal = Number(mbVal?.totalPages || mbVal?.maxPage || 1);
+      const mbTotal = isPlaceholderTotalCount(rawMbTotal * 30) ? (mbVal?.hasMore ? pPage + 1 : pPage) : rawMbTotal;
+      const mlTotal = Number(mlVal?.maxPage || mlVal?.totalPages || 1);
+      const totalPages = finalItems.length > 0 ? Math.max(mbTotal, mlTotal, finalItems.length >= 16 ? pPage + 1 : pPage) : pPage;
+
+      return json(
+        {
+          ok: true,
+          platform: spec.label,
+          key: spec.key,
+          page: pPage,
+          totalPages,
+          maxPage: totalPages,
+          hasMore: finalItems.length > 0 && pPage < totalPages,
+          items: finalItems
+        },
+        200,
+        finalItems.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store"
+      );
     }
 
     if (legacy === "ranking") {

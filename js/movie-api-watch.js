@@ -1301,7 +1301,7 @@
           }
           if (!payload) {
             const streamFetchUrl = `/api/movie-api/stream?${cacheKey}${bypassCache ? "&fresh=1" : ""}`;
-            ({ res: r, data: payload } = await safeFetchJson(streamFetchUrl, { cache: bypassCache ? "no-store" : "default" }));
+            ({ res: r, data: payload } = await safeFetchJson(streamFetchUrl, { cache: bypassCache ? "no-store" : "default", timeoutMs: 22000 }));
             if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length && !payload?.isTrailer) {
               streamCache.set(cacheKey, { payload, at: Date.now() });
             }
@@ -1513,13 +1513,14 @@
 
       const retryCount = Number(opts.retryCount || 0);
       if (!sources.length) {
-        if (retryCount < 1 && (!r.ok || payload?.retryable || /busy|rate|429/i.test(String(payload?.message || payload?.error || "")))) {
-          if (streamMsg) streamMsg.textContent = "Connecting to backup video server…";
+        const isUpcomingItem = isWatchUpcoming(watchDetail);
+        if (!isUpcomingItem && retryCount < 2 && (!r.ok || payload?.retryable !== false || /busy|rate|429|timeout|unavailable/i.test(String(payload?.message || payload?.error || "")))) {
+          if (streamMsg) streamMsg.textContent = retryCount === 0 ? "Connecting to backup video server…" : "Retrying fresh video link…";
           setTimeout(() => {
             if (reqId === streamReqId) {
-              playEpisode(idx, { ...opts, retryCount: retryCount + 1 });
+              playEpisode(idx, { ...opts, retryCount: retryCount + 1, bypassCache: true });
             }
-          }, 1400);
+          }, retryCount === 0 ? 900 : 1800);
           return;
         }
         const upcomingTitle = isWatchUpcoming(watchDetail);
@@ -1633,8 +1634,25 @@
         return;
       }
 
-      const handleAllDirectSourcesFailed = async () => {
+      const handleAllDirectSourcesFailed = async failCtx => {
         if (reqId !== streamReqId) return true;
+        if (!opts.freshStreamRetried && !isWatchUpcoming(watchDetail)) {
+          if (streamMsg) streamMsg.textContent = "Refreshing video server link automatically…";
+          const resumeSec = Math.max(0, Number(failCtx?.resumeAt || video?.currentTime || 0));
+          setTimeout(() => {
+            if (reqId === streamReqId) {
+              playEpisode(idx, {
+                ...opts,
+                retryCount: 0,
+                bypassCache: true,
+                freshStreamRetried: true,
+                seekTo: resumeSec,
+                autoplay: true
+              });
+            }
+          }, 600);
+          return true;
+        }
         if (embedSources.length) {
           return mountEmbedFallbackStage(embedSources);
         }
@@ -1742,11 +1760,11 @@
     } catch (err) {
       if (reqId === streamReqId) {
         const retryCount = Number(opts.retryCount || 0);
-        if (retryCount < 1) {
-          if (streamMsg) streamMsg.textContent = "Reconnecting to video stream…";
+        if (retryCount < 2) {
+          if (streamMsg) streamMsg.textContent = retryCount === 0 ? "Reconnecting to video stream…" : "Fetching fresh stream link…";
           setTimeout(() => {
-            if (reqId === streamReqId) playEpisode(idx, { ...opts, retryCount: retryCount + 1 });
-          }, 1400);
+            if (reqId === streamReqId) playEpisode(idx, { ...opts, retryCount: retryCount + 1, bypassCache: true });
+          }, retryCount === 0 ? 1000 : 1800);
           return;
         }
         const msg = `Stream connection failed (${err?.message || "Network error"}). Tap Retry or try another audio dub.`;

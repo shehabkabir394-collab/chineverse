@@ -164,9 +164,11 @@
       try {
         const u = new URL(String(rawUrl || ""), location.origin);
         const hostPart = u.origin !== location.origin ? u.hostname : "";
-        return `${hostPart}${u.pathname}:${u.searchParams.get("res") || ""}:${String(u.searchParams.get("t") || u.searchParams.get("mb") || "").slice(0, 12)}`;
+        const tok = String(u.searchParams.get("t") || u.searchParams.get("mb") || "");
+        const sig = tok.length > 24 ? `${tok.slice(12, 24)}:${tok.slice(-12)}` : tok;
+        return `${hostPart}${u.pathname}:${u.searchParams.get("res") || ""}:${sig}`;
       } catch {
-        return String(rawUrl || "").slice(0, 48);
+        return String(rawUrl || "").slice(-48);
       }
     };
 
@@ -858,17 +860,26 @@
         });
         if (token !== sourceToken) return;
         probeInfo = { status: pr.status, contentType: pr.headers.get("content-type") || "", redirected: pr.redirected };
-        if ((pr.status >= 500 || pr.status === 429) && !retriedUrls.has(failed.url)) {
+        if ((pr.status >= 500 || pr.status === 429 || pr.status === 408) && !retriedUrls.has(failed.url)) {
           retriedUrls.add(failed.url);
           const sep = failed.url.includes("?") ? "&" : "?";
           const retrySrc = { ...failed, url: failed.url + sep + "_r=" + Date.now() };
           setTimeout(() => {
             if (token === sourceToken) setSource(retrySrc, true, true, resumeAt);
-          }, 600);
+          }, 700);
           return;
         }
       } catch (e) {
         probeInfo = { fetchError: e?.message || "network error" };
+        if (!retriedUrls.has(failed.url)) {
+          retriedUrls.add(failed.url);
+          const sep = failed.url.includes("?") ? "&" : "?";
+          const retrySrc = { ...failed, url: failed.url + sep + "_r=" + Date.now() };
+          setTimeout(() => {
+            if (token === sourceToken) setSource(retrySrc, true, true, resumeAt);
+          }, 800);
+          return;
+        }
       }
       if (token !== sourceToken) return;
       failedSources.add(failed.url);
@@ -948,23 +959,52 @@
     function loadHlsLibrary() {
       if (window.Hls) return Promise.resolve(window.Hls);
       if (window.__odHlsPromise) return window.__odHlsPromise;
-      window.__odHlsPromise = new Promise((resolve, reject) => {
-        const script = document.createElement("script");
-        script.src = "https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js";
-        script.crossOrigin = "anonymous";
-        script.onload = () => {
-          if (window.Hls) resolve(window.Hls);
-          else {
-            window.__odHlsPromise = null;
-            reject(new Error("HLS library unavailable"));
+      const cdnUrls = [
+        "https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js",
+        "https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.6.15/hls.min.js",
+        "https://unpkg.com/hls.js@1.6.15/dist/hls.min.js"
+      ];
+      const tryLoadOne = url =>
+        new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          let done = false;
+          const timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            try { script.remove(); } catch {}
+            reject(new Error("hls.js load timeout"));
+          }, 7000);
+          script.src = url;
+          script.crossOrigin = "anonymous";
+          script.onload = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (window.Hls) resolve(window.Hls);
+            else reject(new Error("HLS library unavailable"));
+          };
+          script.onerror = err => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try { script.remove(); } catch {}
+            reject(err || new Error("Failed to load hls.js"));
+          };
+          document.head.appendChild(script);
+        });
+      window.__odHlsPromise = (async () => {
+        let lastErr = null;
+        for (const url of cdnUrls) {
+          if (window.Hls) return window.Hls;
+          try {
+            return await tryLoadOne(url);
+          } catch (e) {
+            lastErr = e;
           }
-        };
-        script.onerror = err => {
-          window.__odHlsPromise = null;
-          reject(err || new Error("Failed to load hls.js"));
-        };
-        document.head.appendChild(script);
-      });
+        }
+        window.__odHlsPromise = null;
+        throw lastErr || new Error("Failed to load hls.js");
+      })();
       return window.__odHlsPromise;
     }
 
@@ -1192,7 +1232,7 @@
         return pool[0];
       }
       const ac = new AbortController();
-      const timeout = setTimeout(() => ac.abort(), 750);
+      const timeout = setTimeout(() => ac.abort(), 1800);
       try {
         const probes = pool.map(src => {
           const isHls = isHlsSource(src);
@@ -1448,12 +1488,17 @@
                     initHls(false);
                     return;
                   }
-                  if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetRetries < 2 && !isHardHttpFailure) {
+                  if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetRetries < 3 && !isHardHttpFailure) {
                     hlsNetRetries += 1;
-                    try {
-                      activeHls.startLoad(Math.max(-1, video.currentTime || lastKnownTime || -1));
-                      return;
-                    } catch {}
+                    const delayMs = hlsNetRetries === 1 ? 450 : hlsNetRetries === 2 ? 950 : 1600;
+                    const resumePos = Math.max(-1, video.currentTime || lastKnownTime || -1);
+                    setTimeout(() => {
+                      if (token !== sourceToken || !activeHls) return;
+                      try {
+                        activeHls.startLoad(resumePos);
+                      } catch {}
+                    }, delayMs);
+                    return;
                   }
                   if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsNetRetries < 2) {
                     hlsNetRetries += 1;

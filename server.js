@@ -127,6 +127,26 @@ try {
   dns.setDefaultResultOrder("ipv4first");
 } catch {}
 
+process.on("unhandledRejection", err => {
+  console.warn("[unhandledRejection]", err?.code || err?.name || "", err?.message || err);
+});
+process.on("uncaughtException", err => {
+  const code = String(err?.code || "");
+  const msg = String(err?.message || "");
+  if (
+    code === "ERR_INVALID_STATE" ||
+    code === "ERR_STREAM_PREMATURE_CLOSE" ||
+    code === "ERR_STREAM_DESTROYED" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    /Controller is already closed/i.test(msg)
+  ) {
+    console.warn("[uncaughtException:recovered]", code, msg);
+    return;
+  }
+  console.error("[uncaughtException]", err);
+});
+
 const app = express();
 const gzipAsync = promisify(gzip);
 const RAW_PORT = process.env.PORT;
@@ -981,7 +1001,21 @@ async function fetchUpstreamMedia(targetUrl, method, headers, clientAbortSignal,
     }
   }
 
+  let isHardDeletedHtml403 = false;
+  if (upstream && upstream.status === 403 && !isMovieboxReq && /workers\.dev/i.test(targetUrl)) {
+    const ct403 = String(upstream.headers.get("content-type") || "").toLowerCase();
+    if (ct403.includes("text/html")) {
+      try {
+        const peekTxt = (await upstream.clone().text()).slice(0, 1024);
+        if (/file\s+deleted|not\s+found|expired\s+link/i.test(peekTxt)) {
+          isHardDeletedHtml403 = true;
+        }
+      } catch {}
+    }
+  }
+
   const shouldTryCurlFallback =
+    !isHardDeletedHtml403 &&
     Boolean(isMovieboxReq || /movielink/i.test(initialRef) || isMlbdUpstreamUrl(targetUrl)) &&
     (!upstream || upstream.status === 403 || upstream.status === 429);
   if (shouldTryCurlFallback) {
@@ -3008,8 +3042,10 @@ app.all("/api/movie-api/download-file", async (req, res) => {
 });
 
 const cdnSpeedCache = new Map();
+const urlProbeCache = new Map();
 const urlSizeCache = new Map();
 const CDN_SPEED_TTL_MS = 120000;
+const URL_PROBE_FAIL_TTL_MS = 20000;
 
 function resolveProbeTargetForSource(src) {
   const rawUrl = String(src?.proxyUrl || src?.url || "").trim();
@@ -3100,17 +3136,22 @@ function setCachedStreamResolution(key, payload) {
 
 async function probeSingleSourceSpeed(probe) {
   if (!probe?.targetUrl || !probe?.hostKey) return null;
-  const cacheKey = `${probe.hostKey}:${probe.isPlaylist ? "hls" : "mp4"}`;
-  const cached = cdnSpeedCache.get(cacheKey);
-  if (cached && Date.now() - cached.checkedAt < CDN_SPEED_TTL_MS) {
-    const exactSize = urlSizeCache.get(probe.targetUrl);
-    return {
-      ...cached,
-      contentLength: exactSize && Date.now() - exactSize.checkedAt < CDN_SPEED_TTL_MS ? exactSize.contentLength : 0
-    };
+  const hostCacheKey = `${probe.hostKey}:${probe.isPlaylist ? "hls" : "mp4"}`;
+  const urlKey = `${probe.isPlaylist ? "hls" : "mp4"}:${probe.targetUrl}`;
+  const cachedUrl = urlProbeCache.get(urlKey);
+  if (cachedUrl) {
+    const ttl = cachedUrl.ok ? CDN_SPEED_TTL_MS : URL_PROBE_FAIL_TTL_MS;
+    if (Date.now() - cachedUrl.checkedAt < ttl) {
+      const exactSize = urlSizeCache.get(probe.targetUrl);
+      return {
+        ...cachedUrl,
+        contentLength: exactSize && Date.now() - exactSize.checkedAt < CDN_SPEED_TTL_MS ? exactSize.contentLength : (cachedUrl.contentLength || 0)
+      };
+    }
+    urlProbeCache.delete(urlKey);
   }
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 500);
+  const timer = setTimeout(() => ac.abort(), 1800);
   const t0 = performance.now();
   const canTryDirectNoReferer = !probe.isPlaylist && !isKnownProtectedMediaHost(probe.targetUrl);
   try {
@@ -3206,29 +3247,47 @@ async function probeSingleSourceSpeed(probe) {
       directOk: directCheck.directOk,
       directCors: directCheck.directCors,
       directAttachment: Boolean(directCheck.directAttachment),
-      checkedAt: probeOk ? Date.now() : Date.now() - Math.max(0, CDN_SPEED_TTL_MS - 15000)
+      checkedAt: Date.now(),
+      contentLength: exactBytes
     };
-    if (cdnSpeedCache.size >= 200) {
-      const firstKey = cdnSpeedCache.keys().next().value;
-      if (firstKey) cdnSpeedCache.delete(firstKey);
+    if (urlProbeCache.size >= 500) {
+      const firstUrlKey = urlProbeCache.keys().next().value;
+      if (firstUrlKey) urlProbeCache.delete(firstUrlKey);
     }
-    cdnSpeedCache.set(cacheKey, result);
+    urlProbeCache.set(urlKey, result);
+    if (probeOk) {
+      if (cdnSpeedCache.size >= 200) {
+        const firstKey = cdnSpeedCache.keys().next().value;
+        if (firstKey) cdnSpeedCache.delete(firstKey);
+      }
+      cdnSpeedCache.set(hostCacheKey, result);
+    }
     return { ...result, contentLength: exactBytes };
-  } catch {
-    const failRes = {
-      ok: false,
+  } catch (err) {
+    const isTimeout = err?.name === "AbortError" || err?.name === "TimeoutError";
+    const hostHint = cdnSpeedCache.get(hostCacheKey);
+    const softRes = {
+      // Do not mark a working CDN hard-dead just because a quick probe timed out
+      ok: isTimeout ? true : false,
       status: 0,
-      latencyMs: 2400,
+      latencyMs: isTimeout ? Math.max(1200, Math.min(2200, Number(hostHint?.latencyMs || 1800))) : 2400,
       totalMs: 2400,
       bytes: 0,
       bps: 0,
       directOk: false,
       directCors: false,
       directAttachment: false,
-      checkedAt: Date.now() - Math.max(0, CDN_SPEED_TTL_MS - 15000)
+      checkedAt: Date.now(),
+      contentLength: 0
     };
-    cdnSpeedCache.set(cacheKey, failRes);
-    return { ...failRes, contentLength: 0 };
+    if (!isTimeout) {
+      if (urlProbeCache.size >= 500) {
+        const firstUrlKey = urlProbeCache.keys().next().value;
+        if (firstUrlKey) urlProbeCache.delete(firstUrlKey);
+      }
+      urlProbeCache.set(urlKey, softRes);
+    }
+    return softRes;
   } finally {
     clearTimeout(timer);
   }
@@ -3247,20 +3306,20 @@ async function probeAndRankStreamPayload(payload) {
     src,
     probe: (src?.type === "embed" || src?.format === "embed") ? null : resolveProbeTargetForSource(src)
   }));
-  const uniqueCacheKeys = new Map();
+  const uniqueProbeKeys = new Map();
   for (const item of probedTargets) {
     if (!item.probe) continue;
-    const ck = `${item.probe.hostKey}:${item.probe.isPlaylist ? "hls" : "mp4"}`;
-    if (!uniqueCacheKeys.has(ck) && uniqueCacheKeys.size < 6) {
-      uniqueCacheKeys.set(ck, item.probe);
+    const pk = `${item.probe.isPlaylist ? "hls" : "mp4"}:${item.probe.targetUrl}`;
+    if (!uniqueProbeKeys.has(pk) && uniqueProbeKeys.size < 6) {
+      uniqueProbeKeys.set(pk, item.probe);
     }
   }
   const probeResults = new Map();
-  if (uniqueCacheKeys.size > 0) {
+  if (uniqueProbeKeys.size > 0) {
     await Promise.allSettled(
-      [...uniqueCacheKeys.entries()].map(async ([ck, p]) => {
+      [...uniqueProbeKeys.entries()].map(async ([pk, p]) => {
         const res = await probeSingleSourceSpeed(p);
-        if (res) probeResults.set(ck, res);
+        if (res) probeResults.set(pk, res);
       })
     );
   }
@@ -3279,8 +3338,8 @@ async function probeAndRankStreamPayload(payload) {
         }
       };
     }
-    const ck = probe ? `${probe.hostKey}:${probe.isPlaylist ? "hls" : "mp4"}` : "";
-    const stats = ck ? probeResults.get(ck) : null;
+    const pk = probe ? `${probe.isPlaylist ? "hls" : "mp4"}:${probe.targetUrl}` : "";
+    const stats = pk ? probeResults.get(pk) : null;
     const cachedUrlSize = probe?.targetUrl ? urlSizeCache.get(probe.targetUrl) : null;
     const exactUrlLen =
       cachedUrlSize && Date.now() - cachedUrlSize.checkedAt < CDN_SPEED_TTL_MS
@@ -5054,30 +5113,43 @@ async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new U
   const spec = resolvePlatformSpec(rawPlatform);
   const pPage = Math.max(1, Number(page) || 1);
   const reqSource = String(query?.get?.("source") || "all").trim().toLowerCase() || "all";
-  const mlbdSlug = Array.isArray(spec.mlbdSlugs) && spec.mlbdSlugs.length ? spec.mlbdSlugs[0] : "";
+  const mlbdSlugs = Array.isArray(spec.mlbdSlugs) ? spec.mlbdSlugs.filter(Boolean) : [];
+  const mlbdSlug = mlbdSlugs[0] || "";
   const needsAppleExcl = ["zee5", "sonyliv", "jiohotstar", "hoichoi"].includes(spec.key);
 
+  const fetchMlbdPlatformWithSlugFallback = async () => {
+    if (reqSource === "moviebox" || !mlbdSlugs.length) return null;
+    for (const slug of mlbdSlugs) {
+      try {
+        const r = await Promise.race([
+          getMlbdCatalog({ path: slug, page: pPage }),
+          new Promise(res => setTimeout(() => res(null), 7500))
+        ]);
+        if (Array.isArray(r?.items) && r.items.length > 0) return r;
+      } catch {}
+    }
+    return null;
+  };
+
   const [mlbdRes, mbRes, appleCuratedRes, cpPlatRes, cpOttRes, vivamaxExcl, appleExcl] = await Promise.allSettled([
-    reqSource !== "moviebox" && mlbdSlug
+    fetchMlbdPlatformWithSlugFallback(),
+    reqSource !== "movielinkbd" && spec.mbName
       ? Promise.race([
-          getMlbdCatalog({ path: mlbdSlug, page: pPage }),
-          new Promise(r => setTimeout(() => r(null), 9500))
+          handleMovieBoxRoute("platform", new URLSearchParams({ platform: spec.mbName, page: String(pPage) })),
+          new Promise(res => setTimeout(() => res(null), 7000))
         ])
       : Promise.resolve(null),
-    reqSource !== "movielinkbd" && spec.mbName
-      ? handleMovieBoxRoute("platform", new URLSearchParams({ platform: spec.mbName, page: String(pPage) }))
-      : Promise.resolve(null),
     spec.key === "appletv" && pPage === 1 && reqSource !== "movielinkbd"
-      ? getCuratedAppleTvPlusItems()
+      ? Promise.race([getCuratedAppleTvPlusItems(), new Promise(res => setTimeout(() => res([]), 4500))])
       : Promise.resolve([]),
     isCinePulseConfigured() && spec.mbName
-      ? fetchCinePulseApi("platform", new URLSearchParams({ platform: spec.key, page: String(pPage) }), { timeoutMs: 8000 })
+      ? fetchCinePulseApi("platform", new URLSearchParams({ platform: spec.key, page: String(pPage) }), { timeoutMs: 6500 })
       : Promise.resolve(null),
     isCinePulseConfigured() && mlbdSlug
-      ? fetchCinePulseApi("catalog", new URLSearchParams({ category: mlbdSlug, page: String(pPage), source: reqSource }), { timeoutMs: 8000 })
+      ? fetchCinePulseApi("catalog", new URLSearchParams({ category: mlbdSlug, page: String(pPage), source: reqSource }), { timeoutMs: 6500 })
       : Promise.resolve(null),
-    spec.key !== "vivamax" ? getMovieBoxExclusionSet("Vivamax") : Promise.resolve(null),
-    needsAppleExcl ? getMovieBoxExclusionSet("AppleTV") : Promise.resolve(null)
+    spec.key !== "vivamax" ? Promise.race([getMovieBoxExclusionSet("Vivamax"), new Promise(res => setTimeout(() => res(null), 2500))]) : Promise.resolve(null),
+    needsAppleExcl ? Promise.race([getMovieBoxExclusionSet("AppleTV"), new Promise(res => setTimeout(() => res(null), 2500))]) : Promise.resolve(null)
   ]);
 
   const mlbdVal = mlbdRes.status === "fulfilled" ? mlbdRes.value : null;
@@ -5105,11 +5177,18 @@ async function buildAccuratePlatformPayload(rawPlatform, page = 1, query = new U
     res.value.blockedTitles?.forEach(t => blockedTitles.add(t));
   }
 
-  const verified = await verifyPlatformItemsBatch(newestFirst, spec.key, {
-    maxVerify: 90,
-    timeoutMs: 6000,
+  let verified = await verifyPlatformItemsBatch(newestFirst, spec.key, {
+    maxVerify: 36,
+    timeoutMs: 2800,
     extraExclusions: { blockedIds, blockedTitles }
   });
+
+  // Never wipe out a live MLBD OTT page to 0 items due to strict external metadata lookup mismatches
+  if (!verified.length && mlbdItems.length > 0 && spec.key !== "appletv") {
+    verified = sortCatalogNewestFirst(mlbdItems).filter(
+      item => item && !isNigerianContent(item) && !isMusicOrClipSubject(item)
+    );
+  }
 
   const tagged = verified.map(item => compactCatalogCard({ ...item, platform: spec.label }));
   const rawMbTotal = Number(mbVal?.totalPages || mbVal?.maxPage || 1);
@@ -6382,7 +6461,34 @@ app.get(["/", "/index.html"], async (req, res, next) => {
     const cacheKey = `${tpl.sig}:${mergedHomeCache.builtAt}:${mergedHomeCache.payload?.heroSlot || 0}`;
     let hydratedCache = mergedHomeCache._hydratedHtml;
     if (!hydratedCache || hydratedCache.key !== cacheKey) {
-      const safeJson = mergedHomeCache.jsonStr
+      const p = mergedHomeCache.payload;
+      const trimShelfItems = (arr, limit = 12) => (Array.isArray(arr) ? arr.slice(0, limit) : []);
+      const leanCurated = p?.curated && typeof p.curated === "object"
+        ? Object.fromEntries(
+            Object.entries(p.curated).map(([k, v]) => [k, Array.isArray(v) ? v.slice(0, k === "top10" ? 10 : 12) : v])
+          )
+        : {};
+      const leanPayload = {
+        ...p,
+        banners: trimShelfItems(p?.banners, 8),
+        heroPool: trimShelfItems(p?.banners, 8),
+        trending: trimShelfItems(p?.trending, 12),
+        upcoming: trimShelfItems(p?.upcoming, 10),
+        mlbdTrending: trimShelfItems(p?.mlbdTrending, 12),
+        mlbdBangla: trimShelfItems(p?.mlbdBangla, 12),
+        mlbdLatest: trimShelfItems(p?.mlbdLatest, 16),
+        recentlyUploaded: trimShelfItems(p?.recentlyUploaded, 14),
+        sections: (Array.isArray(p?.sections) ? p.sections : []).map(s => ({
+          ...s,
+          items: trimShelfItems(s?.items, 12)
+        })),
+        mlbdSections: (Array.isArray(p?.mlbdSections) ? p.mlbdSections : []).map(s => ({
+          ...s,
+          items: trimShelfItems(s?.items, 12)
+        })),
+        curated: leanCurated
+      };
+      const safeJson = JSON.stringify(leanPayload)
         .replace(/</g, "\\u003c")
         .replace(/\u2028/g, "\\u2028")
         .replace(/\u2029/g, "\\u2029");
@@ -6567,14 +6673,14 @@ const warmStartupCaches = () => {
         getSwrJsonCached("api:hot-search:0", { freshMs: 120000, staleMs: 600000 }, () => handleMovieBoxRoute("hot-search", new URLSearchParams())).catch(() => {});
       }, 2500);
 
-      // Stagger secondary catalog warmups sequentially so they don't compete with initial user traffic
-      const staggerCats = ["/all", "/type/movies", "/type/series", "/language/hindi-dubbed", "/language/korean", "/southIndian", "/anime", "/language/bangla", "/new"];
+      // Stagger secondary catalog warmups gently so they never contend with initial page loads
+      const staggerCats = ["/type/movies", "/type/series", "/language/hindi-dubbed", "/language/korean", "/southIndian", "/anime"];
       setTimeout(async () => {
         for (const cat of staggerCats) {
           await warmCatalogRoute(cat);
-          await new Promise(r => setTimeout(r, 800));
+          await new Promise(r => setTimeout(r, 1600));
         }
-      }, 4500);
+      }, 8500);
     });
   });
 };
@@ -6584,6 +6690,14 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
     try { liveFeatures.cleanupAllHlsSessions(); } catch {}
     process.exit(0);
   });
+}
+
+// Preload disk snapshot synchronously before accepting connections so the very first request is instant
+if (!mergedHomeCache) {
+  const bootSnap = loadHomeSnapshotFromDisk();
+  if (bootSnap && hasCachedHomeContent(bootSnap)) {
+    mergedHomeCache = bootSnap;
+  }
 }
 
 if (IS_PORT_NUMBER) {

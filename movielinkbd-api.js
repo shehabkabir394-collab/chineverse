@@ -4025,6 +4025,8 @@ async function resolveLiveMlbdPathBySearch(hintTitle = "", cleanPath = "", yearH
   }
 }
 
+const mlbdDetailsInFlight = new Map();
+
 export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
   await ensureMlbdArchiveLoaded();
   const cleanPath = normalizeUpstreamPath(rawPath);
@@ -4037,7 +4039,25 @@ export async function getMlbdDetails(rawPath, hintTitle = "", extraOpts = {}) {
   if (!extraOpts?.bypassCache) {
     const cached = getCached(cacheKey);
     if (cached) return cached;
+    const inflight = mlbdDetailsInFlight.get(cacheKey);
+    if (inflight) return await inflight;
   }
+
+  const runPromise = getMlbdDetailsUncached(rawPath, cleanPath, cacheKey, hintTitle, extraOpts);
+  if (!extraOpts?.bypassCache) {
+    mlbdDetailsInFlight.set(cacheKey, runPromise);
+  }
+  try {
+    return await runPromise;
+  } finally {
+    if (mlbdDetailsInFlight.get(cacheKey) === runPromise) {
+      mlbdDetailsInFlight.delete(cacheKey);
+    }
+  }
+}
+
+async function getMlbdDetailsUncached(rawPath, cleanPath, cacheKey, hintTitle = "", extraOpts = {}) {
+  const dubLock = extraOpts?.dubLock ? "1" : "0";
 
   let page;
   let pageFetchErr = null;
@@ -4805,10 +4825,13 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
   let subtitles = Array.isArray(chosen?.subtitles) ? chosen.subtitles : [];
   let audioTracks = Array.isArray(chosen?.audioTracks) ? chosen.audioTracks : [];
 
-  // Retry bypassing cache only if initial result came from cached details (avoid double uncached fetch)
-  if (!sources.length && hadCachedDetail && !detail?.isUpcoming) {
+  // Retry once bypassing cache whenever initial details returned no sources (covers both stale cache & transient mirror hiccups)
+  if (!sources.length && !detail?.isUpcoming && (hadCachedDetail || !mlbdDirectMirrorsBlocked)) {
     try {
-      const fresh = await getMlbdDetails(path, title || detail?.title || "", { dubLock, bypassCache: true });
+      const fresh = await Promise.race([
+        getMlbdDetails(path, title || detail?.title || "", { dubLock, bypassCache: true }),
+        new Promise(r => setTimeout(() => r(null), 8500))
+      ]);
       if (fresh?.detail) {
         if (fresh.detail.source === "movielinkbd-bridge" && fresh.detail.subjectId) {
           const params = new URLSearchParams({
@@ -4968,6 +4991,7 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
 
   return {
     ok: true,
+    retryable: !sources.length && !detail?.isUpcoming,
     source: "movielinkbd",
     isTrailer: isTrailerOnly,
     stream: {

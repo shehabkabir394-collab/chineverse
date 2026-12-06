@@ -76,8 +76,8 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-5";
-const API_CACHE = "moviestreambd-api-v20261206-1";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-6";
+const API_CACHE = "moviestreambd-api-v20261206-2";
 
 const OFFLINE_CRITICAL_URLS = [
   "/saved.html",
@@ -88,10 +88,10 @@ const OFFLINE_CRITICAL_URLS = [
   "/css/cineverse-app-redesign.css?v=20261128-speed-1",
   "/css/movie-api-account.css?v=20261125-ui-3",
   "/css/liquid-glass-theme.css?v=20261206-ui-2",
-  "/js/player.js?v=20261205-fix-3",
+  "/js/player.js?v=20261206-fix-4",
   "/js/offline-downloads.js?v=20261206-offline-1",
   "/js/saved.js?v=20261128-speed-1",
-  "/js/movie-api-watch.js?v=20261206-fast-2",
+  "/js/movie-api-watch.js?v=20261206-fix-4",
   "/js/movie-api-discovery.js?v=20261130-cp-2",
   "/js/movie-api-account.js?v=20261206-fast-2"
 ];
