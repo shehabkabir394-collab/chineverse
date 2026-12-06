@@ -77,13 +77,15 @@ const CINEPULSE_ROUTES = {
 };
 
 function json(data, status = 200, cacheControl = "no-store") {
+  const isCacheable = Boolean(status === 200 && cacheControl && !/\bno-store\b/i.test(cacheControl));
+  const cdnHeader = isCacheable ? cacheControl : "no-store";
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": cacheControl,
-      "cdn-cache-control": "no-store",
-      "cloudflare-cdn-cache-control": "no-store",
+      "cdn-cache-control": cdnHeader,
+      "cloudflare-cdn-cache-control": cdnHeader,
       "x-content-type-options": "nosniff",
       "referrer-policy": "strict-origin-when-cross-origin"
     }
@@ -107,9 +109,11 @@ async function fetchMediaRange(targetUrl, method, reqHeaders) {
     Referer: MOVIEBOX_PLAYER_REFERER
   });
   const range = reqHeaders.get("range") || "";
+  const ifRange = reqHeaders.get("if-range") || "";
   const parsedRange = parseClientRangeHeader(range);
   const isResumeRange = Boolean(parsedRange && !parsedRange.isSuffix && parsedRange.start > 0);
   if (range) headers.set("range", range);
+  if (ifRange) headers.set("if-range", ifRange);
 
   let upstream = await fetchWithConnectTimeout(targetUrl, method, headers, 30000);
   if (upstream.status === 403) {
@@ -385,7 +389,7 @@ async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader) {
   target.search = cpQuery.toString();
   const res = await fetch(target.toString(), {
     headers: { accept: acceptHeader || "application/json", "x-api-key": apiKey },
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(6000)
   });
   if (!res.ok) return null;
   const raw = await res.json();
@@ -404,19 +408,27 @@ async function withEdgeSwrCache(cacheUrl, { freshMs = 120000, staleMs = 1800000,
   const cachedAt = cachedRes ? Number(cachedRes.headers.get("x-edge-cached-at") || 0) : 0;
   const ageMs = cachedAt > 0 ? Math.max(0, now - cachedAt) : staleMs + 1;
 
+  const makeEdgeStorableResponse = res => {
+    const storeTtlSec = Math.max(60, Math.ceil(staleMs / 1000));
+    const storeHdrs = new Headers(res.headers);
+    storeHdrs.set("x-edge-cached-at", String(Date.now()));
+    storeHdrs.set("cache-control", `public, max-age=${storeTtlSec}`);
+    storeHdrs.delete("cdn-cache-control");
+    storeHdrs.delete("cloudflare-cdn-cache-control");
+    storeHdrs.delete("set-cookie");
+    storeHdrs.delete("x-edge-skip");
+    return new Response(res.clone().body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: storeHdrs
+    });
+  };
+
   const refreshAndStore = async () => {
     const res = await buildResponseFn();
     if (res && res.status === 200 && res.headers.get("x-edge-skip") !== "1") {
       try {
-        const cloneHdrs = new Headers(res.headers);
-        cloneHdrs.set("x-edge-cached-at", String(Date.now()));
-        cloneHdrs.delete("x-edge-skip");
-        const toStore = new Response(res.clone().body, {
-          status: res.status,
-          statusText: res.statusText,
-          headers: cloneHdrs
-        });
-        await edgeCache.put(cacheReq, toStore);
+        await edgeCache.put(cacheReq, makeEdgeStorableResponse(res));
       } catch {}
     }
     return res;
@@ -424,6 +436,7 @@ async function withEdgeSwrCache(cacheUrl, { freshMs = 120000, staleMs = 1800000,
 
   if (cachedRes && ageMs < freshMs) {
     const hdrs = new Headers(cachedRes.headers);
+    hdrs.set("cache-control", `public, max-age=60, s-maxage=${Math.max(60, Math.ceil(freshMs / 1000))}, stale-while-revalidate=${Math.max(300, Math.ceil(staleMs / 1000))}`);
     hdrs.set("x-edge-cache", "HIT");
     return new Response(cachedRes.body, { status: cachedRes.status, headers: hdrs });
   }
@@ -432,6 +445,7 @@ async function withEdgeSwrCache(cacheUrl, { freshMs = 120000, staleMs = 1800000,
       waitUntil(refreshAndStore().catch(() => {}));
     }
     const hdrs = new Headers(cachedRes.headers);
+    hdrs.set("cache-control", `public, max-age=30, s-maxage=60, stale-while-revalidate=${Math.max(300, Math.ceil(staleMs / 1000))}`);
     hdrs.set("x-edge-cache", "STALE");
     return new Response(cachedRes.body, { status: cachedRes.status, headers: hdrs });
   }
@@ -439,14 +453,7 @@ async function withEdgeSwrCache(cacheUrl, { freshMs = 120000, staleMs = 1800000,
   const freshRes = await buildResponseFn();
   if (freshRes && freshRes.status === 200 && freshRes.headers.get("x-edge-skip") !== "1") {
     try {
-      const storeHdrs = new Headers(freshRes.headers);
-      storeHdrs.set("x-edge-cached-at", String(Date.now()));
-      storeHdrs.delete("x-edge-skip");
-      const putPromise = edgeCache.put(cacheReq, new Response(freshRes.clone().body, {
-        status: freshRes.status,
-        statusText: freshRes.statusText,
-        headers: storeHdrs
-      }));
+      const putPromise = edgeCache.put(cacheReq, makeEdgeStorableResponse(freshRes));
       if (typeof waitUntil === "function") waitUntil(putPromise.catch(() => {}));
       else await putPromise.catch(() => {});
     } catch {}
@@ -479,10 +486,16 @@ export async function onRequest(context) {
 
   try {
     if (legacy === "details" && isMlbdPath(reqPath)) {
-      const payload = await getMlbdDetails(reqPath, String(query.get("title") || ""), {
-        dubLock: query.get("dubLock") === "1"
+      const detKey = `${incoming.origin}/_edge-cache/mlbd-details?path=${encodeURIComponent(reqPath)}&dubLock=${query.get("dubLock") === "1" ? "1" : "0"}`;
+      return await withEdgeSwrCache(detKey, { freshMs: 180000, staleMs: 1200000, waitUntil }, async () => {
+        const payload = await getMlbdDetails(reqPath, String(query.get("title") || ""), {
+          dubLock: query.get("dubLock") === "1"
+        });
+        const okRes = Boolean(payload?.detail?.hasResource);
+        const res = json(payload, 200, okRes ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1200" : "no-store");
+        if (!okRes) res.headers.set("x-edge-skip", "1");
+        return res;
       });
-      return json(payload, 200, payload?.detail?.hasResource ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1200" : "no-store");
     }
 
     if (legacy === "stream" && isMlbdPath(reqPath)) {
@@ -502,9 +515,9 @@ export async function onRequest(context) {
       const bypassEdge = query.get("fresh") === "1" || query.get("bypassCache") === "1";
       const buildHomeResponse = async () => {
         const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
-          reqSource === "movielinkbd" ? Promise.resolve(null) : withCap(handleMovieBoxRoute("home", query), 5500, null),
-          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdHomeFeed(), 5500, null),
-          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 4500, null)
+          reqSource === "movielinkbd" ? Promise.resolve(null) : withCap(handleMovieBoxRoute("home", query), 3800, null),
+          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdHomeFeed(), 3800, null),
+          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 3000, null)
         ]);
         const payload = mbRes.status === "fulfilled" && mbRes.value
           ? mbRes.value
@@ -617,8 +630,12 @@ export async function onRequest(context) {
           }
         }
         const isComplete = hasMb && hasLiveMlbd;
-        const res = json(payload, 200, isComplete ? "public, max-age=60, s-maxage=180, stale-while-revalidate=900" : "no-store");
-        if (!isComplete) res.headers.set("x-edge-skip", "1");
+        const isUsable = hasMb || hasLiveMlbd;
+        const cc = isComplete
+          ? "public, max-age=60, s-maxage=180, stale-while-revalidate=1800"
+          : (isUsable ? "public, max-age=15, s-maxage=30, stale-while-revalidate=120" : "no-store");
+        const res = json(payload, 200, cc);
+        if (!isUsable) res.headers.set("x-edge-skip", "1");
         return res;
       };
       if (bypassEdge) return await buildHomeResponse();

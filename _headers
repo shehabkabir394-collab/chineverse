@@ -1,0 +1,23 @@
+/css/*
+  Cache-Control: public, max-age=604800, stale-while-revalidate=2592000
+
+/js/*
+  Cache-Control: public, max-age=604800, stale-while-revalidate=2592000
+
+/images/*
+  Cache-Control: public, max-age=2592000, immutable
+
+/favicon.svg
+  Cache-Control: public, max-age=604800
+
+/service-worker.js
+  Cache-Control: no-cache, must-revalidate
+
+/manifest.webmanifest
+  Cache-Control: no-cache, must-revalidate
+
+/*.html
+  Cache-Control: public, max-age=0, s-maxage=60, stale-while-revalidate=300
+
+/
+  Cache-Control: public, max-age=0, s-maxage=60, stale-while-revalidate=300
