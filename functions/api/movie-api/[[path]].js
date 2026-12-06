@@ -360,8 +360,11 @@ async function handleDownloadFile(request, incoming, env) {
   }
 }
 
+let cpCircuitOpenUntil = 0;
+
 async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader) {
   if (!apiKey) return null;
+  if (Date.now() < cpCircuitOpenUntil) return null;
   let route = CINEPULSE_ROUTES[legacy];
   const cpQuery = new URLSearchParams(query);
   if (legacy === "shorts") {
@@ -387,13 +390,25 @@ async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader) {
 
   const target = new URL("/api/v1/" + route, CINEPULSE_UPSTREAM);
   target.search = cpQuery.toString();
-  const res = await fetch(target.toString(), {
-    headers: { accept: acceptHeader || "application/json", "x-api-key": apiKey },
-    signal: AbortSignal.timeout(6000)
-  });
-  if (!res.ok) return null;
-  const raw = await res.json();
-  return normalizeCinePulsePayload(route, raw);
+  const timeoutMs = legacy === "stream" ? 5000 : 3500;
+  try {
+    const res = await fetch(target.toString(), {
+      headers: { accept: acceptHeader || "application/json", "x-api-key": apiKey },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (res.status >= 500 || res.status === 429) {
+      cpCircuitOpenUntil = Date.now() + 90_000;
+      return null;
+    }
+    if (!res.ok) return null;
+    cpCircuitOpenUntil = 0;
+    const raw = await res.json();
+    return normalizeCinePulsePayload(route, raw);
+  } catch {
+    // Open circuit breaker for 90s when Render upstream is sleeping/unreachable
+    cpCircuitOpenUntil = Date.now() + 90_000;
+    return null;
+  }
 }
 
 async function withEdgeSwrCache(cacheUrl, { freshMs = 120000, staleMs = 1800000, waitUntil } = {}, buildResponseFn) {
@@ -923,16 +938,14 @@ export async function onRequest(context) {
     if (payload && payload.ok === false && /^Unknown MovieBox API endpoint/i.test(payload.error || "")) {
       return json(payload, 404);
     }
+    const isNonEssentialWatchMeta = legacy === "comments" || legacy === "staff" || legacy === "related" || legacy === "captions";
     const needsCpFallback = Boolean(
       env?.CINEPULSE_API_KEY &&
+      !isNonEssentialWatchMeta &&
       (
         !payload ||
         payload.ok === false ||
         (legacy === "details" && (!payload.detail || payload.detail?.hasResource === false)) ||
-        (legacy === "captions" && !(Array.isArray(payload.captions) && payload.captions.length) && !(Array.isArray(payload.subtitles) && payload.subtitles.length)) ||
-        (legacy === "related" && !(Array.isArray(payload.items) && payload.items.some(x => x?.poster || x?.rawPoster))) ||
-        (legacy === "comments" && !(Array.isArray(payload.comments) && payload.comments.length) && !(Array.isArray(payload.items) && payload.items.length)) ||
-        (legacy === "staff" && !(Array.isArray(payload.items) && payload.items.length) && !payload.staff) ||
         ((legacy === "sports" || legacy === "sports/matches") && (!Array.isArray(payload?.channels) || !payload.channels.length)) ||
         ((legacy === "sports/leagues" || legacy === "sports-leagues") && (!Array.isArray(payload?.leagues) || payload.leagues.length <= 1)) ||
         (legacy === "stream" && (!Array.isArray(payload?.sources) || !payload.sources.length) && payload?.isUpcoming !== true)
