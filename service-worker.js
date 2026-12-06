@@ -76,7 +76,7 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-2";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-3";
 const API_CACHE = "moviestreambd-api-v20261206-1";
 
 const OFFLINE_CRITICAL_URLS = [
@@ -98,7 +98,6 @@ const OFFLINE_CRITICAL_URLS = [
 
 const PRECACHE_URLS = [
   "/",
-  "/index.html",
   ...OFFLINE_CRITICAL_URLS,
   "/download.html",
   "/sports.html",
@@ -161,15 +160,16 @@ async function storeCacheEntryWithAliases(cache, requestUrlStr, res) {
   return true;
 }
 
-async function precacheUrlList(urls, { delayMs = 0, skipIfCached = false } = {}) {
+async function precacheUrlList(urls, { delayMs = 0, skipIfCached = false, batchSize = 2, batchDelayMs = 120 } = {}) {
   try {
     if (delayMs > 0) {
       await new Promise(resolve => setTimeout(resolve, delayMs));
     }
     const cache = await caches.open(APP_SHELL_CACHE);
     const unique = [...new Set(urls)];
-    for (let i = 0; i < unique.length; i += 3) {
-      const batch = unique.slice(i, i + 3);
+    const step = Math.max(1, Number(batchSize) || 2);
+    for (let i = 0; i < unique.length; i += step) {
+      const batch = unique.slice(i, i + step);
       await Promise.allSettled(
         batch.map(async url => {
           try {
@@ -182,12 +182,15 @@ async function precacheUrlList(urls, { delayMs = 0, skipIfCached = false } = {})
           } catch {}
         })
       );
+      if (batchDelayMs > 0 && i + step < unique.length) {
+        await new Promise(resolve => setTimeout(resolve, batchDelayMs));
+      }
     }
   } catch {}
 }
 
 async function precacheAppShell() {
-  await precacheUrlList(PRECACHE_URLS, { delayMs: 250 });
+  await precacheUrlList(PRECACHE_URLS, { delayMs: 3000, skipIfCached: true, batchSize: 2, batchDelayMs: 180 });
 }
 
 async function cleanupOldAppCaches() {
@@ -202,12 +205,7 @@ async function cleanupOldAppCaches() {
 }
 
 self.addEventListener("install", event => {
-  event.waitUntil(
-    Promise.all([
-      precacheAppShell(),
-      self.skipWaiting()
-    ])
-  );
+  event.waitUntil(self.skipWaiting());
 });
 
 self.addEventListener("activate", event => {
@@ -216,6 +214,8 @@ self.addEventListener("activate", event => {
       await cleanupOldAppCaches();
       await self.clients.claim();
       await ensureBootReconciled();
+      // Warm offline shell lazily after activation so first-visit bandwidth stays free for UI & video
+      precacheAppShell().catch(() => {});
     })()
   );
 });

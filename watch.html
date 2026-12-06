@@ -22,6 +22,7 @@
   <meta name="twitter:image" content="https://moviestreambd.fun/images/og-cover.jpg">
   <title>Watch — MovieStream BD</title>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="preconnect" href="https://pbcdn.aoneroom.com" crossorigin>
   <link rel="preconnect" href="https://pbcdnw.aoneroom.com" crossorigin>
   <link rel="preconnect" href="https://img.movielinkapp.com" crossorigin>
   <script>
@@ -32,12 +33,17 @@
         if(!path&&(p.get("subjectId")||p.get("id"))){path="/mb/title-"+String(p.get("subjectId")||p.get("id")).replace(/[^a-zA-Z0-9_-]/g,"");}
         if(!p.get("offline")&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(path)){
           var url="/api/movie-api/details?path="+encodeURIComponent(path)+"&title="+encodeURIComponent(title);
-          window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"default"}).then(function(r){return r.json();}).catch(function(){return null;})};
-          if(/^\/(?:mb|movie)\//i.test(path)&&!p.get("episode")){
+          window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"default",priority:"high"}).then(function(r){return r.json();}).catch(function(){return null;})};
+          if(!p.get("episode")){
             var isMbPath=/^\/mb\//i.test(path);
-            var mSid=isMbPath?/(?:^|\/)title-([^/?#]+)/i.exec(path):null;
-            var sUrl="/api/movie-api/stream?path="+encodeURIComponent(path)+(mSid&&mSid[1]?"&subjectId="+encodeURIComponent(mSid[1]):"")+"&title="+encodeURIComponent(title)+(isMbPath?"&se=0&ep=0":"&se=0&ep=1");
-            window.__cvWatchStreamPreload={path:path,se:0,promise:fetch(sUrl,{cache:"default"}).then(function(r){return r.json().then(function(d){return{ok:r.ok,data:d};});}).catch(function(){return null;})};
+            var isSeriesPath=/^\/(?:series|drama|anime)\//i.test(path);
+            if(isMbPath||/^\/movie\//i.test(path)||isSeriesPath){
+              var mSid=isMbPath?(/(?:^|\/)title-([^/?#]+)/i.exec(path)||/^\/mb\/(\d+)(?:\/|$)/i.exec(path)):null;
+              var preSe=isSeriesPath?1:0;
+              var preEp=isSeriesPath?1:(isMbPath?0:1);
+              var sUrl="/api/movie-api/stream?path="+encodeURIComponent(path)+(mSid&&mSid[1]?"&subjectId="+encodeURIComponent(mSid[1]):"")+"&title="+encodeURIComponent(title)+"&se="+preSe+"&ep="+preEp;
+              window.__cvWatchStreamPreload={path:path,se:preSe,ep:preEp,promise:fetch(sUrl,{cache:"default",priority:"high"}).then(function(r){return r.json().then(function(d){return{ok:r.ok,data:d};});}).catch(function(){return null;})};
+            }
           }
         }
       }catch(e){}

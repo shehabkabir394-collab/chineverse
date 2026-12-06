@@ -1273,8 +1273,8 @@
             !manualDubSelected &&
             !opts.dubLock &&
             preStream.path === String(path || watchDetail?.path || "") &&
-            se === 0 &&
-            (epNum === 0 || epNum === 1) &&
+            ((preStream.se === 0 && se === 0 && (epNum === 0 || epNum === 1)) ||
+              (preStream.se === se && preStream.ep === epNum)) &&
             preStream.promise
           ) {
             window.__cvWatchStreamPreload = null;
@@ -2025,7 +2025,7 @@
         <div class="cv-watch-grid">
           <div class="cv-watch-primary-col">
             <div class="cv-player-stage ms-watch-player">
-              <video id="movieWatchVideo" class="movie-player" playsinline preload="metadata" ${media.posterUrl ? `poster="${esc(media.posterUrl)}"` : ""}></video>
+              <video id="movieWatchVideo" class="movie-player" playsinline preload="auto" ${media.posterUrl ? `poster="${esc(media.posterUrl)}"` : ""}></video>
             </div>
             <div class="cv-watch-info-pad">
               <div class="cv-watch-title-row">
@@ -2399,7 +2399,7 @@
         <div class="cv-watch-grid">
           <div class="cv-watch-primary-col">
             <div class="cv-player-stage ms-watch-player">
-              <video id="movieWatchVideo" class="movie-player" playsinline preload="metadata" ${poster ? `poster="${esc(poster)}"` : ""}></video>
+              <video id="movieWatchVideo" class="movie-player" playsinline preload="auto" ${poster ? `poster="${esc(poster)}"` : ""}></video>
             </div>
 
             <div class="cv-watch-info-pad">

@@ -272,7 +272,6 @@
       navigator.serviceWorker
         .register("/service-worker.js", { scope: "/", updateViaCache: "none" })
         .then(reg => {
-          reg.update().catch(() => {});
           document.addEventListener("visibilitychange", () => {
             if (document.visibilityState === "visible" && navigator.onLine !== false) {
               reg.update().catch(() => {});
@@ -282,12 +281,20 @@
         .catch(() => {});
     };
     const scheduleRegister = () => {
-      setTimeout(registerNow, 150);
+      const kick = () => {
+        if (typeof window.requestIdleCallback === "function") {
+          window.requestIdleCallback(() => registerNow(), { timeout: 5000 });
+        } else {
+          setTimeout(registerNow, 2500);
+        }
+      };
+      // Already controlled returning visitors can re-attach sooner; brand new devices wait until idle after load
+      setTimeout(kick, navigator.serviceWorker.controller ? 600 : 2500);
     };
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", scheduleRegister, { once: true });
-    } else {
+    if (document.readyState === "complete") {
       scheduleRegister();
+    } else {
+      window.addEventListener("load", scheduleRegister, { once: true });
     }
   }
 

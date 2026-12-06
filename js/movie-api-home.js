@@ -1315,7 +1315,7 @@
 
     if (!queue.length) return;
 
-    const batchSize = 3;
+    const batchSize = 2;
     for (let i = 0; i < queue.length; i += batchSize) {
       const batch = queue.slice(i, i + batchSize);
       await Promise.allSettled(
@@ -2187,7 +2187,11 @@
     const restBatch = allShelves.slice(initialCount);
     sectionsRoot.innerHTML = firstBatch.map((s, idx) => buildShelfHtml(s, idx)).join("");
     statusEl.hidden = true;
-    hydrateCuratedCollectionPosters();
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(() => hydrateCuratedCollectionPosters(), { timeout: 2200 });
+    } else {
+      setTimeout(() => hydrateCuratedCollectionPosters(), 1200);
+    }
 
     if (restBatch.length) {
       let cursor = 0;
@@ -2772,9 +2776,42 @@
       statusEl.textContent = "Loading featured movies and dramas…";
     }
 
-    loadSportsPreview(renderedFromCache ? 150 : 250);
-    setTimeout(() => loadReelsPreview(), renderedFromCache ? 650 : 1100);
-    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 1000 : 1500);
+    loadSportsPreview(renderedFromCache ? 250 : 900);
+    setTimeout(() => loadReelsPreview(), renderedFromCache ? 900 : 2000);
+    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 1300 : 2600);
+
+    if (!window.__cvWatchLinkPrefetchBound) {
+      window.__cvWatchLinkPrefetchBound = true;
+      const prefetchedWatch = new Set();
+      const warmWatchLink = anchor => {
+        if (!anchor || navigator.onLine === false) return;
+        const conn = navigator.connection;
+        if (conn && (conn.saveData || /(?:^|-)2g$/i.test(String(conn.effectiveType || "")))) return;
+        const href = anchor.getAttribute("href") || "";
+        if (!href.includes("watch.html")) return;
+        try {
+          const u = new URL(href, location.href);
+          let p = u.searchParams.get("path") || "";
+          const t = u.searchParams.get("title") || "";
+          if (!p || prefetchedWatch.has(p) || prefetchedWatch.size > 24) return;
+          prefetchedWatch.add(p);
+          const dUrl = `/api/movie-api/details?path=${encodeURIComponent(p)}&title=${encodeURIComponent(t)}`;
+          fetch(dUrl, { priority: "low", cache: "default", headers: { Accept: "application/json" } }).catch(() => {});
+          if (/^\/(?:mb|movie)\//i.test(p)) {
+            const isMb = /^\/mb\//i.test(p);
+            const mSid = isMb ? (/(?:^|\/)title-([^/?#]+)/i.exec(p) || /^\/mb\/(\d+)(?:\/|$)/i.exec(p)) : null;
+            const sUrl = `/api/movie-api/stream?path=${encodeURIComponent(p)}${mSid && mSid[1] ? `&subjectId=${encodeURIComponent(mSid[1])}` : ""}&title=${encodeURIComponent(t)}${isMb ? "&se=0&ep=0" : "&se=0&ep=1"}`;
+            fetch(sUrl, { priority: "low", cache: "default", headers: { Accept: "application/json" } }).catch(() => {});
+          }
+        } catch {}
+      };
+      const onIntent = ev => {
+        const a = ev.target?.closest?.('a[href*="watch.html"]');
+        if (a) warmWatchLink(a);
+      };
+      document.addEventListener("pointerenter", onIntent, true);
+      document.addEventListener("touchstart", onIntent, { passive: true, capture: true });
+    }
 
     try {
       let d = null;

@@ -465,7 +465,7 @@ function setCachedImageEntry(url, contentType, bodyBuffer) {
 }
 
 function isPublicImageCdn(url) {
-  return isDirectPublicImageCdn(url) || /\b(?:image\.tmdb\.org|media-amazon\.com|r2\.dev|ibb\.co(?:\.com)?|postimg\.cc|ytimg\.com|mzstatic\.com|tvmaze\.com|wikimedia\.org|wikipedia\.org|imageflix\.cam|img\.movielinkapp\.com|pbcdnw\.aoneroom\.com)\b/i.test(String(url || ""));
+  return isDirectPublicImageCdn(url) || /\b(?:image\.tmdb\.org|media-amazon\.com|r2\.dev|ibb\.co(?:\.com)?|postimg\.cc|ytimg\.com|mzstatic\.com|tvmaze\.com|wikimedia\.org|wikipedia\.org|imageflix\.cam|img\.movielinkapp\.com|pbcdn\w*\.aoneroom\.com)\b/i.test(String(url || ""));
 }
 
 // Image proxy for MovieBox/MLBD posters, avatars & sports logos (RAM cached, coalesced & hotlink-safe)
@@ -4524,8 +4524,44 @@ app.all("/api/movie-api/*", async (req, res) => {
 // Fast SWR cache for merged /api/movie-api/home payload + pre-gzipped buffer + generic API SWR LRU
 const HOME_FRESH_MS = 2 * 60 * 1000;
 const HOME_STALE_MS = 60 * 60 * 1000;
+const HOME_SNAPSHOT_PATH = path.join(__dirname, ".moviestream-home-snapshot.json");
+const HOME_SNAPSHOT_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 let mergedHomeCache = null;
 let mergedHomeInFlight = null;
+let lastHomeSnapshotSavedAt = 0;
+
+function loadHomeSnapshotFromDisk() {
+  try {
+    if (!fs.existsSync(HOME_SNAPSHOT_PATH)) return null;
+    const raw = fs.readFileSync(HOME_SNAPSHOT_PATH, "utf8");
+    if (!raw || raw.length < 200) return null;
+    const parsed = JSON.parse(raw);
+    const builtAt = Number(parsed?.builtAt || 0);
+    const payload = parsed?.payload;
+    if (!payload || payload.ok !== true || payload.isMockFallback) return null;
+    if (builtAt && Date.now() - builtAt > HOME_SNAPSHOT_MAX_AGE_MS) return null;
+    const jsonStr = JSON.stringify(payload);
+    // Mark builtAt slightly stale so first boot serves instantly while immediately refreshing live data in background
+    const effectiveBuiltAt = Math.min(builtAt || Date.now(), Date.now() - HOME_FRESH_MS - 1000);
+    return { payload, jsonStr, gzipBuf: null, builtAt: effectiveBuiltAt };
+  } catch {
+    return null;
+  }
+}
+
+function saveHomeSnapshotToDisk(entry) {
+  if (!entry?.payload || entry.payload.ok !== true || entry.payload.isMockFallback) return;
+  const now = Date.now();
+  if (now - lastHomeSnapshotSavedAt < 60_000) return;
+  lastHomeSnapshotSavedAt = now;
+  try {
+    const tmpPath = `${HOME_SNAPSHOT_PATH}.tmp`;
+    const body = JSON.stringify({ builtAt: entry.builtAt || now, payload: entry.payload });
+    fs.promises.writeFile(tmpPath, body, "utf8")
+      .then(() => fs.promises.rename(tmpPath, HOME_SNAPSHOT_PATH))
+      .catch(() => {});
+  } catch {}
+}
 
 const SWR_MAX_ENTRIES = 90;
 const swrApiCache = new Map();
@@ -4830,23 +4866,22 @@ function compactHomeCard(item) {
     genre: item.genre,
     type: item.type,
     typeBadge: item.typeBadge,
-    isSeries: item.isSeries,
-    isMovie: item.isMovie,
-    isAnime: item.isAnime,
-    isAdult: item.isAdult === true ? true : undefined,
-    isUpcoming: item.isUpcoming,
+    ...(item.isSeries ? { isSeries: true } : {}),
+    ...(item.isMovie ? { isMovie: true } : {}),
+    ...(item.isAnime ? { isAnime: true } : {}),
+    ...(item.isAdult === true ? { isAdult: true } : {}),
+    ...(item.isUpcoming ? { isUpcoming: true } : {}),
     year: item.year,
     rating: item.rating,
     releaseDate: item.releaseDate,
     uploadTime: item.uploadTime,
     uploadedAtMs: item.uploadedAtMs,
-    duration: item.duration,
-    hasResource: item.hasResource,
+    ...(item.duration > 0 ? { duration: item.duration } : {}),
     ...(item.platform ? { platform: item.platform } : {}),
     source: item.source,
     mbSubjectId: item.mbSubjectId,
     mbDetailPath: item.mbDetailPath,
-    _hindiCatalog: item._hindiCatalog
+    ...(item._hindiCatalog ? { _hindiCatalog: true } : {})
   };
   for (const k of Object.keys(out)) {
     if (out[k] === undefined || out[k] === "") delete out[k];
@@ -5842,9 +5877,9 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
     Promise.race([Promise.resolve(p).catch(() => fallback), new Promise(r => setTimeout(() => r(fallback), ms))]);
   const isColdStart = !hasCachedHomeContent(mergedHomeCache);
   const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
-    withHomeCap(handleMovieBoxRoute("home", query), isColdStart ? 5500 : 12000, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
-    withHomeCap(getMlbdHomeFeed(), isColdStart ? 5500 : 12000, null),
-    withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), isColdStart ? 4500 : 9000, null)
+    withHomeCap(handleMovieBoxRoute("home", query), isColdStart ? 3500 : 10000, { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} }),
+    withHomeCap(getMlbdHomeFeed(), isColdStart ? 3500 : 10000, null),
+    withHomeCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), isColdStart ? 3000 : 8000, null)
   ]);
   let resolvedMlbd = mlbdRes.status === "fulfilled" && mlbdRes.value?.ok ? mlbdRes.value : null;
   if (!resolvedMlbd || (!resolvedMlbd.sections?.length && !resolvedMlbd.latest?.length)) {
@@ -6264,6 +6299,9 @@ async function getMergedHomePayloadCached(query = new URLSearchParams()) {
         .then(res => {
           if (homeCompletenessScore(res?.payload) >= homeCompletenessScore(mergedHomeCache?.payload) || !hasCachedHomeContent(mergedHomeCache)) {
             mergedHomeCache = res;
+            if (isUsableHomePayload(res?.payload)) {
+              saveHomeSnapshotToDisk(res);
+            }
             liveFeatures.recordHomeSnapshotForSync(res?.payload, {
               broadcastIfNew: liveFeatures.syncState.syncCount > 0
             });
@@ -6409,7 +6447,7 @@ app.use(async (req, res, next) => {
     if (ext === ".html" || reqPath === "/service-worker.js") {
       res.setHeader("Cache-Control", "no-cache, must-revalidate");
     } else if (ext === ".css" || ext === ".js") {
-      res.setHeader("Cache-Control", hasVersionQs ? "public, max-age=3600, stale-while-revalidate=86400" : "public, max-age=300, must-revalidate");
+      res.setHeader("Cache-Control", hasVersionQs ? "public, max-age=604800, stale-while-revalidate=2592000, immutable" : "public, max-age=300, must-revalidate");
     } else {
       res.setHeader("Cache-Control", "public, max-age=3600");
     }
@@ -6494,6 +6532,13 @@ const startPeriodicAutoSync = () => {
 };
 
 const warmStartupCaches = () => {
+  if (!mergedHomeCache) {
+    const diskSnap = loadHomeSnapshotFromDisk();
+    if (diskSnap && hasCachedHomeContent(diskSnap)) {
+      mergedHomeCache = diskSnap;
+      console.log("Loaded instant home snapshot from disk; refreshing live feed in background");
+    }
+  }
   setImmediate(() => {
     const homeWarmPromise = getMergedHomePayloadCached().catch(() => {});
     getSwrJsonCached(
