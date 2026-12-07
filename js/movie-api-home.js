@@ -2828,11 +2828,13 @@
     let cachedHome = null;
     if (!forceFresh) {
       if (lang === "en") {
-        cachedHome = readCachedHomeSnapshot();
+        // Render the last good catalog immediately; the fresh API response below
+        // replaces it in the background, even when this snapshot is past its TTL.
+        cachedHome = readCachedHomeSnapshot(true);
       } else {
         try {
           const parsed = JSON.parse(localStorage.getItem(langCacheKey) || "null");
-          if (parsed && parsed.data && parsed.savedAt && Date.now() - Number(parsed.savedAt) < HOME_CACHE_TTL_MS && hasHomeContent(parsed.data)) {
+          if (parsed && parsed.data && parsed.savedAt && hasHomeContent(parsed.data)) {
             cachedHome = parsed.data;
           }
         } catch {}
