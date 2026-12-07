@@ -6,7 +6,9 @@ import {
 } from "../../../moviebox-api.js";
 import { getActiveMlbdReferer } from "../../../movielinkbd-api.js";
 
-export async function onRequest({ request, env, waitUntil }) {
+export async function onRequest(context) {
+  const { request, env } = context;
+  const waitUntil = typeof context?.waitUntil === "function" ? context.waitUntil.bind(context) : null;
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405 });
   }
