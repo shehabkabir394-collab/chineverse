@@ -11,6 +11,9 @@ on:
       - "images/pwa-512x512.png"
       - "images/pwa-maskable-512x512.png"
 
+permissions:
+  contents: read
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -23,14 +26,11 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Set up Java 17
+      - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+          java-version: "21"
 
       - name: Prepare Capacitor workspace and assets
         run: |
@@ -51,13 +51,13 @@ jobs:
             <div>
               <h2>MovieStreamBD</h2>
               <p>Loading MovieStreamBD...</p>
-              <a href="https://www.moviestreambd.fun">Retry</a>
+              <a href="https://moviestreambd.fun">Retry</a>
             </div>
           </body>
           </html>
           EOF
 
-          npm install --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/status-bar@6 @capacitor/assets sharp
+          npm install --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/status-bar@7 @capacitor/splash-screen@7 @capacitor/assets sharp
 
           node -e '
             (async () => {
@@ -88,6 +88,7 @@ jobs:
 
       - name: Add Android platform and generate MovieStreamBD icons
         run: |
+          rm -rf android
           npx cap add android
           npx capacitor-assets generate --android --iconBackgroundColor '#050711' --splashBackgroundColor '#050711'
 
@@ -95,6 +96,8 @@ jobs:
         run: |
           node -e '
             const fs = require("node:fs");
+            const path = require("node:path");
+
             const stringsPath = "android/app/src/main/res/values/strings.xml";
             let strings = fs.readFileSync(stringsPath, "utf8");
             strings = strings
@@ -104,11 +107,15 @@ jobs:
 
             const stylesPath = "android/app/src/main/res/values/styles.xml";
             let styles = fs.readFileSync(stylesPath, "utf8");
+            if (!styles.includes("xmlns:tools=")) {
+              styles = styles.replace("<resources", `<resources xmlns:tools="http://schemas.android.com/tools"`);
+            }
             const extraItems = [
               `<item name="android:statusBarColor">#050711</item>`,
               `<item name="android:navigationBarColor">#050711</item>`,
               `<item name="android:windowLightStatusBar">false</item>`,
-              `<item name="android:fitsSystemWindows">true</item>`
+              `<item name="android:fitsSystemWindows">true</item>`,
+              `<item name="android:windowOptOutEdgeToEdgeEnforcement" tools:targetApi="35">true</item>`
             ].join("\n        ");
             styles = styles.replace(
               /(<style name="AppTheme\.NoActionBar"[^>]*>)/,
@@ -116,9 +123,10 @@ jobs:
             );
             fs.writeFileSync(stylesPath, styles);
 
-            const mainActivityPath = "android/app/src/main/java/fun/moviestreambd/app/MainActivity.java";
+            const mainActivityPath = "android/app/src/main/java/com/moviestreambd/app/MainActivity.java";
+            fs.mkdirSync(path.dirname(mainActivityPath), { recursive: true });
             const mainActivity = [
-              "package fun.moviestreambd.app;",
+              "package com.moviestreambd.app;",
               "",
               "import android.graphics.Color;",
               "import android.os.Bundle;",
@@ -169,3 +177,4 @@ jobs:
           name: MovieStreamBD-Android-APK
           path: MovieStreamBD.apk
           if-no-files-found: error
+          retention-days: 14

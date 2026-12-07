@@ -1,9 +1,9 @@
 {
-  "appId": "fun.moviestreambd.app",
+  "appId": "com.moviestreambd.app",
   "appName": "MovieStreamBD",
   "webDir": "www-shell",
   "server": {
-    "url": "https://www.moviestreambd.fun",
+    "url": "https://moviestreambd.fun",
     "cleartext": false,
     "androidScheme": "https",
     "allowNavigation": [
@@ -18,6 +18,8 @@
       "backgroundColor": "#050711"
     },
     "SplashScreen": {
+      "launchShowDuration": 1400,
+      "launchAutoHide": true,
       "backgroundColor": "#050711",
       "showSpinner": false,
       "androidScaleType": "CENTER_CROP"
@@ -25,6 +27,6 @@
   },
   "android": {
     "backgroundColor": "#050711",
-    "allowMixedContent": true
+    "allowMixedContent": false
   }
 }
