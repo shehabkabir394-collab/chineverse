@@ -57,7 +57,7 @@ jobs:
           </html>
           EOF
 
-          npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/status-bar@6 @capacitor/assets sharp
+          npm install --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/status-bar@6 @capacitor/assets sharp
 
           node -e '
             (async () => {
@@ -80,7 +80,10 @@ jobs:
               await sharp({ create: { width: 2732, height: 2732, channels: 4, background: bg } })
                 .composite([{ input: logoForSplash, gravity: "center" }])
                 .png().toFile("assets/splash-dark.png");
-            })();
+            })().catch(err => {
+              console.error(err);
+              process.exit(1);
+            });
           '
 
       - name: Add Android platform and generate MovieStreamBD icons
