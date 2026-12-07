@@ -41,7 +41,7 @@
           var cat=!sel?"/all":(m[sel]||(sel.charAt(0)==="/"?sel:""));
           if(cat)url="/api/movie-api/catalog?category="+encodeURIComponent(cat)+"&page="+pg+langQs;
         }
-        if(url)window.__cvCatalogPreload={url:url,promise:fetch(url,{headers:{Accept:"application/json"}}).then(function(r){return r.json();}).catch(function(){return null;})};
+        if(url){var ac=typeof AbortController!=="undefined"?new AbortController():null;var tm=ac?setTimeout(function(){ac.abort();},11000):0;window.__cvCatalogPreload={url:url,promise:fetch(url,{headers:{Accept:"application/json"},signal:ac?ac.signal:undefined}).then(function(r){clearTimeout(tm);return r.json();}).catch(function(){clearTimeout(tm);return null;})};}
       }catch(e){}
     })();
   </script>
@@ -52,8 +52,8 @@
   <link rel="stylesheet" href="css/movie-api-account.css?v=20261125-ui-3">
   <link rel="stylesheet" href="css/liquid-glass-theme.css?v=20261207-1">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
-  <script defer src="js/movie-api-catalog.js?v=20261202-pg-1"></script>
-  <script defer src="js/movie-api-discovery.js?v=20261130-cp-2"></script>
+  <script defer src="js/movie-api-catalog.js?v=20261207-1"></script>
+  <script defer src="js/movie-api-discovery.js?v=20261207-1"></script>
   <script defer src="js/movie-api-account.js?v=20261201-app-2"></script>
   <script>
     window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-VK18GBQVWP');

@@ -76,8 +76,8 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261207-2";
-const API_CACHE = "moviestreambd-api-v20261207-2";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261207-3";
+const API_CACHE = "moviestreambd-api-v20261207-3";
 
 const OFFLINE_CRITICAL_URLS = [
   "/saved.html",
@@ -88,11 +88,11 @@ const OFFLINE_CRITICAL_URLS = [
   "/css/cineverse-app-redesign.css?v=20261128-speed-1",
   "/css/movie-api-account.css?v=20261125-ui-3",
   "/css/liquid-glass-theme.css?v=20261207-1",
-  "/js/player.js?v=20261206-fix-4",
+  "/js/player.js?v=20261207-1",
   "/js/offline-downloads.js?v=20261206-offline-1",
   "/js/saved.js?v=20261128-speed-1",
-  "/js/movie-api-watch.js?v=20261206-fix-4",
-  "/js/movie-api-discovery.js?v=20261130-cp-2",
+  "/js/movie-api-watch.js?v=20261207-1",
+  "/js/movie-api-discovery.js?v=20261207-1",
   "/js/movie-api-account.js?v=20261206-fast-2"
 ];
 
@@ -104,6 +104,7 @@ const PRECACHE_URLS = [
   "/catalog.html",
   "/css/live-sports.css?v=20261205-fix-1",
   "/js/movie-api-home.js?v=20261207-2",
+  "/js/movie-api-catalog.js?v=20261207-1",
   "/js/movie-api-download.js?v=20261205-gw-1",
   "/js/live-sports.js?v=20261206-sports-2"
 ];
@@ -190,6 +191,12 @@ async function precacheUrlList(urls, { delayMs = 0, skipIfCached = false, batchS
 }
 
 async function precacheAppShell() {
+  try {
+    const conn = self.navigator?.connection;
+    if (conn && (conn.saveData || /(?:^|-)2g$/i.test(String(conn.effectiveType || "")))) {
+      return;
+    }
+  } catch {}
   await precacheUrlList(PRECACHE_URLS, { delayMs: 8000, skipIfCached: true, batchSize: 2, batchDelayMs: 260 });
 }
 
@@ -1855,7 +1862,7 @@ async function handleLiveSyncedAsset(event, request, reqUrl) {
     return false;
   };
   const fetchAndStore = () =>
-    fetchWithTimeout(request, 5000)
+    fetchWithTimeout(request, 12000)
       .then(netRes => {
         storeAsset(netRes);
         return netRes;

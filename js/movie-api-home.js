@@ -3,6 +3,12 @@
   const $ = s => document.querySelector(s);
   const $$ = s => Array.from(document.querySelectorAll(s));
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fetchTimed = (url, opts = {}, timeoutMs = 10000) => {
+    if (opts?.signal || typeof AbortController === "undefined") return fetch(url, opts);
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    return fetch(url, { ...opts, signal: ac.signal }).finally(() => clearTimeout(timer));
+  };
   const imageValue = value => {
     if (typeof value === "string") return value;
     if (Array.isArray(value)) return imageValue(value[0]);
@@ -2337,7 +2343,7 @@
         tabKey === "trending"
           ? `/api/movie-api/trending?page=${appendPage}&perPage=30`
           : `/api/movie-api/catalog?category=${encodeURIComponent(tabKey)}&page=${appendPage}`;
-      const r = await fetch(endpoint);
+      const r = await fetchTimed(endpoint, {}, 10000);
       const d = await r.json();
       if (isHomeView) return;
       const incoming = (Array.isArray(d?.items) ? d.items : []).filter(x => x && !isNigerian(x));
@@ -2551,7 +2557,7 @@
 
     const fetchFresh = async () => {
       try {
-        const r = await fetch("/api/movie-api/sports", { cache: "no-store" });
+        const r = await fetchTimed("/api/movie-api/sports", { cache: "no-store" }, 8000);
         const d = await r.json().catch(() => null);
         let list = Array.isArray(d?.channels) && d.channels.length
           ? d.channels
@@ -2601,7 +2607,7 @@
     } catch {}
     if (skipNetworkIfCached && hasCached) return;
     try {
-      const r = await fetch("/api/movie-api/categories", { priority: "low" });
+      const r = await fetchTimed("/api/movie-api/categories", { priority: "low" }, 8000);
       const d = await r.json();
       if (r.ok && d?.ok && Array.isArray(d.categories) && d.categories.length) {
         try { localStorage.setItem("cv_categories_cache_v1", JSON.stringify({ ts: Date.now(), val: d.categories })); } catch {}
@@ -2626,7 +2632,7 @@
   }
 
   function isFullHomeContent(payload) {
-    if (!hasHomeContent(payload) || payload?.isMockFallback) return false;
+    if (!hasHomeContent(payload) || payload?.isMockFallback || payload?.__partialBoot) return false;
     const hasMb = Boolean(
       ((Array.isArray(payload.sections) && payload.sections.length >= 2) || (Array.isArray(payload.curated?.hindiMovies) && payload.curated.hindiMovies.length >= 4)) &&
       ((Array.isArray(payload.trending) && payload.trending.length >= 4) || (Array.isArray(payload.curated?.southIndian) && payload.curated.southIndian.length >= 4))
@@ -2775,7 +2781,7 @@
     if (!reelsEl) return;
     try {
       const lang = getApiLang();
-      const r = await fetch(`/api/movie-api/reels?type=all&page=1&lang=${encodeURIComponent(lang)}`, { priority: "low" });
+      const r = await fetchTimed(`/api/movie-api/reels?type=all&page=1&lang=${encodeURIComponent(lang)}`, { priority: "low" }, 8000);
       const d = await r.json();
       if (r.ok && d?.ok && Array.isArray(d.items) && d.items.length) {
         reelsPreviewItems = d.items.filter(x => x && (x.playUrl || x.videoUrl || x.directVideoUrl || x.path || x.subjectId));
@@ -2809,7 +2815,7 @@
     if (!updates24hEl) return;
     try {
       const lang = getApiLang();
-      const r = await fetch(`/api/movie-api/updates-24h?lang=${encodeURIComponent(lang)}`, { priority: "low" });
+      const r = await fetchTimed(`/api/movie-api/updates-24h?lang=${encodeURIComponent(lang)}`, { priority: "low" }, 8000);
       const d = await r.json();
       if (r.ok && d?.ok && Array.isArray(d.items) && d.items.length) {
         updates24hItems = dedupeList(d.items).filter(x => safeImg(posterOf(x)));
@@ -2926,10 +2932,14 @@
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             const targetUrl = attempt === 0 ? retryUrls[0] : retryUrls[1];
-            const r = await fetch(targetUrl, {
-              headers: { Accept: "application/json" },
-              cache: attempt === 0 && !forceFresh ? "default" : "no-store"
-            });
+            const r = await fetchTimed(
+              targetUrl,
+              {
+                headers: { Accept: "application/json" },
+                cache: attempt === 0 && !forceFresh ? "default" : "no-store"
+              },
+              10000
+            );
             const cand = await r.json().catch(() => null);
             if (r.ok && cand?.ok === true && hasHomeContent(cand)) {
               d = cand;
@@ -2961,8 +2971,8 @@
         );
         homeData = nextPayload;
         if (lang === "en") {
-          writeCachedHomeSnapshot(nextPayload);
-        } else {
+          if (!nextPayload.__partialBoot) writeCachedHomeSnapshot(nextPayload);
+        } else if (!nextPayload.__partialBoot) {
           try { localStorage.setItem(langCacheKey, JSON.stringify({ savedAt: Date.now(), data: nextPayload })); } catch {}
         }
         if (Array.isArray(nextPayload.categories) && nextPayload.categories.length) {
@@ -2984,8 +2994,8 @@
       applyHomePayload(d);
 
       if (!isFullHomeContent(d)) {
-        await new Promise(resolve => setTimeout(resolve, 2500));
-        const r2 = await fetch(homeUrl, { headers: { Accept: "application/json" }, cache: "no-store" });
+        await new Promise(resolve => setTimeout(resolve, d?.__partialBoot ? 650 : 2200));
+        const r2 = await fetchTimed(homeUrl, { headers: { Accept: "application/json" }, cache: d?.__partialBoot ? "default" : "no-store" }, 10000);
         const d2 = await r2.json().catch(() => null);
         if (r2.ok && d2?.ok === true && (isFullHomeContent(d2) || countHomeShelves(d2) > countHomeShelves(homeData))) {
           applyHomePayload(d2, { allowIfScrolled: true });
@@ -3146,7 +3156,7 @@
 
   async function loadNotifications(refreshUi = false) {
     try {
-      const r = await fetch("/api/notifications", { headers: { Accept: "application/json" } });
+      const r = await fetchTimed("/api/notifications", { headers: { Accept: "application/json" } }, 7000);
       const d = await r.json();
       if (r.ok && d?.ok && Array.isArray(d.notifications)) {
         notifCache = d.notifications;

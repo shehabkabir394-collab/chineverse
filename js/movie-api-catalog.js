@@ -154,13 +154,24 @@
   try{const u=new URL(item.detailsEndpoint,location.origin);const p=u.searchParams.get("path");return p&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\//i.test(p)?p:"";}catch{return "";}
  };
  async function fetchJsonSafe(url,init){
-  const res=await fetch(url,init);
-  const raw=await res.text();
-  const trimmed=String(raw||"").trim();
-  if(trimmed.startsWith("<")||/^<!doctype/i.test(trimmed)){
-   throw new Error("Server returned an HTML error page (HTTP "+res.status+").");
+  const opts={...(init||{})};
+  let ac=null,tm=0;
+  if(!opts.signal&&typeof AbortController!=="undefined"){
+   ac=new AbortController();
+   opts.signal=ac.signal;
+   tm=setTimeout(()=>ac.abort(),11000);
   }
-  try{return{res,data:trimmed?JSON.parse(trimmed):{}};}catch{throw new Error("Invalid JSON response (HTTP "+res.status+").");}
+  try{
+   const res=await fetch(url,opts);
+   const raw=await res.text();
+   const trimmed=String(raw||"").trim();
+   if(trimmed.startsWith("<")||/^<!doctype/i.test(trimmed)){
+    throw new Error("Server returned an HTML error page (HTTP "+res.status+").");
+   }
+   try{return{res,data:trimmed?JSON.parse(trimmed):{}};}catch{throw new Error("Invalid JSON response (HTTP "+res.status+").");}
+  }finally{
+   if(tm)clearTimeout(tm);
+  }
  }
  function flatten(d){
   const map=new Map();
@@ -566,7 +577,10 @@
   const cached=readLocal(OPTS_CACHE_KEY,OPTS_TTL);
   if(cached)applyFilterOptions(cached);
   try{
-   const r=await fetch("/api/movie-api/filter-options");const d=await r.json();if(!r.ok||d.ok!==true)return;
+   const ac=typeof AbortController!=="undefined"?new AbortController():null;
+   const tm=ac?setTimeout(()=>ac.abort(),8000):0;
+   const r=await fetch("/api/movie-api/filter-options",ac?{signal:ac.signal}:undefined).finally(()=>{if(tm)clearTimeout(tm);});
+   const d=await r.json();if(!r.ok||d.ok!==true)return;
    applyFilterOptions(d);writeLocal(OPTS_CACHE_KEY,d);
   }catch{}
  }
@@ -582,7 +596,9 @@
    return allApiCategories;
   }
   try{
-   const r=await fetch("/api/movie-api/categories",{headers:{Accept:"application/json"},cache:"default"});
+   const ac=typeof AbortController!=="undefined"?new AbortController():null;
+   const tm=ac?setTimeout(()=>ac.abort(),8000):0;
+   const r=await fetch("/api/movie-api/categories",{headers:{Accept:"application/json"},cache:"default",...(ac?{signal:ac.signal}:{})}).finally(()=>{if(tm)clearTimeout(tm);});
    const d=await r.json();
    if(r.ok&&d?.ok&&Array.isArray(d.categories)){allApiCategories=d.categories;writeLocal(CATS_CACHE_KEY,d.categories);return allApiCategories;}
   }catch{}

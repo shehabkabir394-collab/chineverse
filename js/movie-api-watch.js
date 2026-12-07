@@ -284,7 +284,7 @@
 
   async function safeFetchJson(url, opts = {}) {
     let lastErr = null;
-    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 14000;
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 11000;
     for (let attempt = 0; attempt < 2; attempt++) {
       let ctrl = null;
       let timer = 0;
@@ -1301,7 +1301,7 @@
           }
           if (!payload) {
             const streamFetchUrl = `/api/movie-api/stream?${cacheKey}${bypassCache ? "&fresh=1" : ""}`;
-            ({ res: r, data: payload } = await safeFetchJson(streamFetchUrl, { cache: bypassCache ? "no-store" : "default", timeoutMs: 22000 }));
+            ({ res: r, data: payload } = await safeFetchJson(streamFetchUrl, { cache: bypassCache ? "no-store" : "default", timeoutMs: 14000 }));
             if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length && !payload?.isTrailer) {
               streamCache.set(cacheKey, { payload, at: Date.now() });
             }
@@ -2055,7 +2055,7 @@
         <div class="cv-watch-grid">
           <div class="cv-watch-primary-col">
             <div class="cv-player-stage ms-watch-player">
-              <video id="movieWatchVideo" class="movie-player" playsinline preload="auto" ${media.posterUrl ? `poster="${esc(media.posterUrl)}"` : ""}></video>
+              <video id="movieWatchVideo" class="movie-player" playsinline webkit-playsinline="true" x5-playsinline="true" x5-video-player-type="h5" preload="auto" ${media.posterUrl ? `poster="${esc(media.posterUrl)}"` : ""}></video>
             </div>
             <div class="cv-watch-info-pad">
               <div class="cv-watch-title-row">
@@ -2429,7 +2429,7 @@
         <div class="cv-watch-grid">
           <div class="cv-watch-primary-col">
             <div class="cv-player-stage ms-watch-player">
-              <video id="movieWatchVideo" class="movie-player" playsinline preload="auto" ${poster ? `poster="${esc(poster)}"` : ""}></video>
+              <video id="movieWatchVideo" class="movie-player" playsinline webkit-playsinline="true" x5-playsinline="true" x5-video-player-type="h5" preload="auto" ${poster ? `poster="${esc(poster)}"` : ""}></video>
             </div>
 
             <div class="cv-watch-info-pad">

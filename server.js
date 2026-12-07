@@ -3216,7 +3216,7 @@ function getCachedStreamResolution(key) {
 function setCachedStreamResolution(key, payload) {
   if (!key || !payload || !Array.isArray(payload.sources) || !payload.sources.length) return;
   if (payload.isTrailer || payload.stream?.isTrailer) return;
-  if (payload.sources.every(s => s?.isTrailer || s?.serverOk === false)) return;
+  if (payload.sources.every(s => s?.isTrailer || s?.serverOk === false || s?.type === "embed" || s?.format === "embed")) return;
   if (streamResolutionCache.has(key)) streamResolutionCache.delete(key);
   streamResolutionCache.set(key, { at: Date.now(), payload });
   while (streamResolutionCache.size > STREAM_RES_CACHE_MAX) {
@@ -3457,18 +3457,29 @@ async function probeAndRankStreamPayload(payload) {
       totalMs: Number(stats?.totalMs || latencyMs),
       bps
     });
-    const slowFor1080 = !isHls && serverOk && bps > 0 && bps < 380000 && Number(stats?.bytes || 0) >= 8192;
+    // An 8KB probe completes within TTFB (~50-200ms) so totalMs-based bps (~40-160KB/s) reflects latency, not throughput.
+    // Only mark 1080p slow if a full >=32KB sample or long >=650ms transfer actually measured low throughput.
+    const probeBytes = Number(stats?.bytes || 0);
+    const probeTotalMs = Number(stats?.totalMs || latencyMs);
+    const slowFor1080 = !isHls && serverOk && bps > 0 && (
+      (probeBytes >= 32768 && bps < 180000) ||
+      (probeTotalMs >= 650 && bps < 60000)
+    );
     const fastBonus = serverOk ? Math.max(0, 2000 - latencyMs) + Math.min(800, Math.round(bps / 15000)) : -100000;
     const directBonus = deliveredSrc?.directPlayback && serverOk && !severelyThrottledMp4 ? 250 : 0;
     const qualScore = qualityRank(deliveredSrc?.quality) || (isHls ? 720 : 480);
-    // Prefer adaptive HLS and healthy 720p/1080p streams; avoid forcing heavy 1080p MP4s when CDN throughput is limited
+    // Prefer verified healthy 1080p/720p MP4 (native Range playback on all mobile browsers without heavy 47s HLS segments/hls.js)
     const autoQualScore = isHls
-      ? 1250
+      ? 1120
       : qualScore > 1080
         ? 550
         : (qualScore >= 1080 && slowFor1080)
           ? 640
-          : qualScore;
+          : qualScore >= 1080
+            ? 1320
+            : qualScore >= 720
+              ? 1240
+              : qualScore;
     const speedTier = (!serverOk || severelyThrottledMp4) ? 0 : latencyMs <= 220 ? 4 : latencyMs <= 450 ? 3 : latencyMs <= 900 ? 2 : 1;
     const totalScore = speedTier * 10000 + fastBonus + directBonus + (serverOk ? autoQualScore * 2 : 0);
     return {
@@ -4690,7 +4701,7 @@ app.all("/api/movie-api/*", async (req, res) => {
 const HOME_FRESH_MS = 2 * 60 * 1000;
 const HOME_STALE_MS = 60 * 60 * 1000;
 const HOME_SNAPSHOT_PATH = path.join(__dirname, ".moviestream-home-snapshot.json");
-const HOME_SNAPSHOT_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+const HOME_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 let mergedHomeCache = null;
 let mergedHomeInFlight = null;
 let lastHomeSnapshotSavedAt = 0;
@@ -6076,7 +6087,7 @@ async function buildMergedHomePayload(query = new URLSearchParams()) {
   let resolvedMlbd = mlbdRes.status === "fulfilled" && mlbdRes.value?.ok ? mlbdRes.value : null;
   if (!resolvedMlbd || (!resolvedMlbd.sections?.length && !resolvedMlbd.latest?.length)) {
     try {
-      const archiveFeed = await getMlbdComHomeFeed();
+      const archiveFeed = await withHomeCap(getMlbdComHomeFeed(), 3500, null);
       if (archiveFeed?.ok && archiveFeed.sections?.length) {
         resolvedMlbd = archiveFeed;
       }
@@ -6576,29 +6587,33 @@ app.get(["/", "/index.html"], async (req, res, next) => {
     let hydratedCache = mergedHomeCache._hydratedHtml;
     if (!hydratedCache || hydratedCache.key !== cacheKey) {
       const p = mergedHomeCache.payload;
-      const trimShelfItems = (arr, limit = 10) => (Array.isArray(arr) ? arr.slice(0, limit) : []);
+      const trimShelfItems = (arr, limit = 8) => (Array.isArray(arr) ? arr.slice(0, limit) : []);
+      const bootCuratedKeys = new Set(["top10", "trending", "hindiMovies", "bangla", "korean", "anime", "series", "latest"]);
       const leanCurated = p?.curated && typeof p.curated === "object"
         ? Object.fromEntries(
-            Object.entries(p.curated).map(([k, v]) => [k, Array.isArray(v) ? v.slice(0, k === "top10" ? 10 : 10) : v])
+            Object.entries(p.curated)
+              .filter(([k]) => bootCuratedKeys.has(k))
+              .map(([k, v]) => [k, Array.isArray(v) ? v.slice(0, k === "top10" ? 10 : 8) : v])
           )
         : {};
       const leanPayload = {
         ...p,
+        __partialBoot: true,
         banners: trimShelfItems(p?.banners, 6),
-        heroPool: trimShelfItems(p?.banners, 8),
-        trending: trimShelfItems(p?.trending, 10),
-        upcoming: trimShelfItems(p?.upcoming, 8),
-        mlbdTrending: trimShelfItems(p?.mlbdTrending, 10),
-        mlbdBangla: trimShelfItems(p?.mlbdBangla, 10),
-        mlbdLatest: trimShelfItems(p?.mlbdLatest, 12),
-        recentlyUploaded: trimShelfItems(p?.recentlyUploaded, 12),
-        sections: (Array.isArray(p?.sections) ? p.sections : []).map(s => ({
+        heroPool: trimShelfItems(p?.heroPool || p?.banners, 8),
+        trending: trimShelfItems(p?.trending, 8),
+        upcoming: trimShelfItems(p?.upcoming, 6),
+        mlbdTrending: trimShelfItems(p?.mlbdTrending, 8),
+        mlbdBangla: trimShelfItems(p?.mlbdBangla, 8),
+        mlbdLatest: trimShelfItems(p?.mlbdLatest, 8),
+        recentlyUploaded: trimShelfItems(p?.recentlyUploaded, 8),
+        sections: (Array.isArray(p?.sections) ? p.sections : []).slice(0, 4).map(s => ({
           ...s,
-          items: trimShelfItems(s?.items, 10)
+          items: trimShelfItems(s?.items, 8)
         })),
-        mlbdSections: (Array.isArray(p?.mlbdSections) ? p.mlbdSections : []).map(s => ({
+        mlbdSections: (Array.isArray(p?.mlbdSections) ? p.mlbdSections : []).slice(0, 4).map(s => ({
           ...s,
-          items: trimShelfItems(s?.items, 10)
+          items: trimShelfItems(s?.items, 8)
         })),
         curated: leanCurated
       };

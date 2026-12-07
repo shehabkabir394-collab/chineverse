@@ -131,6 +131,10 @@
     wrap.appendChild(video);
     video.controls = false;
     video.playsInline = true;
+    video.setAttribute("playsinline", "");
+    video.setAttribute("webkit-playsinline", "true");
+    video.setAttribute("x5-playsinline", "true");
+    video.setAttribute("x5-video-player-type", "h5");
     video.muted = false;
     video.defaultMuted = false;
 
@@ -236,6 +240,8 @@
       if (s.serverOk === false) return -50000;
       const c = navigator.connection || {};
       const down = Number(c.downlink) || 0;
+      const ua = navigator.userAgent || "";
+      const isFragileMobile = /UCBrowser|UCWEB|MiuiBrowser|XiaoMi|\bwv\)|Android.*Version\/\d|QQBrowser/i.test(ua);
       const verySlow = /2g|slow-2g/i.test(c.effectiveType || "") || (down > 0 && down < 1.5);
       const moderateSlow = verySlow || /3g/i.test(c.effectiveType || "") || (down > 0 && down < 3.2);
       const qNum = qualityNumber(s);
@@ -250,24 +256,30 @@
       if (playbackMode === "data-saver") {
         let sc = 0;
         if (qNum > 0 && qNum <= 480) sc += 5000 + qNum;
-        else if (isHls) sc += 4000;
+        else if (qNum === 720) sc += 4300;
+        else if (isHls) sc += 3600;
         else sc += Math.max(0, 2000 - qNum);
         return sc - lat;
       }
 
       const fastTier = lat <= 420 ? 3 : lat <= 850 ? 2 : 1;
       let sc = fastTier * 10000 + Math.max(0, 1200 - lat);
-      if (s.autoSelected && !cs && (qNum <= 1080 || isHls)) sc += 600;
-      if (moderateSlow) {
-        // On slower mobile connections, adaptive HLS or 720p/480p avoids buffering
-        if (isHls) sc += 2600;
-        else if (qNum > 0 && qNum <= 720) sc += 2200 + qNum;
-        else if (qNum <= 1080 && !slowFor1080) sc += 800;
-        else sc += 200;
+      if (s.autoSelected && !cs && (qNum <= 1080 || isHls)) sc += 350;
+      if (isFragileMobile) {
+        // UC/Mi/WebView play native Range MP4 reliably without MSE/hls.js stalls
+        if (!isHls && qNum > 0 && qNum <= 720) sc += 2500 + qNum;
+        else if (!isHls && qNum <= 1080 && !slowFor1080) sc += 2350;
+        else if (isHls) sc += 950;
+        else sc += 400;
+      } else if (moderateSlow) {
+        if (!isHls && qNum > 0 && qNum <= 720) sc += 2450 + qNum;
+        else if (isHls) sc += 1950;
+        else if (qNum <= 1080 && !slowFor1080) sc += 1500;
+        else sc += 250;
       } else {
-        if (isHls) sc += 2100;
-        else if (qNum > 720 && qNum <= 1080) sc += slowFor1080 ? 700 : 1550;
-        else if (qNum >= 720 && qNum < 1080) sc += 1650;
+        if (!isHls && qNum > 720 && qNum <= 1080) sc += slowFor1080 ? 700 : 2250;
+        else if (!isHls && qNum >= 720 && qNum < 1080) sc += 2100;
+        else if (isHls) sc += 1450;
         else if (qNum > 1080) sc += 700;
         else sc += qNum;
       }
@@ -850,17 +862,23 @@
         return;
       }
       let probeInfo = null;
+      let sameOrigin = false;
       try {
-        const sameOrigin = String(failed.url || "").startsWith("/") || new URL(failed.url, location.origin).origin === location.origin;
+        sameOrigin = String(failed.url || "").startsWith("/") || new URL(failed.url, location.origin).origin === location.origin;
+        const probeAc = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const probeTimer = probeAc ? setTimeout(() => probeAc.abort(), 2500) : 0;
         const pr = await fetch(failed.url, {
           headers: { Range: "bytes=0-1023" },
           credentials: sameOrigin ? "same-origin" : "omit",
           referrerPolicy: "no-referrer",
-          cache: "no-store"
+          cache: "no-store",
+          ...(probeAc ? { signal: probeAc.signal } : {})
+        }).finally(() => {
+          if (probeTimer) clearTimeout(probeTimer);
         });
         if (token !== sourceToken) return;
         probeInfo = { status: pr.status, contentType: pr.headers.get("content-type") || "", redirected: pr.redirected };
-        if ((pr.status >= 500 || pr.status === 429 || pr.status === 408) && !retriedUrls.has(failed.url)) {
+        if (!forceFallback && (pr.status >= 500 || pr.status === 429 || pr.status === 408) && !retriedUrls.has(failed.url)) {
           retriedUrls.add(failed.url);
           const sep = failed.url.includes("?") ? "&" : "?";
           const retrySrc = { ...failed, url: failed.url + sep + "_r=" + Date.now() };
@@ -871,7 +889,7 @@
         }
       } catch (e) {
         probeInfo = { fetchError: e?.message || "network error" };
-        if (!retriedUrls.has(failed.url)) {
+        if (!forceFallback && sameOrigin && !retriedUrls.has(failed.url)) {
           retriedUrls.add(failed.url);
           const sep = failed.url.includes("?") ? "&" : "?";
           const retrySrc = { ...failed, url: failed.url + sep + "_r=" + Date.now() };
@@ -966,6 +984,10 @@
       ];
       const tryLoadOne = url =>
         new Promise((resolve, reject) => {
+          if (window.Hls) {
+            resolve(window.Hls);
+            return;
+          }
           const script = document.createElement("script");
           let done = false;
           const timer = setTimeout(() => {
@@ -973,8 +995,9 @@
             done = true;
             try { script.remove(); } catch {}
             reject(new Error("hls.js load timeout"));
-          }, 7000);
+          }, 4500);
           script.src = url;
+          script.async = true;
           script.crossOrigin = "anonymous";
           script.onload = () => {
             if (done) return;
@@ -993,6 +1016,11 @@
           document.head.appendChild(script);
         });
       window.__odHlsPromise = (async () => {
+        try {
+          if (typeof Promise.any === "function") {
+            return await Promise.any(cdnUrls.map(u => tryLoadOne(u)));
+          }
+        } catch {}
         let lastErr = null;
         for (const url of cdnUrls) {
           if (window.Hls) return window.Hls;
@@ -1415,9 +1443,20 @@
 
       lastProgressAt = Date.now();
 
+      const armInitialWatchdog = (waitMs = 12000) => {
+        clearTimeout(stallWatchTimer);
+        stallWatchTimer = setTimeout(() => {
+          if (token !== sourceToken || sourceHasPlayed || video.paused || video.ended || video.readyState >= 2) return;
+          if (!switchToFasterServer("initial-timeout")) {
+            handleMediaError({ forceFallback: true });
+          }
+        }, waitMs);
+      };
+
       if (isHls) {
         const ua = navigator.userAgent || "";
         const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|Android/i.test(ua);
+        const isFragileHlsWorker = /UCBrowser|UCWEB|MiuiBrowser|XiaoMi|\bwv\)|Android.*Version\/\d|QQBrowser/i.test(ua);
         if (!isSafari) {
           try {
             const Hls = await loadHlsLibrary();
@@ -1431,7 +1470,7 @@
                   activeHls = null;
                 }
                 activeHls = new Hls({
-                  enableWorker: Boolean(useWorker),
+                  enableWorker: Boolean(useWorker) && !isFragileHlsWorker,
                   lowLatencyMode: false,
                   startLevel: -1,
                   startPosition: t > 0.5 ? t : -1,
@@ -1442,7 +1481,7 @@
                   backBufferLength: isSaver ? 30 : 60,
                   capLevelToPlayerSize: isSaver,
                   nudgeMaxRetry: 8,
-                  fragLoadingTimeOut: 25000,
+                  fragLoadingTimeOut: 50000,
                   fragLoadingMaxRetry: 5,
                   fragLoadingRetryDelay: 800,
                   manifestLoadingTimeOut: /\/api\/ios-hls\//i.test(src.url) ? 32000 : 22000,
@@ -1482,15 +1521,15 @@
                   }
                   const httpCode = Number(data?.response?.code || 0);
                   const isHardHttpFailure = httpCode === 403 || httpCode === 404 || httpCode === 410 || httpCode === 503;
-                  if (!manifestParsed && !hlsWorkerDisabled && !isHardHttpFailure) {
+                  if (!manifestParsed && !hlsWorkerDisabled && !isFragileHlsWorker && !isHardHttpFailure) {
                     hlsWorkerDisabled = true;
                     console.warn("HLS worker/manifest failed; retrying without Web Worker");
                     initHls(false);
                     return;
                   }
-                  if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetRetries < 3 && !isHardHttpFailure) {
+                  if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetRetries < 2 && !isHardHttpFailure) {
                     hlsNetRetries += 1;
-                    const delayMs = hlsNetRetries === 1 ? 450 : hlsNetRetries === 2 ? 950 : 1600;
+                    const delayMs = hlsNetRetries === 1 ? 450 : 950;
                     const resumePos = Math.max(-1, video.currentTime || lastKnownTime || -1);
                     setTimeout(() => {
                       if (token !== sourceToken || !activeHls) return;
@@ -1512,7 +1551,8 @@
                 });
                 activeHls.attachMedia(video);
               };
-              initHls(!hlsWorkerDisabled);
+              initHls(!hlsWorkerDisabled && !isFragileHlsWorker);
+              armInitialWatchdog(14000);
               return;
             }
           } catch (e) {
@@ -1556,6 +1596,7 @@
       }
       video.src = nextMediaUrl;
       video.addEventListener("loadedmetadata", ready, { once: true });
+      if (shouldStartPlay) armInitialWatchdog(12000);
       if (shouldStartPlay && t <= 0.5) {
         safePlayWithFallback(token, { userInitiated: pendingUserPlay });
       }
@@ -1924,7 +1965,11 @@
         const isDirectVtt = /\.vtt(?:$|[?#])/i.test(src) || /vtt=1/i.test(src);
         if (!isDirectVtt && /\.srt(?:$|[?#])/i.test(src)) {
           try {
-            const r = await fetch(src, { cache: "default" });
+            const subAc = typeof AbortController !== "undefined" ? new AbortController() : null;
+            const subTimer = subAc ? setTimeout(() => subAc.abort(), 8000) : 0;
+            const r = await fetch(src, { cache: "default", ...(subAc ? { signal: subAc.signal } : {}) }).finally(() => {
+              if (subTimer) clearTimeout(subTimer);
+            });
             if (!r.ok) continue;
             src = URL.createObjectURL(new Blob([srtToVtt(await r.text())], { type: "text/vtt" }));
           } catch {

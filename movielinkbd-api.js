@@ -39,18 +39,19 @@ import {
 import { resolvePlatformSpec } from "./lib/platform-rules.js";
 
 export const MLBD_MIRRORS = [
-  { id: "mirror-ubebrd", name: "Live Mirror (.de)", baseUrl: "https://ubebrd.movielinkbd.de", priority: 1 },
-  { id: "mirror-akrgcn", name: "Gateway Mirror (.de)", baseUrl: "https://akrgcn.movielinkbd.de", priority: 2 },
-  { id: "mirror-cgtkna", name: "Fallback Mirror (.de)", baseUrl: "https://cgtkna.movielinkbd.de", priority: 3 },
-  { id: "mirror-live", name: "Mirror Live (.de)", baseUrl: "https://f7dpra.movielinkbd.de", priority: 4 },
-  { id: "mirror2", name: "Mirror 2 (.de)", baseUrl: "https://74wyzj.movielinkbd.de", priority: 5 },
-  { id: "primary", name: "Primary (.de)", baseUrl: "https://rnztvk.movielinkbd.de", priority: 6 },
-  { id: "mirror1", name: "Mirror 1 (.de)", baseUrl: "https://5njsa5.movielinkbd.de", priority: 7 },
-  { id: "mirror3", name: "Mirror 3 (.de)", baseUrl: "https://xuysbd.movielinkbd.de", priority: 8 },
-  { id: "portal", name: "Portal", baseUrl: "https://movielinkbd.com", priority: 9 },
-  { id: "alt-tv", name: "MovieLinkBD .tv", baseUrl: "https://movielinkbd.tv", priority: 10 },
-  { id: "alt-one", name: "Alt .one", baseUrl: "https://movielinkbd.one", priority: 11 },
-  { id: "alt-shop", name: "Alt .shop", baseUrl: "https://movielinkbd.shop", priority: 12 }
+  { id: "mirror-rxvpwh", name: "Live Mirror (.de)", baseUrl: "https://rxvpwh.movielinkbd.de", priority: 1 },
+  { id: "mirror-ubebrd", name: "Mirror (.de)", baseUrl: "https://ubebrd.movielinkbd.de", priority: 2 },
+  { id: "mirror-akrgcn", name: "Gateway Mirror (.de)", baseUrl: "https://akrgcn.movielinkbd.de", priority: 3 },
+  { id: "mirror-cgtkna", name: "Fallback Mirror (.de)", baseUrl: "https://cgtkna.movielinkbd.de", priority: 4 },
+  { id: "mirror-live", name: "Mirror Live (.de)", baseUrl: "https://f7dpra.movielinkbd.de", priority: 5 },
+  { id: "mirror2", name: "Mirror 2 (.de)", baseUrl: "https://74wyzj.movielinkbd.de", priority: 6 },
+  { id: "primary", name: "Primary (.de)", baseUrl: "https://rnztvk.movielinkbd.de", priority: 7 },
+  { id: "mirror1", name: "Mirror 1 (.de)", baseUrl: "https://5njsa5.movielinkbd.de", priority: 8 },
+  { id: "mirror3", name: "Mirror 3 (.de)", baseUrl: "https://xuysbd.movielinkbd.de", priority: 9 },
+  { id: "portal", name: "Portal", baseUrl: "https://movielinkbd.com", priority: 10 },
+  { id: "alt-tv", name: "MovieLinkBD .tv", baseUrl: "https://movielinkbd.tv", priority: 11 },
+  { id: "alt-one", name: "Alt .one", baseUrl: "https://movielinkbd.one", priority: 12 },
+  { id: "alt-shop", name: "Alt .shop", baseUrl: "https://movielinkbd.shop", priority: 13 }
 ];
 
 const DEFAULT_FALLBACK_CATEGORIES = [
@@ -141,7 +142,7 @@ const mlbdArchiveByNormTitle = new Map();
 let mlbdArchiveRecords = [];
 let mlbdArchiveLoaded = false;
 let mlbdArchiveLoadPromise = null;
-let activeResolvedOrigin = "https://ubebrd.movielinkbd.de";
+let activeResolvedOrigin = "https://rxvpwh.movielinkbd.de";
 let hasConfirmedLiveMirror = false;
 let mirrorsBlockedUntil = 0;
 let mlbdDirectMirrorsBlocked = false;
@@ -1048,8 +1049,15 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
   }
 
   const job = (async () => {
-    const cachedOrigins = getCached("portal:mirrors") || [];
-    let portalChecked = false;
+    let cachedOrigins = getCached("portal:mirrors") || [];
+    let portalChecked = cachedOrigins.length > 0;
+    if (!hasConfirmedLiveMirror && !cachedOrigins.length) {
+      const discoveredUpfront = await discoverLiveMirrorOrigin(2500, true).catch(() => []);
+      if (discoveredUpfront.length) {
+        cachedOrigins = discoveredUpfront;
+        portalChecked = true;
+      }
+    }
     const candidateBases = [...new Set([
       ...cachedOrigins,
       activeResolvedOrigin,
@@ -1071,9 +1079,10 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let sawDeTemporary = false;
     let sawLiveMirrorHostResponse = false;
     let deForbiddenCount = 0;
-    const perMirrorTimeoutMs = Number(options.timeoutMs) > 0
+    const baseTimeout = Number(options.timeoutMs) > 0
       ? Number(options.timeoutMs)
       : (cleanPath === "/" ? 3500 : 4200);
+    const perMirrorTimeoutMs = hasConfirmedLiveMirror ? baseTimeout : Math.min(baseTimeout, 3000);
     const budgetMs = Number(options.budgetMs) > 0
       ? Number(options.budgetMs)
       : (cleanPath === "/" ? 6000 : 7200);
@@ -3943,25 +3952,32 @@ async function resolveMlbdTitleViaMovieBox(rawPath, hintTitle = "", extraQuery =
 async function fetchPlayerFrameData(frameSrc, page) {
   if (!frameSrc) return { pd2: null, inlineData: null };
   const pUrl = new URL(frameSrc, page.origin);
-  const candidateOrigins = [...new Set([
+  const discoveredOrigins = getCached("portal:mirrors") || [];
+  let candidateOrigins = [...new Set([
     page.origin,
     activeResolvedOrigin,
+    ...discoveredOrigins,
     ...MLBD_MIRRORS.filter(m => /\.movielinkbd\.(?:de|one|tv|shop)$/i.test(m.baseUrl)).map(m => m.baseUrl)
-  ])].filter(Boolean).slice(0, 3);
-  const deadline = Date.now() + 9000;
+  ])].filter(Boolean).slice(0, 5);
+  const deadline = Date.now() + 10000;
+  let checkedPortal = discoveredOrigins.length > 0;
 
-  for (const origin of candidateOrigins) {
+  for (let i = 0; i < candidateOrigins.length; i++) {
+    const origin = candidateOrigins[i];
     const remaining = deadline - Date.now();
-    if (remaining < 2000) break;
+    if (remaining < 1800) break;
     try {
       const pHeaders = {
         Referer: origin === page.origin ? page.finalUrl : `${origin}/`,
+        Origin: origin,
+        Cookie: (origin === page.origin && page.cookies)
+          ? (/mlbd_show18=/i.test(page.cookies) ? page.cookies : `mlbd_show18=1; hide18On=false; ${page.cookies}`)
+          : "mlbd_show18=1; hide18On=false",
         "Sec-Fetch-Dest": "iframe",
         "Sec-Fetch-Mode": "navigate",
         "Sec-Fetch-Site": "same-origin"
       };
-      if (origin === page.origin && page.cookies) pHeaders.Cookie = page.cookies;
-      const pPage = await fetchMirrorOnce(origin, pUrl.pathname + pUrl.search, pHeaders, Math.min(6000, remaining));
+      const pPage = await fetchMirrorOnce(origin, pUrl.pathname + pUrl.search, pHeaders, Math.min(5500, remaining));
       if (pPage.res.ok && pPage.text) {
         const fetchedPd2 = extractBalancedJson(pPage.text, /window\.__PD2\s*=\s*/i);
         const fetchedInline = extractBalancedJson(pPage.text, /(?:var|let|const|window\.)\s*mlbdInlinePlayerData\s*=\s*/i);
@@ -3971,6 +3987,15 @@ async function fetchPlayerFrameData(frameSrc, page) {
       }
     } catch (err) {
       console.warn("[MovieLinkBD player frame fetch]", origin, err?.message || err);
+    }
+    if (!checkedPortal && deadline - Date.now() > 2800) {
+      checkedPortal = true;
+      const liveOrigins = await discoverLiveMirrorOrigin(2500, true).catch(() => []);
+      for (const live of liveOrigins) {
+        if (!candidateOrigins.includes(live)) {
+          candidateOrigins.splice(i + 1, 0, live);
+        }
+      }
     }
   }
   return { pd2: null, inlineData: null };
@@ -4337,19 +4362,35 @@ async function getMlbdDetailsUncached(rawPath, cleanPath, cacheKey, hintTitle = 
     if (!inlineData && frameRes.inlineData) inlineData = frameRes.inlineData;
   }
 
-  // If page returned a soft-fallback listing (e.g. "Recently Updated") or frame fetch failed with empty PD2, recover via live MLBD search
+  // If player frame timed out on first attempt, re-fetch cleanly with live mirror before considering search fallback
+  if (frameSrc && !pd2 && !inlineData) {
+    try {
+      const freshPage = await mlbdFetchPage(cleanPath, { ttlMs: 120000, bypassCache: true, timeoutMs: 4500, budgetMs: 6500 });
+      const freshFrame =
+        freshPage?.html?.match(/id="mlbdHdFrame"[^>]+src="([^"]+)"/i)?.[1] ||
+        freshPage?.html?.match(/src="(\/p\/[A-Za-z0-9._~-]{8,})"/i)?.[1] ||
+        frameSrc;
+      const retryFrame = await fetchPlayerFrameData(freshFrame, freshPage || page);
+      if (retryFrame.pd2) pd2 = retryFrame.pd2;
+      if (!inlineData && retryFrame.inlineData) inlineData = retryFrame.inlineData;
+    } catch {}
+  }
+
+  // Only recover via live MLBD search when page is a soft-fallback listing or has no frame at all (never hijack a matching season page)
   if (!pd2 && !inlineData && !extraOpts?._noLiveSearch) {
     const regFallback = mlbdItemRegistry.get(String(rawPath || "").trim()) || mlbdItemRegistry.get(cleanPath) || mlbdArchiveByPath.get(cleanPath);
     const softListingPage = /^(?:Recently Updated|Latest|Trending|Home|Search)/i.test(cleanTitle) || !frameSrc;
-    const seedTitle = String(hintTitle || regFallback?.title || (softListingPage ? "" : cleanTitle) || "").trim();
-    const yrHint = String(regFallback?.year || seedTitle.match(/\((19\d\d|20\d\d)\)/)?.[1] || "");
-    const recoveredPath = await resolveLiveMlbdPathBySearch(seedTitle, cleanPath, yrHint);
-    if (recoveredPath && recoveredPath !== cleanPath) {
-      const recoveredRes = await getMlbdDetails(recoveredPath, seedTitle, { ...extraOpts, _noLiveSearch: true });
-      if (recoveredRes?.detail?.hasResource) {
-        setCached(cacheKey, recoveredRes, 120000);
+    if (softListingPage) {
+      const seedTitle = String(hintTitle || regFallback?.title || (softListingPage ? "" : cleanTitle) || "").trim();
+      const yrHint = String(regFallback?.year || seedTitle.match(/\((19\d\d|20\d\d)\)/)?.[1] || "");
+      const recoveredPath = await resolveLiveMlbdPathBySearch(seedTitle, cleanPath, yrHint);
+      if (recoveredPath && recoveredPath !== cleanPath) {
+        const recoveredRes = await getMlbdDetails(recoveredPath, seedTitle, { ...extraOpts, _noLiveSearch: true });
+        if (recoveredRes?.detail?.hasResource) {
+          setCached(cacheKey, recoveredRes, 120000);
+        }
+        return recoveredRes;
       }
-      return recoveredRes;
     }
   }
 
@@ -4682,7 +4723,7 @@ const embedAvailabilityCache = new Map();
 
 function isUnsupportedForGlobalEmbedBackup({ title = "", language = "", isSeries = false, ep = 1 } = {}) {
   const combined = `${title} ${language}`;
-  if (/\b(?:bangla|bengali|natok|kolkata|tollywood|gopal\s*bhar|dadagiri|bachelor\s*point|mirakkel|indian\s*idol|sa\s*re\s*ga\s*ma|crime\s*patrol|motu\s*patlu|sultan\s*salahuddin|bigg\s*boss)\b/i.test(combined)) {
+  if (/\b(?:bangla|bengali|natok|kolkata|tollywood|gopal\s*bhar|dadagiri|bachelor\s*point|mirakkel|indian\s*idol|sa\s*re\s*ga\s*ma|crime\s*patrol|motu\s*patlu|sultan\s*salahuddin|bigg\s*boss|indian\s*game\s*show|game\s*show|khatron\s*ke|roadies|splitsvilla|kapil\s*sharma|taarak\s*mehta|anupama|yeh\s*rishta|kundali\s*bhagya|kumkum\s*bhagya|cid|savdhaan\s*india|fear\s*files)\b/i.test(combined)) {
     return true;
   }
   if (isSeries && Number(ep) > 200) {

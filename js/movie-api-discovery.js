@@ -167,7 +167,10 @@
     const safe = isFamilySafe();
     if (!force && hotCache && hotLoadedSafeState === safe) return hotCache;
     try {
-      const r = await fetch(`/api/movie-api/hot-search${safe ? "?safe=1" : ""}`);
+      const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const tm = ac ? setTimeout(() => ac.abort(), 8000) : 0;
+      const r = await fetch(`/api/movie-api/hot-search${safe ? "?safe=1" : ""}`, ac ? { signal: ac.signal } : undefined)
+        .finally(() => { if (tm) clearTimeout(tm); });
       const d = await r.json();
       hotLoadedSafeState = safe;
       hotCache = Array.isArray(d?.items) ? d.items.filter(x => typeof x === "string" || (x?.title && !isNigerianItem(x))).slice(0, 14) : [];
