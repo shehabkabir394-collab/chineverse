@@ -76,8 +76,8 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261207-1";
-const API_CACHE = "moviestreambd-api-v20261207-1";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261207-2";
+const API_CACHE = "moviestreambd-api-v20261207-2";
 
 const OFFLINE_CRITICAL_URLS = [
   "/saved.html",
@@ -103,7 +103,7 @@ const PRECACHE_URLS = [
   "/sports.html",
   "/catalog.html",
   "/css/live-sports.css?v=20261205-fix-1",
-  "/js/movie-api-home.js?v=20261207-1",
+  "/js/movie-api-home.js?v=20261207-2",
   "/js/movie-api-download.js?v=20261205-gw-1",
   "/js/live-sports.js?v=20261206-sports-2"
 ];

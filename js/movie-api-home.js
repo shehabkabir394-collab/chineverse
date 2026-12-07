@@ -2490,16 +2490,78 @@
       ch?.playPath ||
       (Array.isArray(ch?.playSource) && ch.playSource.some(s => Boolean(typeof s === "string" ? s : (s?.url || s?.playUrl || s?.streamUrl || s?.path))))
     );
+    const fetchDirectSportsFallback = async () => {
+      const hosts = ["https://h5-sport-api.aoneroom.com", "https://h5-api.aoneroom.com"];
+      for (const host of hosts) {
+        try {
+          const r = await fetch(`${host}/wefeed-h5api-bff/live/match-list-v5`, {
+            headers: { Accept: "application/json" },
+            cache: "no-store"
+          });
+          if (!r.ok) continue;
+          const j = await r.json().catch(() => null);
+          const raw = Array.isArray(j?.data?.list) ? j.data.list : [];
+          if (!raw.length) continue;
+          return raw.map(m => {
+            const t1 = m.team1?.name || "Team A";
+            const t2 = m.team2?.name || "Team B";
+            const s1 = m.team1?.score ?? "";
+            const s2 = m.team2?.score ?? "";
+            const scoreText = s1 !== "" && s2 !== "" ? ` (${s1} - ${s2})` : "";
+            const isLive = m.status === "MatchIng";
+            const rawUrl = String(m.playPath || "").trim();
+            const proxiedUrl = rawUrl && /^https:\/\/[^/]*aisports\.mobi\/.*\.m3u8/i.test(rawUrl)
+              ? `/api/sports-hls/playlist.m3u8?u=${encodeURIComponent(rawUrl)}`
+              : rawUrl;
+            return {
+              id: String(m.id || ""),
+              name: `${t1} vs ${t2}${scoreText}`,
+              title: `${t1} vs ${t2}${scoreText}`,
+              team1Name: t1,
+              team2Name: t2,
+              team1Score: s1 !== "" ? String(s1) : "",
+              team2Score: s2 !== "" ? String(s2) : "",
+              team1: m.team1 || null,
+              team2: m.team2 || null,
+              logo: m.team1?.avatar || m.team2?.avatar || "",
+              streamUrl: proxiedUrl,
+              playUrl: proxiedUrl,
+              url: proxiedUrl,
+              playSource: Array.isArray(m.playSource) ? m.playSource : [],
+              leagueId: String(m.leagueId || ""),
+              category: m.team1?.type || m.type || "Football",
+              sportType: m.type || m.team1?.type || "Sports",
+              leagueName: m.league || m.matchRound || m.type || m.team1?.type || "Live Sports",
+              startTime: Number(m.startTime || m.arrangedTime || 0),
+              timeDesc: m.timeDesc || "",
+              league: isLive
+                ? `LIVE · ${m.timeDesc || m.league || "Match in progress"}`
+                : m.status === "MatchNotStart"
+                  ? `Upcoming · ${m.timeDesc || "Scheduled"}`
+                  : `Ended · ${m.timeDesc || "Full Time"}`,
+              quality: isLive ? (proxiedUrl ? "LIVE HD" : "LIVE") : m.status === "MatchNotStart" ? "SOON" : "ENDED",
+              status: m.status || "",
+              live: isLive
+            };
+          });
+        } catch {}
+      }
+      return [];
+    };
+
     const fetchFresh = async () => {
       try {
         const r = await fetch("/api/movie-api/sports", { cache: "no-store" });
         const d = await r.json().catch(() => null);
-        const list = Array.isArray(d?.channels) && d.channels.length
+        let list = Array.isArray(d?.channels) && d.channels.length
           ? d.channels
           : (Array.isArray(d?.matches) && d.matches.length ? d.matches : []);
+        if (!list.length) {
+          list = await fetchDirectSportsFallback();
+        }
         sportsFeedLoading = false;
-        sportsFeedFailed = !r.ok;
-        if (r.ok && list.length) {
+        sportsFeedFailed = !list.length && !r.ok;
+        if (list.length) {
           sportsChannels = [...list].sort((a, b) => {
             const sa = (a?.live ? 2 : 0) + (hasStream(a) ? 1 : 0);
             const sb = (b?.live ? 2 : 0) + (hasStream(b) ? 1 : 0);
@@ -2508,8 +2570,15 @@
           try { localStorage.setItem("cv_sports_cache_v1", JSON.stringify({ ts: Date.now(), channels: sportsChannels.slice(0, 24) })); } catch {}
         }
       } catch {
+        const directList = await fetchDirectSportsFallback().catch(() => []);
         sportsFeedLoading = false;
-        sportsFeedFailed = true;
+        if (directList.length) {
+          sportsChannels = directList;
+          sportsFeedFailed = false;
+          try { localStorage.setItem("cv_sports_cache_v1", JSON.stringify({ ts: Date.now(), channels: sportsChannels.slice(0, 24) })); } catch {}
+        } else {
+          sportsFeedFailed = true;
+        }
       } finally {
         renderLiveSportsSection();
       }
@@ -3218,11 +3287,22 @@
 
   // === Real-Time SSE Auto-Sync Listener ===
   let liveEventSource = null;
+  let liveEventErrCount = 0;
   function connectLiveEvents() {
     if (typeof EventSource === "undefined" || navigator.onLine === false || liveEventSource) return;
     try {
       const es = new EventSource("/api/v1/events");
       liveEventSource = es;
+      es.addEventListener("open", () => {
+        liveEventErrCount = 0;
+      });
+      es.addEventListener("error", () => {
+        liveEventErrCount += 1;
+        if (liveEventErrCount >= 2 || es.readyState === EventSource.CLOSED) {
+          try { es.close(); } catch {}
+          if (liveEventSource === es) liveEventSource = null;
+        }
+      });
       es.addEventListener("catalog_update", ev => {
         try {
           const d = JSON.parse(ev.data || "{}");

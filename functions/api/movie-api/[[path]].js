@@ -366,7 +366,7 @@ async function handleDownloadFile(request, incoming, env) {
 
 let cpCircuitOpenUntil = 0;
 
-async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader) {
+async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader, upstreamBase = CINEPULSE_UPSTREAM) {
   if (!apiKey) return null;
   if (Date.now() < cpCircuitOpenUntil) return null;
   let route = CINEPULSE_ROUTES[legacy];
@@ -392,18 +392,19 @@ async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader) {
   }
   if (!cpQuery.has("lang") && legacy === "home") cpQuery.set("lang", "en");
 
-  const target = new URL("/api/v1/" + route, CINEPULSE_UPSTREAM);
+  const base = String(upstreamBase || CINEPULSE_UPSTREAM).trim() || CINEPULSE_UPSTREAM;
+  const target = new URL("/api/v1/" + route, base);
   target.search = cpQuery.toString();
   const timeoutMs = (legacy === "sports" || legacy === "sports/matches" || legacy === "sports-leagues" || legacy === "sports/leagues")
-    ? 6000
-    : (legacy === "stream" ? 5000 : 3500);
+    ? 3200
+    : (legacy === "stream" ? 3500 : 2400);
   try {
     const res = await fetch(target.toString(), {
       headers: { accept: acceptHeader || "application/json", "x-api-key": apiKey },
       signal: AbortSignal.timeout(timeoutMs)
     });
     if (res.status >= 500 || res.status === 429) {
-      cpCircuitOpenUntil = Date.now() + 90_000;
+      cpCircuitOpenUntil = Date.now() + 600_000;
       return null;
     }
     if (!res.ok) return null;
@@ -411,8 +412,7 @@ async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader) {
     const raw = await res.json();
     return normalizeCinePulsePayload(route, raw);
   } catch {
-    // Open circuit breaker for 90s when Render upstream is sleeping/unreachable
-    cpCircuitOpenUntil = Date.now() + 90_000;
+    cpCircuitOpenUntil = Date.now() + 600_000;
     return null;
   }
 }
@@ -558,15 +558,31 @@ export async function onRequest(context) {
       const reqSource = String(query.get("source") || "all").trim().toLowerCase();
       const reqLang = String(query.get("lang") || "en").trim().toLowerCase() || "en";
       const bypassEdge = query.get("fresh") === "1" || query.get("bypassCache") === "1";
+      const DEFAULT_PLATFORMS = [
+        { name: "Netflix" },
+        { name: "Hoichoi" },
+        { name: "Zee5" },
+        { name: "Chorki" },
+        { name: "Prime Video" },
+        { name: "Disney+" },
+        { name: "Apple TV+" },
+        { name: "SonyLIV" }
+      ];
       const buildHomeResponse = async () => {
-        const [mbRes, mlbdRes, mlbdBanglaRes] = await Promise.allSettled([
-          reqSource === "movielinkbd" ? Promise.resolve(null) : withCap(handleMovieBoxRoute("home", query), 3800, null),
-          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdHomeFeed(), 3800, null),
-          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 3000, null)
+        const [mlbdRes, mlbdBanglaRes, mbRes] = await Promise.allSettled([
+          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdHomeFeed(), 7500, null),
+          reqSource === "moviebox" ? Promise.resolve(null) : withCap(getMlbdCatalog({ path: "/language/bangla", page: 1 }), 5000, null),
+          reqSource === "movielinkbd" ? Promise.resolve(null) : withCap(handleMovieBoxRoute("home", query), 3200, null)
         ]);
         const payload = mbRes.status === "fulfilled" && mbRes.value
           ? mbRes.value
-          : { ok: true, sections: [], trending: [], banners: [], categories: [], curated: {} };
+          : { ok: true, sections: [], trending: [], banners: [], categories: [], platforms: DEFAULT_PLATFORMS, curated: {} };
+        if (!Array.isArray(payload.platforms) || !payload.platforms.length) {
+          payload.platforms = DEFAULT_PLATFORMS;
+        }
+        if (!payload.curated || typeof payload.curated !== "object") {
+          payload.curated = {};
+        }
         let mlbdFreshItems = [];
         let mlbdBanners = [];
         if (mlbdRes.status === "fulfilled" && mlbdRes.value?.ok) {
@@ -584,6 +600,7 @@ export async function onRequest(context) {
             ? [...(mlbd.sections || [])]
             : [...(mlbd.sections || []), ...(payload.sections || [])];
           payload.activeMlbdMirror = mlbd.activeMirror;
+          payload.mlbdContentSource = mlbd.isArchiveFallback ? "archive" : (mlbd.contentSource || "live");
           const freshSec = (mlbd.sections || []).find(s => /latest\s*release|new|\b\/new\b/i.test(`${s?.title || ""} ${s?.categoryPath || ""}`));
           mlbdFreshItems = (Array.isArray(mlbd.latest) && mlbd.latest.length) ? mlbd.latest : (Array.isArray(freshSec?.items) ? freshSec.items : (mlbd.sections?.[0]?.items || []));
           mlbdBanners = Array.isArray(mlbd.banners) ? mlbd.banners : [];
@@ -602,6 +619,68 @@ export async function onRequest(context) {
           !isMusicOrClipSubject(x) &&
           !isUpcomingUnreleased(x)
         );
+        if (!Array.isArray(payload.trending) || !payload.trending.length) {
+          const fallbackTrend = [
+            ...(payload.mlbdTrending || []),
+            ...(mlbdFreshItems || []),
+            ...((payload.mlbdSections || []).flatMap(s => s?.items || []))
+          ].filter(isCleanFeatured);
+          const tSeen = new Set();
+          payload.trending = fallbackTrend.filter(x => {
+            const k = x?.path || x?.subjectId || x?.title;
+            if (!k || tSeen.has(k)) return false;
+            tSeen.add(k);
+            return true;
+          }).slice(0, 24);
+        }
+        const findSecItems = re => {
+          const allSecs = [...(payload.mlbdSections || []), ...(payload.sections || [])];
+          const matched = allSecs.filter(s => re.test(`${s?.title || ""} ${s?.categoryPath || ""}`));
+          return matched.flatMap(s => Array.isArray(s?.items) ? s.items : []).filter(isCleanFeatured);
+        };
+        const allItemsPool = [...(payload.sections || []), ...(payload.mlbdSections || [])].flatMap(s => s?.items || []).filter(isCleanFeatured);
+        if (!Array.isArray(payload.curated.trending) || !payload.curated.trending.length) {
+          payload.curated.trending = payload.trending.slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.top10) || !payload.curated.top10.length) {
+          payload.curated.top10 = findSecItems(/top\s*10|\/top10/i).slice(0, 10);
+          if (!payload.curated.top10.length) payload.curated.top10 = payload.trending.slice(0, 10);
+        }
+        if (!Array.isArray(payload.curated.bengali) || !payload.curated.bengali.length) {
+          payload.curated.bengali = [...(payload.mlbdBangla || []), ...findSecItems(/bangla|bengali/i)].slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.hindiMovies) || !payload.curated.hindiMovies.length) {
+          payload.curated.hindiMovies = findSecItems(/hindi|bollywood/i).filter(x => !x?.isSeries).slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.hindiSeries) || !payload.curated.hindiSeries.length) {
+          payload.curated.hindiSeries = findSecItems(/web\s*series|hindi|\/type\/series/i).filter(x => x?.isSeries).slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.kDramas) || !payload.curated.kDramas.length) {
+          payload.curated.kDramas = findSecItems(/k-?drama|korean|drama/i).slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.southIndian) || !payload.curated.southIndian.length) {
+          payload.curated.southIndian = findSecItems(/south\s*indian|tamil|telugu|malayalam/i).slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.anime) || !payload.curated.anime.length) {
+          payload.curated.anime = findSecItems(/anime|animation/i).slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.latestMovies) || !payload.curated.latestMovies.length) {
+          const lm = mlbdFreshItems.filter(x => isCleanFeatured(x) && !x?.isSeries);
+          payload.curated.latestMovies = (lm.length ? lm : allItemsPool.filter(x => !x?.isSeries)).slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.recentlyUpdated) || !payload.curated.recentlyUpdated.length) {
+          const rs = allItemsPool.filter(x => x?.isSeries);
+          payload.curated.recentlyUpdated = rs.slice(0, 24);
+        }
+        if (!Array.isArray(payload.curated.imdbTopRated) || !payload.curated.imdbTopRated.length) {
+          payload.curated.imdbTopRated = findSecItems(/top\s*rated|imdb/i).slice(0, 24);
+          if (!payload.curated.imdbTopRated.length) {
+            payload.curated.imdbTopRated = [...allItemsPool].sort((a, b) => Number(b?.rating || 0) - Number(a?.rating || 0)).slice(0, 24);
+          }
+        }
+        if (!Array.isArray(payload.curated.indiaBangladeshTrending) || !payload.curated.indiaBangladeshTrending.length) {
+          payload.curated.indiaBangladeshTrending = [...(payload.mlbdBangla || []), ...allItemsPool.filter(isBdOrIndiaContent)].slice(0, 24);
+        }
         const trendingIds = new Set(
           [...(payload.mlbdTrending || []), ...(payload.trending || []), ...(payload.curated?.trending || []), ...(payload.curated?.top10 || [])]
             .map(x => x?.path || x?.subjectId || x?.title)
@@ -626,7 +705,9 @@ export async function onRequest(context) {
           ...(payload.curated?.southIndian || []),
           ...(payload.trending || []),
           ...(payload.curated?.trending || []),
-          ...(payload.curated?.top10 || [])
+          ...(payload.curated?.top10 || []),
+          ...mlbdFreshItems,
+          ...allItemsPool
         ].filter(x => {
           if (!isCleanFeatured(x)) return false;
           const k = x.path || x.subjectId || x.title;
@@ -635,6 +716,9 @@ export async function onRequest(context) {
           return true;
         });
         payload.recentlyUploaded = [...recentPoolRaw].sort(sortFeatured).slice(0, 30);
+        if (!Array.isArray(payload.curated.recentlyAdded) || !payload.curated.recentlyAdded.length) {
+          payload.curated.recentlyAdded = payload.recentlyUploaded.slice(0, 24);
+        }
         const bannerSeen = new Set();
         const bannerPoolRaw = [
           ...(payload.curated?.indiaBangladeshTrending || []).slice(0, 6),
@@ -643,7 +727,9 @@ export async function onRequest(context) {
           ...(payload.trending || []).slice(0, 6),
           ...payload.recentlyUploaded.slice(0, 8),
           ...(payload.banners || []).filter(x => isBdOrIndiaContent(x) || trendingIds.has(x?.path || x?.subjectId || x?.title)),
-          ...mlbdBanners.filter(isBdOrIndiaContent)
+          ...mlbdBanners.filter(isBdOrIndiaContent),
+          ...mlbdBanners,
+          ...allItemsPool.slice(0, 10)
         ]
           .filter(x => {
             if (!isCleanFeatured(x)) return false;
@@ -667,18 +753,30 @@ export async function onRequest(context) {
             .slice(0, 28);
         }
         const hasMb = Boolean((payload.sections?.length || 0) >= 2 && (payload.trending?.length || 0) >= 4);
-        const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) >= 2);
-        if (!hasMb && !hasLiveMlbd && env?.CINEPULSE_API_KEY) {
-          const cpHome = await tryCinePulseFallback("home", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+        const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) >= 1);
+        const hasAnyMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && ((mlbdRes.value?.sections?.length || 0) >= 1 || (mlbdRes.value?.latest?.length || 0) >= 4));
+        if (!hasMb && !hasAnyMlbd && env?.CINEPULSE_API_KEY) {
+          const cpHome = await tryCinePulseFallback("home", query, env.CINEPULSE_API_KEY, request.headers.get("accept"), env?.CINEPULSE_API_URL).catch(() => null);
           if (cpHome && ((cpHome.sections?.length || 0) > 0 || (cpHome.mlbdSections?.length || 0) > 0 || (cpHome.trending?.length || 0) > 0)) {
             return json(cpHome, 200, "public, max-age=60, s-maxage=180, stale-while-revalidate=900");
           }
         }
+        const hasUsableContent = Boolean(
+          (payload.sections?.length || 0) > 0 ||
+          (payload.mlbdSections?.length || 0) > 0 ||
+          (payload.trending?.length || 0) > 0 ||
+          (payload.recentlyUploaded?.length || 0) > 0
+        );
+        if (!hasUsableContent) {
+          const errRes = json({ ok: false, error: "Home catalog temporarily unavailable" }, 503, "no-store");
+          errRes.headers.set("x-edge-skip", "1");
+          return errRes;
+        }
         const isComplete = hasMb && hasLiveMlbd;
-        const isUsable = hasMb || hasLiveMlbd;
+        const isUsable = hasMb || hasLiveMlbd || hasAnyMlbd;
         const cc = isComplete
           ? "public, max-age=60, s-maxage=180, stale-while-revalidate=1800"
-          : (isUsable ? "public, max-age=15, s-maxage=30, stale-while-revalidate=120" : "no-store");
+          : (hasLiveMlbd ? "public, max-age=45, s-maxage=120, stale-while-revalidate=900" : (isUsable ? "public, max-age=15, s-maxage=30, stale-while-revalidate=120" : "no-store"));
         const res = json(payload, 200, cc);
         if (!isUsable) res.headers.set("x-edge-skip", "1");
         return res;
@@ -1016,9 +1114,122 @@ export async function onRequest(context) {
       }, 200, paged.items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
     }
 
+    if (legacy === "trending" || legacy === "updates-24h") {
+      const page = Math.max(1, Number(query.get("page")) || 1);
+      const mlbdSlug = legacy === "updates-24h" ? "/new" : "/mostwatch/7d";
+      const cacheKeyUrl = `${incoming.origin}/_edge-cache/${legacy}?page=${page}&source=${encodeURIComponent(query.get("source") || "all")}`;
+      return await withEdgeSwrCache(cacheKeyUrl, { freshMs: 120000, staleMs: 600000, waitUntil }, async () => {
+        const [mbRes, mlRes] = await Promise.allSettled([
+          withCap(handleMovieBoxRoute(legacy, query), 2600, null),
+          withCap(getMlbdCatalog({ path: mlbdSlug, page }), 5500, null)
+        ]);
+        const mbItems = mbRes.status === "fulfilled" && Array.isArray(mbRes.value?.items) ? mbRes.value.items : [];
+        const mlItems = mlRes.status === "fulfilled" && Array.isArray(mlRes.value?.items) ? mlRes.value.items : [];
+        const seen = new Set();
+        const merged = [];
+        for (const item of [...mlItems, ...mbItems]) {
+          if (!item || isNigerianContent(item) || isMusicOrClipSubject(item)) continue;
+          const kind = item?.isSeries ? "s" : "m";
+          const titleKey = normalizeCatalogTitleKey(item?.title || "", { preserveSeason: true });
+          const key = (titleKey.length >= 3 ? `${kind}:${titleKey}` : "") || item?.path || String(item?.title || "").trim().toLowerCase();
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          merged.push(item);
+        }
+        const items = merged.slice(0, CATALOG_PAGE_SIZE);
+        const hasMore = Boolean(items.length > 0 && ((mlRes.status === "fulfilled" && mlRes.value?.hasMore) || mbRes.status === "fulfilled" && mbRes.value?.hasMore));
+        const res = json({
+          ok: true,
+          items,
+          page,
+          perPage: CATALOG_PAGE_SIZE,
+          totalCount: items.length,
+          totalPages: hasMore ? page + 1 : page,
+          maxPage: hasMore ? page + 1 : page,
+          hasMore
+        }, 200, items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+        if (!items.length) res.headers.set("x-edge-skip", "1");
+        return res;
+      });
+    }
+
+    if (legacy === "reels" || legacy === "shorts") {
+      const rPage = Math.max(1, Number(query.get("page")) || 1);
+      const rType = String(query.get("type") || "all").trim().toLowerCase();
+      const cacheKeyUrl = `${incoming.origin}/_edge-cache/reels?type=${encodeURIComponent(rType)}&page=${rPage}`;
+      return await withEdgeSwrCache(cacheKeyUrl, { freshMs: 180000, staleMs: 900000, waitUntil }, async () => {
+        const mbRes = await withCap(handleMovieBoxRoute("shorts", query), 2600, null);
+        let items = Array.isArray(mbRes?.items) ? mbRes.items : [];
+        if (!items.length && env?.CINEPULSE_API_KEY) {
+          const cpReels = await tryCinePulseFallback("reels", query, env.CINEPULSE_API_KEY, request.headers.get("accept"), env?.CINEPULSE_API_URL).catch(() => null);
+          if (Array.isArray(cpReels?.items) && cpReels.items.length) items = cpReels.items;
+        }
+        if (!items.length) {
+          const [mlNew, mlHot] = await Promise.allSettled([
+            withCap(getMlbdCatalog({ path: "/new", page: rPage }), 5500, null),
+            withCap(getMlbdCatalog({ path: "/mostwatch/7d", page: rPage }), 5500, null)
+          ]);
+          const pool = [
+            ...(mlNew.status === "fulfilled" && Array.isArray(mlNew.value?.items) ? mlNew.value.items : []),
+            ...(mlHot.status === "fulfilled" && Array.isArray(mlHot.value?.items) ? mlHot.value.items : [])
+          ];
+          const seen = new Set();
+          for (const x of pool) {
+            if (!x?.path || !(x?.poster || x?.rawPoster) || isNigerianContent(x) || isMusicOrClipSubject(x)) continue;
+            if (seen.has(x.path)) continue;
+            seen.add(x.path);
+            items.push({
+              id: x.id || x.path,
+              subjectId: x.mbSubjectId || x.id || "",
+              path: x.path,
+              title: x.searchTitle || x.title || "Featured Preview",
+              poster: x.poster || x.rawPoster,
+              previewImage: x.poster || x.rawPoster,
+              reelType: x.isSeries ? "shorttv" : "trailer",
+              year: x.year || "",
+              rating: x.rating || "",
+              genre: x.genre || x.typeBadge || "Movie",
+              durationSec: x.durationSec || 120
+            });
+            if (items.length >= 24) break;
+          }
+        }
+        const res = json({ ok: true, items, page: rPage, hasMore: items.length >= 12 }, 200, items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+        if (!items.length) res.headers.set("x-edge-skip", "1");
+        return res;
+      });
+    }
+
+    if (legacy === "hot-search") {
+      const mbHot = await withCap(handleMovieBoxRoute("hot-search", query), 2200, null);
+      if (mbHot?.subjects?.length) {
+        return json(mbHot, 200, "public, max-age=180, s-maxage=600, stale-while-revalidate=1200");
+      }
+      const mlHot = await withCap(getMlbdCatalog({ path: "/mostwatch/7d", page: 1 }), 4500, null);
+      const mlItems = (Array.isArray(mlHot?.items) ? mlHot.items : []).filter(x => x && !isNigerianContent(x)).slice(0, 12);
+      return json({
+        ok: true,
+        items: mlItems.length ? mlItems.map(x => x.searchTitle || x.title).filter(Boolean).slice(0, 10) : ["South Indian Hindi", "Bangla Movies", "K-Drama", "Hindi Dubbed"],
+        subjects: mlItems,
+        rankings: { movie: mlItems.filter(x => !x.isSeries).slice(0, 6), series: mlItems.filter(x => x.isSeries).slice(0, 6), anime: [], drama: [] }
+      }, 200, mlItems.length ? "public, max-age=180, s-maxage=600, stale-while-revalidate=1200" : "no-store");
+    }
+
+    if (legacy === "upcoming") {
+      const mbUp = await withCap(handleMovieBoxRoute("upcoming", query), 2400, null);
+      if (mbUp?.items?.length) {
+        return json(mbUp, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
+      }
+      const mlNew = await withCap(getMlbdCatalog({ path: "/new", page: Number(query.get("page") || 1) }), 4500, null);
+      const items = (Array.isArray(mlNew?.items) ? mlNew.items : []).slice(0, 18);
+      return json({ ok: true, items, page: Number(query.get("page") || 1) }, 200, items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+    }
+
     const routeCapMs = (legacy === "related" || legacy === "comments" || legacy === "staff" || legacy === "captions")
-      ? 6000
-      : (legacy === "stream" || legacy === "details" ? 11000 : 12000);
+      ? 4500
+      : (legacy === "sports" || legacy === "sports/matches" || legacy === "sports-leagues" || legacy === "sports/leagues")
+        ? 3800
+        : (legacy === "stream" || legacy === "details" ? 11000 : 8000);
     let payload = await withCap(handleMovieBoxRoute(legacy, query), routeCapMs, { ok: false, error: "Upstream timed out" });
     if (payload && payload.ok === false && /^Unknown MovieBox API endpoint/i.test(payload.error || "")) {
       return json(payload, 404);
@@ -1037,7 +1248,7 @@ export async function onRequest(context) {
       )
     );
     if (needsCpFallback) {
-      const cpPayload = await tryCinePulseFallback(legacy, query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+      const cpPayload = await tryCinePulseFallback(legacy, query, env.CINEPULSE_API_KEY, request.headers.get("accept"), env?.CINEPULSE_API_URL).catch(() => null);
       if (cpPayload && cpPayload.ok !== false) {
         if (legacy !== "related" || (Array.isArray(cpPayload.items) && cpPayload.items.some(x => x?.poster || x?.rawPoster))) {
           if (legacy !== "related") {

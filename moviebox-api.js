@@ -246,6 +246,8 @@ function getTokenSecret() {
   return configuredTokenSecret || globalThis.process?.env?.MEDIA_PROXY_SECRET || DEFAULT_TOKEN_SECRET;
 }
 
+const IS_EDGE_WORKER = typeof process === "undefined" || !process.versions?.node;
+const edgeBlockedMirrorUntil = new Map();
 const cache = new Map();
 const inFlightFetches = new Map();
 const subjectIndex = new Map();
@@ -496,12 +498,19 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
     let lastJson = null;
     let lastError = null;
 
-    const maxRounds = Math.max(1, Number(options.maxRounds) || 2);
+    const maxRounds = IS_EDGE_WORKER ? 1 : Math.max(1, Number(options.maxRounds) || 2);
+    const reqTimeoutMs = IS_EDGE_WORKER
+      ? Math.min(4500, Math.max(1800, Number(options.timeoutMs) || 3200))
+      : (options.timeoutMs || 18000);
     for (let round = 0; round < maxRounds; round++) {
       if (round > 0) {
         await new Promise(r => setTimeout(r, 350 + Math.floor(Math.random() * 200)));
       }
       for (const host of hosts) {
+        if (IS_EDGE_WORKER && host) {
+          const blockedUntil = edgeBlockedMirrorUntil.get(host) || 0;
+          if (blockedUntil > Date.now()) continue;
+        }
         const targetUrl = host && basePrefix ? host + url.slice(basePrefix.length) : url;
         const customHeaders = { ...(options.headers || {}) };
         if (host && host !== basePrefix && (!customHeaders.Referer || customHeaders.Referer === MOVIEBOX_REFERER)) {
@@ -514,7 +523,7 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
           let status = 0;
           let ok = false;
           let text = "";
-          const preferCurl = isCurlPreferredForHost(targetUrl);
+          const preferCurl = !IS_EDGE_WORKER && isCurlPreferredForHost(targetUrl);
 
           if (!preferCurl) {
             try {
@@ -522,7 +531,7 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
                 method,
                 headers: reqHeaders,
                 body: options.body,
-                signal: AbortSignal.timeout(options.timeoutMs || 18000)
+                signal: AbortSignal.timeout(reqTimeoutMs)
               });
               captureGuestTokenFromResponse(response);
               status = response.status;
@@ -543,19 +552,21 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
           }
 
           const shouldTryCurl =
-            preferCurl ||
-            !text ||
-            !json ||
-            status === 403 ||
-            status === 429 ||
-            status >= 500;
+            !IS_EDGE_WORKER && (
+              preferCurl ||
+              !text ||
+              !json ||
+              status === 403 ||
+              status === 429 ||
+              status >= 500
+            );
 
           if (shouldTryCurl) {
             const cRes = await curlHttpRequest(targetUrl, {
               method,
               headers: reqHeaders,
               body: options.body,
-              timeoutMs: options.timeoutMs || 18000
+              timeoutMs: reqTimeoutMs
             });
             if (cRes && cRes.text) {
               try {
@@ -574,6 +585,9 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
           }
 
           if (!json) {
+            if (IS_EDGE_WORKER && host && (status === 403 || status === 429 || status === 0)) {
+              edgeBlockedMirrorUntil.set(host, Date.now() + 120_000);
+            }
             lastError = new Error(`MovieBox API returned non-JSON (${status || 0})`);
             continue;
           }
@@ -584,6 +598,9 @@ async function mbFetch(url, options = {}, ttlMs = 0) {
             continue;
           }
           if (status === 401 || status === 403 || status === 429 || json?.code === 429 || status >= 500) {
+            if (IS_EDGE_WORKER && host) {
+              edgeBlockedMirrorUntil.set(host, Date.now() + 120_000);
+            }
             continue;
           }
           if (isSportApi && (!ok || (json?.code !== undefined && json.code !== 0))) {
@@ -1097,6 +1114,78 @@ export async function getHomeFeed() {
       9500,
       []
     );
+
+  if (IS_EDGE_WORKER) {
+    const edgeHomeProbe = await capPromise(
+      mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/home`, { timeoutMs: 2400, maxRounds: 1 }, 180000),
+      2600,
+      null
+    );
+    const hasEdgeOpList = Boolean(Array.isArray(edgeHomeProbe?.data?.operatingList) && edgeHomeProbe.data.operatingList.length);
+    if (!hasEdgeOpList) {
+      return {
+        ok: true,
+        categories: CATEGORIES,
+        platforms: [],
+        banners: [],
+        trending: [],
+        upcoming: [],
+        sections: [],
+        curated: {}
+      };
+    }
+    const [eTrend, eHindi, eLatest, eSeries] = await Promise.allSettled([
+      capPromise(mbFetch(`${MOVIEBOX_API}/wefeed-h5api-bff/subject/trending?page=1&perPage=24`, { timeoutMs: 2600, maxRounds: 1 }, 180000), 2800, null),
+      filterCall({ page: 1, perPage: 20, channelId: 1, classify: "Hindi dub", sort: "Latest" }, { _hindiCatalog: true }),
+      filterCall({ page: 1, perPage: 24, channelId: 1, sort: "Latest" }),
+      filterCall({ page: 1, perPage: 24, channelId: 2, sort: "Latest" })
+    ]);
+    const eData = edgeHomeProbe.data || {};
+    const eBanners = [];
+    const eSections = [];
+    for (const op of Array.isArray(eData.operatingList) ? eData.operatingList : []) {
+      if (op.type === "BANNER" && Array.isArray(op.banner?.items)) {
+        for (const b of op.banner.items) {
+          const bannerRawImg = b.image?.url || b.subject?.cover?.url || "";
+          const item = normalizeSubject(b.subject || b, {
+            poster: proxyImageUrl(bannerRawImg, "poster.jpg"),
+            previewImage: proxyImageUrl(bannerRawImg, "poster.jpg"),
+            ...(bannerRawImg ? { rawPoster: bannerRawImg } : {})
+          });
+          if (item && item.subjectId && item.hasResource !== false && !isNigerianContent(item) && !isMusicOrClipSubject(item) && !isUpcomingUnreleased(item)) {
+            eBanners.push(item);
+          }
+        }
+      } else if (op.type === "SUBJECTS_MOVIE" && Array.isArray(op.subjects) && op.subjects.length) {
+        const title = String(op.title || "Featured").trim();
+        if (isNigerianContent(null, title) || isFilipinoOrPinoyContent(null, title)) continue;
+        const items = sortByReleaseNewest(indexList(op.subjects).filter(x => x.hasResource !== false && !isNigerianContent(x, title)));
+        if (items.length) eSections.push({ title, badge: "MOVIEBOX LIVE", categoryPath: "/type/movies", items });
+      }
+    }
+    const eHindiList = eHindi.status === "fulfilled" && Array.isArray(eHindi.value) ? eHindi.value : [];
+    if (eHindiList.length) {
+      eSections.unshift({ title: "Hindi Dubbed — Movies & Series", badge: "HINDI AUDIO", categoryPath: "/language/hindi-dubbed", items: eHindiList });
+    }
+    const eTrendList = eTrend.status === "fulfilled" ? indexList(eTrend.value?.data?.subjectList).filter(x => x.hasResource !== false && !isNigerianContent(x)) : [];
+    const eLatestList = eLatest.status === "fulfilled" && Array.isArray(eLatest.value) ? eLatest.value : [];
+    const eSeriesList = eSeries.status === "fulfilled" && Array.isArray(eSeries.value) ? eSeries.value : [];
+    return {
+      ok: true,
+      categories: CATEGORIES,
+      platforms: Array.isArray(eData.platformList) ? eData.platformList.map(p => ({ name: p.name })) : [],
+      banners: eBanners.slice(0, 10),
+      trending: eTrendList,
+      upcoming: [],
+      sections: eSections,
+      curated: {
+        trending: eTrendList,
+        hindiMovies: eHindiList,
+        latestMovies: eLatestList,
+        recentlyUpdated: eSeriesList
+      }
+    };
+  }
 
   const [
     homeRes,
