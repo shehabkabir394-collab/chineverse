@@ -431,16 +431,18 @@ async function withEdgeSwrCache(cacheUrl, { freshMs = 120000, staleMs = 1800000,
 
   const makeEdgeStorableResponse = res => {
     const storeTtlSec = Math.max(60, Math.ceil(staleMs / 1000));
-    const storeHdrs = new Headers(res.headers);
+    const cloned = res.clone();
+    const storeHdrs = new Headers(cloned.headers);
     storeHdrs.set("x-edge-cached-at", String(Date.now()));
     storeHdrs.set("cache-control", `public, max-age=${storeTtlSec}`);
     storeHdrs.delete("cdn-cache-control");
     storeHdrs.delete("cloudflare-cdn-cache-control");
     storeHdrs.delete("set-cookie");
+    storeHdrs.delete("vary");
     storeHdrs.delete("x-edge-skip");
-    return new Response(res.clone().body, {
-      status: res.status,
-      statusText: res.statusText,
+    return new Response(cloned.body, {
+      status: cloned.status,
+      statusText: cloned.statusText,
       headers: storeHdrs
     });
   };
@@ -479,6 +481,11 @@ async function withEdgeSwrCache(cacheUrl, { freshMs = 120000, staleMs = 1800000,
       else await putPromise.catch(() => {});
     } catch {}
   }
+  if (freshRes) {
+    const missHdrs = new Headers(freshRes.headers);
+    if (!missHdrs.has("x-edge-cache")) missHdrs.set("x-edge-cache", "MISS");
+    return new Response(freshRes.body, { status: freshRes.status, statusText: freshRes.statusText, headers: missHdrs });
+  }
   return freshRes;
 }
 
@@ -487,7 +494,8 @@ function withCap(promise, ms, fallback = null) {
 }
 
 export async function onRequest(context) {
-  const { request, env, params, waitUntil } = context;
+  const { request, env, params } = context;
+  const waitUntil = typeof context?.waitUntil === "function" ? context.waitUntil.bind(context) : null;
   if (request.method !== "GET" && request.method !== "HEAD") {
     return json({ ok: false, error: "Method not allowed" }, 405);
   }
@@ -596,9 +604,7 @@ export async function onRequest(context) {
             ...(payload.categories || []),
             ...(mlbd.categories || []).filter(c => c?.path && !existingCats.has(c.path))
           ];
-          payload.sections = reqSource === "movielinkbd"
-            ? [...(mlbd.sections || [])]
-            : [...(mlbd.sections || []), ...(payload.sections || [])];
+          payload.sections = Array.isArray(payload.sections) ? payload.sections : [];
           payload.activeMlbdMirror = mlbd.activeMirror;
           payload.mlbdContentSource = mlbd.isArchiveFallback ? "archive" : (mlbd.contentSource || "live");
           const freshSec = (mlbd.sections || []).find(s => /latest\s*release|new|\b\/new\b/i.test(`${s?.title || ""} ${s?.categoryPath || ""}`));
@@ -751,6 +757,20 @@ export async function onRequest(context) {
               return true;
             })
             .slice(0, 28);
+        }
+        const trimList = (arr, limit) => (Array.isArray(arr) ? arr.slice(0, limit) : []);
+        payload.banners = trimList(payload.banners, 10);
+        payload.trending = trimList(payload.trending, 18);
+        payload.mlbdTrending = trimList(payload.mlbdTrending, 14);
+        payload.mlbdLatest = trimList(payload.mlbdLatest, 18);
+        payload.mlbdBangla = trimList(payload.mlbdBangla, 18);
+        payload.recentlyUploaded = trimList(payload.recentlyUploaded, 18);
+        if (payload.curated && typeof payload.curated === "object") {
+          for (const [k, v] of Object.entries(payload.curated)) {
+            if (Array.isArray(v)) {
+              payload.curated[k] = v.slice(0, k === "top10" ? 10 : 14);
+            }
+          }
         }
         const hasMb = Boolean((payload.sections?.length || 0) >= 2 && (payload.trending?.length || 0) >= 4);
         const hasLiveMlbd = Boolean(mlbdRes.status === "fulfilled" && mlbdRes.value?.ok && !mlbdRes.value?.isArchiveFallback && (mlbdRes.value?.sections?.length || 0) >= 1);
@@ -1223,6 +1243,21 @@ export async function onRequest(context) {
       const mlNew = await withCap(getMlbdCatalog({ path: "/new", page: Number(query.get("page") || 1) }), 4500, null);
       const items = (Array.isArray(mlNew?.items) ? mlNew.items : []).slice(0, 18);
       return json({ ok: true, items, page: Number(query.get("page") || 1) }, 200, items.length ? "public, max-age=120, s-maxage=300, stale-while-revalidate=600" : "no-store");
+    }
+
+    if (legacy === "sports" || legacy === "sports/matches") {
+      const spKey = `${incoming.origin}/_edge-cache/${legacy}?${query.toString()}`;
+      return await withEdgeSwrCache(spKey, { freshMs: 45000, staleMs: 180000, waitUntil }, async () => {
+        let spPayload = await withCap(handleMovieBoxRoute(legacy, query), 3800, { ok: false, error: "Upstream timed out" });
+        if ((!spPayload || spPayload.ok === false || !Array.isArray(spPayload?.channels) || !spPayload.channels.length) && env?.CINEPULSE_API_KEY) {
+          const cpSp = await tryCinePulseFallback(legacy, query, env.CINEPULSE_API_KEY, request.headers.get("accept"), env?.CINEPULSE_API_URL).catch(() => null);
+          if (cpSp && cpSp.ok !== false) spPayload = cpSp;
+        }
+        const okSp = Boolean(spPayload && spPayload.ok !== false);
+        const res = json(spPayload, okSp ? 200 : 502, okSp ? "public, max-age=30, s-maxage=45, stale-while-revalidate=180" : "no-store");
+        if (!okSp) res.headers.set("x-edge-skip", "1");
+        return res;
+      });
     }
 
     const routeCapMs = (legacy === "related" || legacy === "comments" || legacy === "staff" || legacy === "captions")
