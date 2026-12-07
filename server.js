@@ -113,6 +113,12 @@ import {
   resolveAndRenderMlbdGateway,
   sanitizeMovieStreamFilename
 } from "./lib/mlbd-gateway.js";
+import {
+  DEFAULT_APK_FILENAME,
+  getCachedApkSummary,
+  getLatestGithubApkMeta,
+  getResolvedGithubApkBinary
+} from "./lib/github-apk.js";
 
 const hasConfiguredCfRelay = () => Boolean(getCloudflareRelayConfig().configured || isCloudflareStrictOnly());
 const shouldUseCfRelay = req => hasConfiguredCfRelay() && shouldPreferCloudflareRelay(req);
@@ -1940,18 +1946,103 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-app.get("/api/app-download-config", (_req, res) => {
+app.get("/api/app-download-config", async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const rawApk = String(process.env.ANDROID_APK_URL || "").trim();
-  const apkUrl = /^https?:\/\//i.test(rawApk) ? rawApk : "";
+  if (/^https?:\/\//i.test(rawApk)) {
+    return res.json({
+      ok: true,
+      appName: "MovieStream BD",
+      version: BUILD_VERSION,
+      apkUrl: rawApk,
+      apkFileName: DEFAULT_APK_FILENAME,
+      apkSource: "custom",
+      liveSync: true,
+      offlineSupported: true
+    });
+  }
+
+  let meta = null;
+  try {
+    meta = await getLatestGithubApkMeta();
+  } catch {}
+  const cachedSummary = getCachedApkSummary();
+  const hasApk = Boolean(meta?.available || cachedSummary?.sizeBytes);
+  const apkFileName = meta?.fileName || cachedSummary?.fileName || DEFAULT_APK_FILENAME;
+  const apkUrl = hasApk ? `/api/download-apk/${encodeURIComponent(apkFileName)}` : "";
+
   return res.json({
     ok: true,
     appName: "MovieStream BD",
     version: BUILD_VERSION,
     apkUrl,
+    apkFileName,
+    apkSizeBytes: cachedSummary?.sizeBytes || meta?.sizeBytes || 0,
+    apkBuildNumber: cachedSummary?.buildNumber || meta?.buildNumber || "",
+    apkUpdatedAt: cachedSummary?.updatedAt || meta?.updatedAt || "",
+    apkSource: meta?.source || "github-actions",
+    apkRunUrl: meta?.htmlUrl || "",
     liveSync: true,
     offlineSupported: true
   });
+});
+
+app.get(["/api/download-apk", "/api/download-apk/:file"], async (req, res) => {
+  try {
+    const rawApk = String(process.env.ANDROID_APK_URL || "").trim();
+    if (/^https?:\/\//i.test(rawApk) && !/github\.com|nightly\.link/i.test(rawApk)) {
+      return res.redirect(302, rawApk);
+    }
+    const apk = await getResolvedGithubApkBinary();
+    if (!apk?.buffer?.length) {
+      return res.status(503).json({ ok: false, error: "Android APK is temporarily unavailable. Please try again shortly." });
+    }
+
+    const total = apk.buffer.length;
+    const rawName = String(apk.fileName || DEFAULT_APK_FILENAME).split(/[\\/]/).pop() || DEFAULT_APK_FILENAME;
+    const cleanedName = rawName.replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const safeFileName = /\.apk$/i.test(cleanedName) ? cleanedName : DEFAULT_APK_FILENAME;
+    const etag = `"apk-${apk.runId || "latest"}-${total}"`;
+
+    res.setHeader("Content-Type", "application/vnd.android.package-archive");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFileName}"; filename*=UTF-8''${encodeURIComponent(safeFileName)}`);
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.setHeader("ETag", etag);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+
+    if (req.get("if-none-match") === etag) {
+      return res.status(304).end();
+    }
+
+    const rangeHeader = String(req.get("range") || "").trim();
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+      if (m) {
+        let start = m[1] ? Number(m[1]) : 0;
+        let end = m[2] ? Number(m[2]) : total - 1;
+        if (!m[1] && m[2]) {
+          const suffix = Number(m[2]);
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        }
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && end < total) {
+          const chunk = apk.buffer.subarray(start, end + 1);
+          res.status(206);
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+          res.setHeader("Content-Length", String(chunk.length));
+          return res.end(req.method === "HEAD" ? undefined : chunk);
+        }
+        res.setHeader("Content-Range", `bytes */${total}`);
+        return res.status(416).end();
+      }
+    }
+
+    res.setHeader("Content-Length", String(total));
+    return res.end(req.method === "HEAD" ? undefined : apk.buffer);
+  } catch (err) {
+    return res.status(502).json({ ok: false, error: err?.message || "Failed to fetch Android APK" });
+  }
 });
 
 
@@ -6693,6 +6784,7 @@ const warmStartupCaches = () => {
     homeWarmPromise.then(() => {
       startPeriodicAutoSync();
       setTimeout(() => {
+        getResolvedGithubApkBinary().catch(() => {});
         getSwrJsonCached("api:hot-search:0", { freshMs: 120000, staleMs: 600000 }, () => handleMovieBoxRoute("hot-search", new URLSearchParams())).catch(() => {});
         getSwrJsonCached(
           "api:reels:all:1:en",

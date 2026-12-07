@@ -661,11 +661,14 @@
           if (!box) return;
           const cfg = cfgRes.status === "fulfilled" ? cfgRes.value : {};
           const d = statusRes.status === "fulfilled" ? statusRes.value : {};
-          const safeDl = /^https?:\/\//i.test(String(cfg?.apkUrl || "")) ? cfg.apkUrl : "";
+          const rawDl = String(cfg?.apkUrl || "").trim();
+          const safeDl = /^(?:https?:\/\/|\/(?!\/))/i.test(rawDl) ? rawDl : "";
+          const sizeMb = cfg?.apkSizeBytes > 0 ? `${(cfg.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : "";
+          const buildMeta = [sizeMb, cfg?.apkBuildNumber].filter(Boolean).join(" · ");
           const cpActive = d?.cinepulseConfigured ? "CinePulse Active" : "Live Network";
           box.innerHTML = `<b>MovieStream BD · ${standalone ? "App Installed ✓" : "Up to date ✓"}</b>
             <p>${esc(cpActive)} · Auto-syncs live with website &amp; supports offline video playback.</p>
-            ${safeDl ? `<p style="margin-top:8px"><a class="cv-util-pill" href="${esc(safeDl)}" target="_blank" rel="noopener">⬇ Download Android APK ›</a></p>` : ""}`;
+            ${safeDl ? `<p style="margin-top:8px"><a class="cv-util-pill" href="${esc(safeDl)}" download="MovieStreamBD.apk" rel="noopener">⬇ Download Android APK${buildMeta ? ` (${esc(buildMeta)})` : ""} ›</a></p>` : ""}`;
         })
         .catch(() => {});
       return;
@@ -1192,14 +1195,25 @@
     modal.hidden = false;
 
     if (!standalone) {
+      const slotInit = $("#cvAppApkSlot");
+      if (slotInit) {
+        slotInit.innerHTML = `<a class="cv-app-apk-link" href="/api/download-apk/MovieStreamBD.apk" download="MovieStreamBD.apk" rel="noopener">📦 Download Android APK (MovieStreamBD.apk)</a>`;
+      }
       fetch("/api/app-download-config", { cache: "no-store" })
         .then(r => r.json())
         .then(cfg => {
           const slot = $("#cvAppApkSlot");
-          const apkUrl = /^https?:\/\//i.test(String(cfg?.apkUrl || "")) ? cfg.apkUrl : "";
-          if (slot && apkUrl) {
-            slot.innerHTML = `<a class="cv-app-apk-link" href="${esc(apkUrl)}" download rel="noopener">📦 Download Android APK</a>`;
+          const rawUrl = String(cfg?.apkUrl || "").trim();
+          const apkUrl = /^(?:https?:\/\/|\/(?!\/))/i.test(rawUrl) ? rawUrl : "";
+          if (!slot) return;
+          if (!apkUrl) {
+            slot.innerHTML = "";
+            return;
           }
+          const fileName = String(cfg?.apkFileName || "MovieStreamBD.apk").trim() || "MovieStreamBD.apk";
+          const sizeMb = cfg?.apkSizeBytes > 0 ? `${(cfg.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : "";
+          const metaLabel = [sizeMb, cfg?.apkBuildNumber ? `Build ${cfg.apkBuildNumber}` : ""].filter(Boolean).join(" · ");
+          slot.innerHTML = `<a class="cv-app-apk-link" href="${esc(apkUrl)}" download="${esc(fileName)}" rel="noopener">📦 Download Android APK${metaLabel ? ` (${esc(metaLabel)})` : ""}</a>`;
         })
         .catch(() => {});
     }
