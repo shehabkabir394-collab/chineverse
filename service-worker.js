@@ -76,8 +76,8 @@ try {
   }
 } catch {}
 
-const APP_SHELL_CACHE = "moviestreambd-shell-v20261206-6";
-const API_CACHE = "moviestreambd-api-v20261206-2";
+const APP_SHELL_CACHE = "moviestreambd-shell-v20261207-1";
+const API_CACHE = "moviestreambd-api-v20261207-1";
 
 const OFFLINE_CRITICAL_URLS = [
   "/saved.html",
@@ -87,7 +87,7 @@ const OFFLINE_CRITICAL_URLS = [
   "/css/watch-enhancements.css?v=20261126-fix-2",
   "/css/cineverse-app-redesign.css?v=20261128-speed-1",
   "/css/movie-api-account.css?v=20261125-ui-3",
-  "/css/liquid-glass-theme.css?v=20261206-ui-2",
+  "/css/liquid-glass-theme.css?v=20261207-1",
   "/js/player.js?v=20261206-fix-4",
   "/js/offline-downloads.js?v=20261206-offline-1",
   "/js/saved.js?v=20261128-speed-1",
@@ -103,7 +103,7 @@ const PRECACHE_URLS = [
   "/sports.html",
   "/catalog.html",
   "/css/live-sports.css?v=20261205-fix-1",
-  "/js/movie-api-home.js?v=20261206-fast-2",
+  "/js/movie-api-home.js?v=20261207-1",
   "/js/movie-api-download.js?v=20261205-gw-1",
   "/js/live-sports.js?v=20261206-sports-2"
 ];
@@ -190,7 +190,7 @@ async function precacheUrlList(urls, { delayMs = 0, skipIfCached = false, batchS
 }
 
 async function precacheAppShell() {
-  await precacheUrlList(PRECACHE_URLS, { delayMs: 3000, skipIfCached: true, batchSize: 2, batchDelayMs: 180 });
+  await precacheUrlList(PRECACHE_URLS, { delayMs: 8000, skipIfCached: true, batchSize: 2, batchDelayMs: 260 });
 }
 
 async function cleanupOldAppCaches() {
@@ -1933,32 +1933,57 @@ async function handleSwrApi(event, request) {
   });
 }
 
+async function isCacheableHomeResponse(res) {
+  if (!res || !res.ok) return false;
+  try {
+    const data = await res.clone().json();
+    if (!data || data.ok !== true) return false;
+    const hasCurated = data.curated && typeof data.curated === "object"
+      ? Object.values(data.curated).some(v => Array.isArray(v) && v.length > 0)
+      : false;
+    return Boolean(
+      (Array.isArray(data.banners) && data.banners.length > 0) ||
+      (Array.isArray(data.recentlyUploaded) && data.recentlyUploaded.length > 0) ||
+      (Array.isArray(data.mlbdSections) && data.mlbdSections.length > 0) ||
+      (Array.isArray(data.sections) && data.sections.length > 0) ||
+      (Array.isArray(data.trending) && data.trending.length > 0) ||
+      hasCurated
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function handleNetworkFirstApi(event, request) {
   const cache = await caches.open(API_CACHE);
-  const netPromise = fetchWithTimeout(request, 6500)
-    .then(netRes => {
-      if (netRes && netRes.ok) {
+  const cached = await cache.match(request);
+  const timeoutMs = cached ? 2800 : 6500;
+  const netPromise = fetchWithTimeout(request, timeoutMs)
+    .then(async netRes => {
+      if (netRes && netRes.ok && (await isCacheableHomeResponse(netRes))) {
         cache.put(request, netRes.clone()).catch(() => {});
+        return netRes;
       }
-      return netRes;
+      return null;
     })
     .catch(() => null);
   const netRes = await netPromise;
-  if (netRes && netRes.ok) return netRes;
-  const cached = await cache.match(request);
-  if (cached) {
+  if (netRes) return netRes;
+  if (cached && (await isCacheableHomeResponse(cached))) {
     if (event && typeof event.waitUntil === "function") {
       event.waitUntil(
         fetch(request)
-          .then(r => {
-            if (r && r.ok) cache.put(request, r.clone()).catch(() => {});
+          .then(async r => {
+            if (r && r.ok && (await isCacheableHomeResponse(r))) {
+              cache.put(request, r.clone()).catch(() => {});
+            }
           })
           .catch(() => {})
       );
     }
     return cached;
   }
-  return new Response(JSON.stringify({ ok: false, offline: true, error: "Offline" }), {
+  return new Response(JSON.stringify({ ok: false, offline: true, error: "Catalog temporarily unavailable" }), {
     status: 503,
     headers: { "Content-Type": "application/json; charset=utf-8" }
   });

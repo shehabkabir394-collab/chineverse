@@ -2182,20 +2182,32 @@
       return;
     }
 
-    const initialCount = 3;
+    const initialCount = 2;
     const firstBatch = allShelves.slice(0, initialCount);
     const restBatch = allShelves.slice(initialCount);
     sectionsRoot.innerHTML = firstBatch.map((s, idx) => buildShelfHtml(s, idx)).join("");
     statusEl.hidden = true;
-    if (typeof window.requestIdleCallback === "function") {
-      window.requestIdleCallback(() => hydrateCuratedCollectionPosters(), { timeout: 2200 });
-    } else {
-      setTimeout(() => hydrateCuratedCollectionPosters(), 1200);
-    }
+
+    const observeCuratedCollections = () => {
+      const colShelf = sectionsRoot.querySelector('.cv-collection-card[data-needs-hydrate="1"]')?.closest(".cv-section");
+      if (!colShelf) return;
+      if ("IntersectionObserver" in window) {
+        const colObs = new IntersectionObserver(entries => {
+          if (entries.some(en => en.isIntersecting)) {
+            colObs.disconnect();
+            hydrateCuratedCollectionPosters();
+          }
+        }, { rootMargin: "320px 0px" });
+        colObs.observe(colShelf);
+      } else {
+        setTimeout(() => hydrateCuratedCollectionPosters(), 1400);
+      }
+    };
+    observeCuratedCollections();
 
     if (restBatch.length) {
       let cursor = 0;
-      const chunkSize = 3;
+      const chunkSize = 2;
       const sentinel = document.createElement("div");
       sentinel.id = "cvShelfSentinel";
       sentinel.style.height = "1px";
@@ -2214,7 +2226,7 @@
         cursor += slice.length;
         sentinel.insertAdjacentHTML("beforebegin", slice.map((s, idx) => buildShelfHtml(s, offset + idx)).join(""));
         if (slice.some(s => s?.isCollectionShelf)) {
-          hydrateCuratedCollectionPosters();
+          observeCuratedCollections();
         }
         if (cursor >= restBatch.length) {
           shelfObserver?.disconnect();
@@ -2228,7 +2240,7 @@
           if (entries.some(en => en.isIntersecting)) {
             appendNextChunk();
           }
-        }, { rootMargin: "550px 0px" });
+        }, { rootMargin: "360px 0px" });
         shelfObserver.observe(sentinel);
       } else {
         const scheduleNext = () => {
@@ -2587,12 +2599,7 @@
 
   function isUsableHomeSnapshot(payload) {
     if (!hasHomeContent(payload) || payload?.isMockFallback) return false;
-    const hasMb = Boolean(
-      ((Array.isArray(payload.sections) && payload.sections.length >= 2) || (Array.isArray(payload.curated?.hindiMovies) && payload.curated.hindiMovies.length >= 4)) &&
-      ((Array.isArray(payload.trending) && payload.trending.length >= 4) || (Array.isArray(payload.curated?.southIndian) && payload.curated.southIndian.length >= 4))
-    );
-    const hasMlbd = Boolean(Array.isArray(payload.mlbdSections) && payload.mlbdSections.length >= 2);
-    return hasMb && hasMlbd;
+    return true;
   }
 
   function readCachedHomeSnapshot(allowExpired = false) {
@@ -2776,9 +2783,9 @@
       statusEl.textContent = "Loading featured movies and dramas…";
     }
 
-    loadSportsPreview(renderedFromCache ? 250 : 900);
-    setTimeout(() => loadReelsPreview(), renderedFromCache ? 900 : 2000);
-    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 1300 : 2600);
+    loadSportsPreview(renderedFromCache ? 600 : 1000);
+    setTimeout(() => loadReelsPreview(), renderedFromCache ? 2200 : 2800);
+    setTimeout(() => loadUpdates24hPreview(), renderedFromCache ? 2600 : 3200);
 
     if (!window.__cvWatchLinkPrefetchBound) {
       window.__cvWatchLinkPrefetchBound = true;
@@ -2824,30 +2831,47 @@
     try {
       let d = null;
       if (!forceFresh && window.__CV_INITIAL_HOME__) {
-        d = window.__CV_INITIAL_HOME__;
+        const inlineCand = window.__CV_INITIAL_HOME__;
         window.__CV_INITIAL_HOME__ = null;
         window.__cvHomePreload = null;
+        if (inlineCand?.ok === true && hasHomeContent(inlineCand)) {
+          d = inlineCand;
+        }
       } else if (!forceFresh) {
         const pre = window.__cvHomePreload;
         if (pre) {
           window.__cvHomePreload = null;
-          d = await pre.catch(() => null);
+          const preCand = await pre.catch(() => null);
+          if (preCand?.ok === true && hasHomeContent(preCand)) {
+            d = preCand;
+          }
         }
       }
       if (!d || d.ok !== true || !hasHomeContent(d)) {
+        const retryUrls = [
+          homeUrl,
+          homeUrl.includes("?") ? `${homeUrl}&fresh=1` : `${homeUrl}?fresh=1`
+        ];
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
-            const r = await fetch(homeUrl, { headers: { Accept: "application/json" }, cache: attempt === 0 && !forceFresh ? "default" : "no-store" });
+            const targetUrl = attempt === 0 ? retryUrls[0] : retryUrls[1];
+            const r = await fetch(targetUrl, {
+              headers: { Accept: "application/json" },
+              cache: attempt === 0 && !forceFresh ? "default" : "no-store"
+            });
             const cand = await r.json().catch(() => null);
             if (r.ok && cand?.ok === true && hasHomeContent(cand)) {
               d = cand;
               break;
             }
-            if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 1400));
-            else throw new Error(cand?.error || `HTTP ${r.status || 502}`);
+            if (attempt === 0) {
+              await new Promise(resolve => setTimeout(resolve, 900));
+            } else {
+              throw new Error(cand?.error || (r.ok ? "Catalog updating, please retry" : `HTTP ${r.status || 502}`));
+            }
           } catch (fetchErr) {
             if (attempt === 1) throw fetchErr;
-            await new Promise(resolve => setTimeout(resolve, 1400));
+            await new Promise(resolve => setTimeout(resolve, 900));
           }
         }
       }
@@ -2858,7 +2882,7 @@
         const nextSig = homeFeedSignature(nextPayload);
         const upgraded = Boolean(
           hadPrev && (
-            !isFullHomeContent(homeData) ||
+            (!isFullHomeContent(homeData) && isFullHomeContent(nextPayload)) ||
             countHomeShelves(nextPayload) > countHomeShelves(homeData) ||
             (nextPayload.recentlyUploaded?.length || 0) > (homeData?.recentlyUploaded?.length || 0) ||
             (nextSig && prevRenderedSig && nextSig !== prevRenderedSig)
@@ -2876,7 +2900,8 @@
         } else {
           loadAllCategories(true);
         }
-        if (isHomeView && (!renderedFromCache || window.scrollY < 180 || upgraded || allowIfScrolled)) {
+        const shouldRepaint = !renderedFromCache || upgraded || (allowIfScrolled && countHomeShelves(nextPayload) >= countHomeShelves(homeData));
+        if (isHomeView && shouldRepaint && (upgraded || allowIfScrolled || !renderedFromCache || window.scrollY < 180)) {
           const prevY = window.scrollY;
           renderHomeView();
           if ((upgraded || allowIfScrolled) && prevY > 0) {
@@ -3256,5 +3281,5 @@
   setTimeout(() => {
     loadNotifications(false);
     connectLiveEvents();
-  }, 2400);
+  }, 3400);
 })();

@@ -6,7 +6,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { gzip } from "node:zlib";
+import { gzip, gzipSync } from "node:zlib";
 import {
   CHROME_SEC_HEADERS,
   combineAbortSignals,
@@ -3629,7 +3629,7 @@ app.all("/api/movie-api/*", async (req, res) => {
             }
           }
         }
-        if (cpPayload) {
+        if (cpPayload && hasHomeContentServer(cpPayload)) {
           return sendPreGzipped(req, res, { payload: cpPayload, jsonStr: JSON.stringify(cpPayload), gzipBuf: null }, "public, max-age=30, s-maxage=0, must-revalidate");
         }
       }
@@ -3650,8 +3650,8 @@ app.all("/api/movie-api/*", async (req, res) => {
       const out = await getSwrJsonCached(
         `api:reels:${rType}:${rPage}:${rLang}`,
         {
-          freshMs: 60000,
-          staleMs: 300000,
+          freshMs: 180000,
+          staleMs: 900000,
           isCacheable: d => Boolean(d?.ok && ((Array.isArray(d?.items) && d.items.length > 0) || (Array.isArray(d?.trailers) && d.trailers.length > 0)))
         },
         async () => {
@@ -3665,7 +3665,7 @@ app.all("/api/movie-api/*", async (req, res) => {
         }
       );
       const hasReels = Boolean(out?.payload?.items?.length || out?.payload?.trailers?.length || out?.payload?.shorttv?.length);
-      return sendPreGzipped(req, res, out, hasReels ? "public, max-age=30, s-maxage=0, must-revalidate" : "no-store");
+      return sendPreGzipped(req, res, out, hasReels ? "public, max-age=60, s-maxage=0, must-revalidate" : "no-store");
     }
 
     if (legacy === "updates-24h") {
@@ -3674,8 +3674,8 @@ app.all("/api/movie-api/*", async (req, res) => {
       const out = await getSwrJsonCached(
         `api:updates-24h:${uSource}:${uLang}`,
         {
-          freshMs: 45000,
-          staleMs: 180000,
+          freshMs: 120000,
+          staleMs: 600000,
           isCacheable: d => Boolean(d?.ok && Array.isArray(d?.items) && d.items.length > 0)
         },
         async () => {
@@ -4675,11 +4675,18 @@ function sendPreGzipped(req, res, out, cacheHeader) {
   }
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   const acceptEnc = String(req.headers["accept-encoding"] || "");
-  if (/\bgzip\b/i.test(acceptEnc) && out?.gzipBuf) {
-    res.setHeader("Content-Encoding", "gzip");
-    res.setHeader("Vary", "Accept-Encoding");
-    res.setHeader("Content-Length", String(out.gzipBuf.length));
-    return res.status(200).end(out.gzipBuf);
+  if (/\bgzip\b/i.test(acceptEnc) && out?.jsonStr) {
+    if (!out.gzipBuf && out.jsonStr.length >= 768) {
+      try {
+        out.gzipBuf = gzipSync(Buffer.from(out.jsonStr, "utf8"), { level: 4 });
+      } catch {}
+    }
+    if (out.gzipBuf) {
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Vary", "Accept-Encoding");
+      res.setHeader("Content-Length", String(out.gzipBuf.length));
+      return res.status(200).end(out.gzipBuf);
+    }
   }
   return res.status(200).send(out.jsonStr);
 }
@@ -6354,6 +6361,21 @@ function hasCachedHomeContent(entry) {
   );
 }
 
+function hasHomeContentServer(p) {
+  if (!p || p.ok !== true) return false;
+  const curatedHasItems = p.curated && typeof p.curated === "object"
+    ? Object.values(p.curated).some(v => Array.isArray(v) && v.length > 0)
+    : false;
+  return Boolean(
+    (Array.isArray(p.banners) && p.banners.length > 0) ||
+    (Array.isArray(p.recentlyUploaded) && p.recentlyUploaded.length > 0) ||
+    (Array.isArray(p.mlbdSections) && p.mlbdSections.length > 0) ||
+    (Array.isArray(p.sections) && p.sections.length > 0) ||
+    (Array.isArray(p.trending) && p.trending.length > 0) ||
+    curatedHasItems
+  );
+}
+
 function isUsableHomePayload(p) {
   return hasMbHomeContent(p) || hasMlbdHomeContent(p);
 }
@@ -6463,29 +6485,29 @@ app.get(["/", "/index.html"], async (req, res, next) => {
     let hydratedCache = mergedHomeCache._hydratedHtml;
     if (!hydratedCache || hydratedCache.key !== cacheKey) {
       const p = mergedHomeCache.payload;
-      const trimShelfItems = (arr, limit = 12) => (Array.isArray(arr) ? arr.slice(0, limit) : []);
+      const trimShelfItems = (arr, limit = 10) => (Array.isArray(arr) ? arr.slice(0, limit) : []);
       const leanCurated = p?.curated && typeof p.curated === "object"
         ? Object.fromEntries(
-            Object.entries(p.curated).map(([k, v]) => [k, Array.isArray(v) ? v.slice(0, k === "top10" ? 10 : 12) : v])
+            Object.entries(p.curated).map(([k, v]) => [k, Array.isArray(v) ? v.slice(0, k === "top10" ? 10 : 10) : v])
           )
         : {};
       const leanPayload = {
         ...p,
-        banners: trimShelfItems(p?.banners, 8),
+        banners: trimShelfItems(p?.banners, 6),
         heroPool: trimShelfItems(p?.banners, 8),
-        trending: trimShelfItems(p?.trending, 12),
-        upcoming: trimShelfItems(p?.upcoming, 10),
-        mlbdTrending: trimShelfItems(p?.mlbdTrending, 12),
-        mlbdBangla: trimShelfItems(p?.mlbdBangla, 12),
-        mlbdLatest: trimShelfItems(p?.mlbdLatest, 16),
-        recentlyUploaded: trimShelfItems(p?.recentlyUploaded, 14),
+        trending: trimShelfItems(p?.trending, 10),
+        upcoming: trimShelfItems(p?.upcoming, 8),
+        mlbdTrending: trimShelfItems(p?.mlbdTrending, 10),
+        mlbdBangla: trimShelfItems(p?.mlbdBangla, 10),
+        mlbdLatest: trimShelfItems(p?.mlbdLatest, 12),
+        recentlyUploaded: trimShelfItems(p?.recentlyUploaded, 12),
         sections: (Array.isArray(p?.sections) ? p.sections : []).map(s => ({
           ...s,
-          items: trimShelfItems(s?.items, 12)
+          items: trimShelfItems(s?.items, 10)
         })),
         mlbdSections: (Array.isArray(p?.mlbdSections) ? p.mlbdSections : []).map(s => ({
           ...s,
-          items: trimShelfItems(s?.items, 12)
+          items: trimShelfItems(s?.items, 10)
         })),
         curated: leanCurated
       };
@@ -6672,6 +6694,21 @@ const warmStartupCaches = () => {
       startPeriodicAutoSync();
       setTimeout(() => {
         getSwrJsonCached("api:hot-search:0", { freshMs: 120000, staleMs: 600000 }, () => handleMovieBoxRoute("hot-search", new URLSearchParams())).catch(() => {});
+        getSwrJsonCached(
+          "api:reels:all:1:en",
+          {
+            freshMs: 180000,
+            staleMs: 900000,
+            isCacheable: d => Boolean(d?.ok && ((Array.isArray(d?.items) && d.items.length > 0) || (Array.isArray(d?.trailers) && d.trailers.length > 0)))
+          },
+          async () => {
+            if (isCinePulseConfigured()) {
+              const cpRes = await fetchCinePulseApi("reels", new URLSearchParams({ type: "all", page: "1", lang: "en" }), { timeoutMs: 14000 });
+              if (cpRes.ok && cpRes.data) return normalizeCinePulsePayload("reels", cpRes.data);
+            }
+            return await handleMovieBoxRoute("shorts", new URLSearchParams({ type: "all", page: "1" }));
+          }
+        ).catch(() => {});
       }, 2500);
 
       // Stagger secondary catalog warmups gently so they never contend with initial page loads
