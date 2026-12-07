@@ -1,11 +1,16 @@
 {
   "id": "/",
-  "name": "MovieStream BD",
-  "short_name": "MovieStream",
-  "description": "Watch and download movies, web series, anime, K-Dramas and live sports offline on MovieStream BD.",
+  "name": "MovieStreamBD",
+  "short_name": "MovieStreamBD",
+  "lang": "en",
+  "dir": "ltr",
+  "description": "Watch and download movies, web series, anime, K-Dramas and live sports offline on MovieStreamBD.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "launch_handler": {
+    "client_mode": "focus-existing"
+  },
   "orientation": "any",
   "theme_color": "#050711",
   "background_color": "#050711",

@@ -97,7 +97,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 
 .cv-topbar {
-  height: 60px !important;
+  height: calc(60px + env(safe-area-inset-top, 0px)) !important;
+  padding-top: env(safe-area-inset-top, 0px) !important;
 }
 
 .cv-topbar-inner {
@@ -253,8 +254,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 @media (max-width: 760px) {
   .cv-topbar {
-    height: 54px !important;
-    padding: 0 10px !important;
+    height: calc(54px + env(safe-area-inset-top, 0px)) !important;
+    padding: env(safe-area-inset-top, 0px) 10px 0 !important;
     gap: 8px !important;
   }
   body.cv-home-body .cv-brand-wordmark {
@@ -1265,7 +1266,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 /* Watch Topbar spacing */
 .cv-watch-topbar {
-  padding: 0 12px !important;
+  height: calc(52px + env(safe-area-inset-top, 0px)) !important;
+  padding: env(safe-area-inset-top, 0px) 12px 0 !important;
   gap: 8px !important;
 }
 

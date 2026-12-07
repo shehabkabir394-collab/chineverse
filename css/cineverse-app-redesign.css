@@ -68,8 +68,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   position: sticky;
   top: 0;
   z-index: 60;
-  height: 54px;
-  padding: 0 16px;
+  height: calc(54px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 16px 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -290,7 +290,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   width: 100%;
   max-width: 1360px;
   margin: 0 auto;
-  padding: 16px 16px 96px;
+  padding: 16px 16px calc(96px + env(safe-area-inset-bottom, 0px));
 }
 
 @media (min-width: 960px) {
@@ -890,8 +890,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   right: 0;
   bottom: 0;
   z-index: 60;
-  height: calc(58px + env(safe-area-inset-bottom));
-  padding: 0 8px env(safe-area-inset-bottom);
+  height: calc(58px + env(safe-area-inset-bottom, 0px));
+  padding: 0 8px env(safe-area-inset-bottom, 0px);
   background: rgba(11, 13, 16, 0.94);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
@@ -973,8 +973,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   position: sticky;
   top: 0;
   z-index: 60;
-  height: 52px;
-  padding: 0 12px;
+  height: calc(52px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 12px 0;
   display: flex;
   align-items: center;
   justify-content: space-between;

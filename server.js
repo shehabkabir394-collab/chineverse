@@ -358,6 +358,7 @@ app.use((req, res, next) => {
     p.startsWith("/node_modules/") ||
     p.startsWith("/.git") ||
     p.startsWith("/.env") ||
+    p === "/capacitor.config.json" ||
     p === "/server.js" ||
     p === "/moviebox-api.js" ||
     p === "/movielinkbd-api.js" ||

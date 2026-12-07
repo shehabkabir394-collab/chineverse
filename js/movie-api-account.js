@@ -247,11 +247,26 @@
     scheduleScrollProgressUpdate();
   }
 
+  function isAndroidNativeApp() {
+    try {
+      const ua = String(navigator.userAgent || "");
+      return Boolean(
+        window.Capacitor?.isNativePlatform?.() ||
+        window.Capacitor ||
+        /; wv\)/i.test(ua) ||
+        document.referrer?.startsWith?.("android-app://")
+      );
+    } catch {
+      return false;
+    }
+  }
+
   function isRunningStandalone() {
     try {
       return (
         window.matchMedia?.("(display-mode: standalone)")?.matches ||
-        window.navigator.standalone === true
+        window.navigator.standalone === true ||
+        isAndroidNativeApp()
       );
     } catch {
       return false;
@@ -260,6 +275,9 @@
 
   function syncAppInstallButtons() {
     const standalone = isRunningStandalone();
+    if (isAndroidNativeApp()) {
+      document.documentElement.classList.add("cv-android-app");
+    }
     document.querySelectorAll("[data-open-app-install], #cvInstallAppBtn").forEach(el => {
       if (el.dataset.keepVisibleInApp === "1") return;
       el.hidden = standalone;

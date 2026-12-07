@@ -1,0 +1,153 @@
+name: Build MovieStreamBD Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-android-apk.yml"
+      - "capacitor.config.json"
+      - "images/pwa-512x512.png"
+      - "images/pwa-maskable-512x512.png"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Prepare Capacitor workspace and assets
+        run: |
+          mkdir -p www-shell assets
+          cat > www-shell/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+            <title>MovieStreamBD</title>
+            <style>
+              body{margin:0;min-height:100vh;display:grid;place-items:center;background:#050711;color:#f8fafc;font-family:system-ui,sans-serif;text-align:center;padding:24px}
+              a{display:inline-block;margin-top:14px;padding:10px 18px;border-radius:10px;background:#ef4444;color:#fff;text-decoration:none;font-weight:700}
+            </style>
+          </head>
+          <body>
+            <div>
+              <h2>MovieStreamBD</h2>
+              <p>Loading MovieStreamBD...</p>
+              <a href="https://www.moviestreambd.fun">Retry</a>
+            </div>
+          </body>
+          </html>
+          EOF
+
+          cp images/pwa-maskable-512x512.png assets/icon-only.png
+          cp images/pwa-maskable-512x512.png assets/icon-foreground.png
+          cp images/pwa-maskable-512x512.png assets/icon-background.png
+          cp images/pwa-maskable-512x512.png assets/splash.png
+          cp images/pwa-maskable-512x512.png assets/splash-dark.png
+
+          npm install --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/status-bar@6 @capacitor/assets
+
+      - name: Add Android platform and generate MovieStreamBD icons
+        run: |
+          npx cap add android
+          npx capacitor-assets generate --android --iconBackgroundColor '#050711' --splashBackgroundColor '#050711'
+
+      - name: Configure MovieStreamBD name and fix StatusBar/NavBar overlap
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const stringsPath = "android/app/src/main/res/values/strings.xml";
+            let strings = fs.readFileSync(stringsPath, "utf8");
+            strings = strings
+              .replace(/<string name="app_name">.*?<\/string>/, `<string name="app_name">MovieStreamBD</string>`)
+              .replace(/<string name="title_activity_main">.*?<\/string>/, `<string name="title_activity_main">MovieStreamBD</string>`);
+            fs.writeFileSync(stringsPath, strings);
+
+            const stylesPath = "android/app/src/main/res/values/styles.xml";
+            let styles = fs.readFileSync(stylesPath, "utf8");
+            if (!styles.includes("xmlns:tools=")) {
+              styles = styles.replace("<resources", `<resources xmlns:tools="http://schemas.android.com/tools"`);
+            }
+            const extraItems = [
+              `<item name="android:statusBarColor">#050711</item>`,
+              `<item name="android:navigationBarColor">#050711</item>`,
+              `<item name="android:windowLightStatusBar">false</item>`,
+              `<item name="android:fitsSystemWindows">true</item>`,
+              `<item name="android:windowOptOutEdgeToEdgeEnforcement" tools:targetApi="35">true</item>`
+            ].join("\n        ");
+            styles = styles.replace(
+              /(<style name="AppTheme\.NoActionBar"[^>]*>)/,
+              `$1\n        ${extraItems}`
+            );
+            fs.writeFileSync(stylesPath, styles);
+
+            const mainActivityPath = "android/app/src/main/java/fun/moviestreambd/app/MainActivity.java";
+            const mainActivity = `package fun.moviestreambd.app;
+
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.View;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
+                  getWindow().setStatusBarColor(Color.parseColor("#050711"));
+                  getWindow().setNavigationBarColor(Color.parseColor("#050711"));
+                  WindowInsetsControllerCompat controller = new WindowInsetsControllerCompat(getWindow(), getWindow().getDecorView());
+                  controller.setAppearanceLightStatusBars(false);
+                  controller.setAppearanceLightNavigationBars(false);
+
+                  View root = findViewById(android.R.id.content);
+                  if (root != null) {
+                      ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+                          Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+                          v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
+                          return WindowInsetsCompat.CONSUMED;
+                      });
+                  }
+              }
+          }
+          `;
+            fs.writeFileSync(mainActivityPath, mainActivity);
+          '
+          npx cap sync android
+
+      - name: Build Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../MovieStreamBD.apk
+
+      - name: Upload MovieStreamBD APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MovieStreamBD-Android-APK
+          path: MovieStreamBD.apk
+          if-no-files-found: error
