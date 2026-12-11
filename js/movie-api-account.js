@@ -1,484 +1,45 @@
-(() => {
-  "use strict";
-  const $ = s => document.querySelector(s);
-  const esc = s =>
-    String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const safeImg = u => (/^(?:https?:\/\/|\/api\/|favicon\.svg)/i.test(String(u || "")) ? String(u) : "");
-
-  const WATCHLIST_KEY = "cv_watchlist_v1";
-  const HISTORY_KEY = "cv_watch_history_v1";
-  const SEARCH_HISTORY_KEY = "cv_recent_searches_v1";
-  const REMINDERS_KEY = "cv_sports_reminders_v1";
-  const FAMILY_SAFE_KEY = "cv_family_safe_v1";
-  const PLAYBACK_MODE_KEY = "cv_playback_quality_mode_v1";
-  const SCROLL_PROGRESS_KEY = "cv_scroll_progress_v1";
-  const API_LANG_KEY = "cv_api_lang_v1";
-  const LANG_LABELS = { en: "English", bn: "বাংলা", hi: "हिन्दी", ar: "العربية", fr: "Français", id: "Indonesia", ur: "اردو" };
-
-  function getApiLang() {
-    try {
-      const v = String(localStorage.getItem(API_LANG_KEY) || "en").trim().toLowerCase();
-      return LANG_LABELS[v] ? v : "en";
-    } catch {
-      return "en";
-    }
-  }
-  function setApiLang(lang) {
-    const clean = LANG_LABELS[String(lang || "").toLowerCase()] ? String(lang).toLowerCase() : "en";
-    try { localStorage.setItem(API_LANG_KEY, clean); } catch {}
-    window.dispatchEvent(new CustomEvent("cv:lang-change", { detail: { lang: clean } }));
-    return clean;
-  }
-
-  const SCROLL_PROGRESS_THEMES = {
-    crimson: {
-      label: "Crimson",
-      bg: "linear-gradient(90deg, #ef4444, #f87171, #fca5a5)",
-      glow: "0 0 12px rgba(248, 113, 113, 0.6)",
-      swatch: "#f87171"
-    },
-    ocean: {
-      label: "Ocean",
-      bg: "linear-gradient(90deg, #0284c7, #38bdf8, #7dd3fc)",
-      glow: "0 0 12px rgba(56, 189, 248, 0.55)",
-      swatch: "#38bdf8"
-    },
-    emerald: {
-      label: "Emerald",
-      bg: "linear-gradient(90deg, #059669, #34d399, #6ee7b7)",
-      glow: "0 0 12px rgba(52, 211, 153, 0.55)",
-      swatch: "#34d399"
-    },
-    amber: {
-      label: "Gold",
-      bg: "linear-gradient(90deg, #d97706, #fbbf24, #fde68a)",
-      glow: "0 0 12px rgba(251, 191, 36, 0.55)",
-      swatch: "#fbbf24"
-    },
-    frost: {
-      label: "Frost",
-      bg: "linear-gradient(90deg, rgba(226, 232, 240, 0.85), #ffffff)",
-      glow: "0 0 10px rgba(255, 255, 255, 0.45)",
-      swatch: "#f8fafc"
-    }
-  };
-  const DEFAULT_SCROLL_PROGRESS = {
-    enabled: true,
-    theme: "crimson",
-    customColor: "",
-    height: 3,
-    glow: true,
-    longPagesOnly: true
-  };
-  let deferredPrompt = null;
-  let meViewMode = "hub"; // "hub" | "history" | "reminders" | "settings" | "search-history" | "scroll-progress" | "install"
-  let spBarEl = null;
-  let spFillEl = null;
-  let spRaf = 0;
-
-  function showToast(msg) {
-    document.querySelector(".cv-toast")?.remove();
-    const t = document.createElement("div");
-    t.className = "cv-toast";
-    t.textContent = msg;
-    document.body.appendChild(t);
-    setTimeout(() => t.remove(), 2400);
-  }
-
-  function getFamilySafe() {
-    try {
-      return localStorage.getItem(FAMILY_SAFE_KEY) === "1";
-    } catch {
-      return false;
-    }
-  }
-
-  function setFamilySafe(enabled) {
-    const val = enabled ? "1" : "0";
-    try {
-      localStorage.setItem(FAMILY_SAFE_KEY, val);
-    } catch {}
-    window.dispatchEvent(new CustomEvent("cv:family-safe-change", { detail: { enabled: Boolean(enabled) } }));
-    return Boolean(enabled);
-  }
-
-  function getPlaybackMode() {
-    try {
-      const saved = localStorage.getItem(PLAYBACK_MODE_KEY);
-      if (saved === "data-saver" || saved === "high-quality") return saved;
-    } catch {}
-    try {
-      if (navigator.connection?.saveData) return "data-saver";
-    } catch {}
-    return "high-quality";
-  }
-
-  function setPlaybackMode(mode) {
-    const next = mode === "data-saver" ? "data-saver" : "high-quality";
-    try {
-      localStorage.setItem(PLAYBACK_MODE_KEY, next);
-    } catch {}
-    window.dispatchEvent(new CustomEvent("cv:playback-mode-change", { detail: { mode: next } }));
-    return next;
-  }
-
-  function loadScrollProgressConfig() {
-    try {
-      const raw = JSON.parse(localStorage.getItem(SCROLL_PROGRESS_KEY) || "{}");
-      if (!raw || typeof raw !== "object") return { ...DEFAULT_SCROLL_PROGRESS };
-      const theme = raw.theme === "custom" || SCROLL_PROGRESS_THEMES[raw.theme] ? raw.theme : "crimson";
-      const customColor = /^#[0-9a-f]{6}$/i.test(String(raw.customColor || "")) ? String(raw.customColor) : "";
-      const heightNum = Number(raw.height);
-      const height = [2, 3, 4, 5].includes(heightNum) ? heightNum : DEFAULT_SCROLL_PROGRESS.height;
-      return {
-        enabled: raw.enabled !== false,
-        theme: theme === "custom" && !customColor ? "crimson" : theme,
-        customColor,
-        height,
-        glow: raw.glow !== false,
-        longPagesOnly: raw.longPagesOnly !== false
-      };
-    } catch {
-      return { ...DEFAULT_SCROLL_PROGRESS };
-    }
-  }
-
-  function resolveScrollTheme(cfg) {
-    if (cfg.theme === "custom" && cfg.customColor) {
-      return {
-        label: "Custom",
-        bg: `linear-gradient(90deg, ${cfg.customColor}, ${cfg.customColor}cc)`,
-        glow: `0 0 12px ${cfg.customColor}99`,
-        swatch: cfg.customColor
-      };
-    }
-    return SCROLL_PROGRESS_THEMES[cfg.theme] || SCROLL_PROGRESS_THEMES.crimson;
-  }
-
-  function ensureScrollProgressBar() {
-    if (spBarEl && document.body?.contains(spBarEl)) return spBarEl;
-    if (!document.body) return null;
-    spBarEl = document.createElement("div");
-    spBarEl.id = "cvScrollProgress";
-    spBarEl.className = "cv-scroll-progress";
-    spBarEl.setAttribute("role", "progressbar");
-    spBarEl.setAttribute("aria-label", "Page scroll progress");
-    spBarEl.setAttribute("aria-valuemin", "0");
-    spBarEl.setAttribute("aria-valuemax", "100");
-    spBarEl.setAttribute("aria-valuenow", "0");
-    spFillEl = document.createElement("div");
-    spFillEl.className = "cv-scroll-progress-fill";
-    spBarEl.appendChild(spFillEl);
-    document.body.appendChild(spBarEl);
-    return spBarEl;
-  }
-
-  function updateScrollProgress() {
-    spRaf = 0;
-    const bar = ensureScrollProgressBar();
-    if (!bar || !spFillEl) return;
-    const cfg = loadScrollProgressConfig();
-    const theme = resolveScrollTheme(cfg);
-    bar.style.setProperty("--cv-sp-height", `${cfg.height}px`);
-    bar.style.setProperty("--cv-sp-bg", theme.bg);
-    bar.style.setProperty("--cv-sp-glow", cfg.glow ? theme.glow : "none");
-
-    const docHeight = Math.max(
-      document.documentElement?.scrollHeight || 0,
-      document.body?.scrollHeight || 0
-    );
-    const maxScroll = Math.max(0, docHeight - window.innerHeight);
-    const threshold = cfg.longPagesOnly ? Math.max(240, Math.round(window.innerHeight * 0.35)) : 20;
-    const shouldShow = cfg.enabled && maxScroll >= threshold;
-    bar.classList.toggle("is-visible", shouldShow);
-
-    const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, (window.scrollY || window.pageYOffset || 0) / maxScroll)) : 0;
-    spFillEl.style.transform = `scaleX(${ratio.toFixed(4)})`;
-    bar.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
-  }
-
-  function scheduleScrollProgressUpdate() {
-    if (spRaf) return;
-    spRaf = requestAnimationFrame(updateScrollProgress);
-  }
-
-  function saveScrollProgressConfig(patch) {
-    const next = { ...loadScrollProgressConfig(), ...(patch || {}) };
-    try {
-      localStorage.setItem(SCROLL_PROGRESS_KEY, JSON.stringify(next));
-    } catch {}
-    scheduleScrollProgressUpdate();
-    return next;
-  }
-
-  function resetScrollProgressConfig() {
-    try {
-      localStorage.removeItem(SCROLL_PROGRESS_KEY);
-    } catch {}
-    scheduleScrollProgressUpdate();
-    return { ...DEFAULT_SCROLL_PROGRESS };
-  }
-
-  window.CineVerseScrollProgress = {
-    getConfig: loadScrollProgressConfig,
-    updateConfig: saveScrollProgressConfig,
-    resetConfig: resetScrollProgressConfig,
-    refresh: scheduleScrollProgressUpdate
-  };
-
-  window.addEventListener("scroll", scheduleScrollProgressUpdate, { passive: true });
-  window.addEventListener("resize", scheduleScrollProgressUpdate, { passive: true });
-  window.addEventListener("storage", e => {
-    if (e.key === SCROLL_PROGRESS_KEY) scheduleScrollProgressUpdate();
-  });
-  if (typeof ResizeObserver === "function" && document.body) {
-    let bodyResizeTimer = 0;
-    new ResizeObserver(() => {
-      if (bodyResizeTimer) clearTimeout(bodyResizeTimer);
-      bodyResizeTimer = setTimeout(() => {
-        bodyResizeTimer = 0;
-        scheduleScrollProgressUpdate();
-      }, 180);
-    }).observe(document.body);
-  }
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", scheduleScrollProgressUpdate, { once: true });
-  } else {
-    scheduleScrollProgressUpdate();
-  }
-
-  function isAndroidNativeApp() {
-    try {
-      const ua = String(navigator.userAgent || "");
-      return Boolean(
-        window.Capacitor?.isNativePlatform?.() ||
-        window.Capacitor ||
-        /; wv\)/i.test(ua) ||
-        document.referrer?.startsWith?.("android-app://")
-      );
-    } catch {
-      return false;
-    }
-  }
-
-  function isRunningStandalone() {
-    try {
-      return (
-        window.matchMedia?.("(display-mode: standalone)")?.matches ||
-        window.navigator.standalone === true ||
-        isAndroidNativeApp()
-      );
-    } catch {
-      return false;
-    }
-  }
-
-  function syncAppInstallButtons() {
-    const standalone = isRunningStandalone();
-    if (isAndroidNativeApp()) {
-      document.documentElement.classList.add("cv-android-app");
-    }
-    document.querySelectorAll("[data-open-app-install], #cvInstallAppBtn").forEach(el => {
-      if (el.dataset.keepVisibleInApp === "1") return;
-      el.hidden = standalone;
-    });
-  }
-
-  function registerAppServiceWorker() {
-    if (!("serviceWorker" in navigator)) return;
-    const registerNow = () => {
-      navigator.serviceWorker
-        .register("/service-worker.js", { scope: "/", updateViaCache: "none" })
-        .then(reg => {
-          document.addEventListener("visibilitychange", () => {
-            if (document.visibilityState === "visible" && navigator.onLine !== false) {
-              reg.update().catch(() => {});
-            }
-          });
-        })
-        .catch(() => {});
-    };
-    const scheduleRegister = () => {
-      const kick = () => {
-        if (typeof window.requestIdleCallback === "function") {
-          window.requestIdleCallback(() => registerNow(), { timeout: 5000 });
-        } else {
-          setTimeout(registerNow, 2500);
-        }
-      };
-      // Already controlled returning visitors can re-attach sooner; brand new devices wait until idle after load
-      setTimeout(kick, navigator.serviceWorker.controller ? 600 : 2500);
-    };
-    if (document.readyState === "complete") {
-      scheduleRegister();
-    } else {
-      window.addEventListener("load", scheduleRegister, { once: true });
-    }
-  }
-
-  registerAppServiceWorker();
-
-  window.addEventListener("beforeinstallprompt", e => {
-    e.preventDefault();
-    deferredPrompt = e;
-    syncAppInstallButtons();
-    const modalBtn = $("#cvAppModalInstallBtn");
-    if (modalBtn) {
-      modalBtn.hidden = false;
-    }
-  });
-
-  window.addEventListener("appinstalled", () => {
-    deferredPrompt = null;
-    syncAppInstallButtons();
-    showToast("MovieStream BD App installed!");
-    closeAppDownloadModal();
-  });
-
-  function loadJsonList(key) {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(key) || "[]");
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-
-  function loadSearchHistory() {
-    if (window.CineVerseSearch?.getHistory) {
-      return window.CineVerseSearch.getHistory();
-    }
-    return loadJsonList(SEARCH_HISTORY_KEY)
-      .map(x => (typeof x === "string" ? { q: x.trim(), ts: 0 } : { q: String(x?.q || "").trim(), ts: Number(x?.ts) || 0 }))
-      .filter(x => x.q);
-  }
-
-  function renderWatchHistoryCards(history) {
-    if (!history.length) {
-      return `<p class="cv-me-empty-note">Movies and episodes you watch will appear here automatically.</p>`;
-    }
-    return `
+(()=>{"use strict";const l=e=>document.querySelector(e),i=e=>String(e??"").replace(/[&<>"']/g,t=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[t]),ve=e=>/^(?:https?:\/\/|\/api\/|favicon\.svg)/i.test(String(e||""))?String(e):"",ue="cv_watchlist_v1",Q="cv_watch_history_v1",N="cv_recent_searches_v1",J="cv_sports_reminders_v1",Z="cv_family_safe_v1",X="cv_playback_quality_mode_v1",E="cv_scroll_progress_v1",ee="cv_api_lang_v1",C={en:"English",bn:"\u09AC\u09BE\u0982\u09B2\u09BE",hi:"\u0939\u093F\u0928\u094D\u0926\u0940",ar:"\u0627\u0644\u0639\u0631\u0628\u064A\u0629",fr:"Fran\xE7ais",id:"Indonesia",ur:"\u0627\u0631\u062F\u0648"};function te(){try{const e=String(localStorage.getItem(ee)||"en").trim().toLowerCase();return C[e]?e:"en"}catch{return"en"}}function he(e){const t=C[String(e||"").toLowerCase()]?String(e).toLowerCase():"en";try{localStorage.setItem(ee,t)}catch{}return window.dispatchEvent(new CustomEvent("cv:lang-change",{detail:{lang:t}})),t}const H={crimson:{label:"Crimson",bg:"linear-gradient(90deg, #ef4444, #f87171, #fca5a5)",glow:"0 0 12px rgba(248, 113, 113, 0.6)",swatch:"#f87171"},ocean:{label:"Ocean",bg:"linear-gradient(90deg, #0284c7, #38bdf8, #7dd3fc)",glow:"0 0 12px rgba(56, 189, 248, 0.55)",swatch:"#38bdf8"},emerald:{label:"Emerald",bg:"linear-gradient(90deg, #059669, #34d399, #6ee7b7)",glow:"0 0 12px rgba(52, 211, 153, 0.55)",swatch:"#34d399"},amber:{label:"Gold",bg:"linear-gradient(90deg, #d97706, #fbbf24, #fde68a)",glow:"0 0 12px rgba(251, 191, 36, 0.55)",swatch:"#fbbf24"},frost:{label:"Frost",bg:"linear-gradient(90deg, rgba(226, 232, 240, 0.85), #ffffff)",glow:"0 0 10px rgba(255, 255, 255, 0.45)",swatch:"#f8fafc"}},P={enabled:!0,theme:"crimson",customColor:"",height:3,glow:!0,longPagesOnly:!0};let b=null,S="hub",m=null,L=null,R=0;function f(e){document.querySelector(".cv-toast")?.remove();const t=document.createElement("div");t.className="cv-toast",t.textContent=e,document.body.appendChild(t),setTimeout(()=>t.remove(),2400)}function U(){try{return localStorage.getItem(Z)==="1"}catch{return!1}}function ae(e){const t=e?"1":"0";try{localStorage.setItem(Z,t)}catch{}return window.dispatchEvent(new CustomEvent("cv:family-safe-change",{detail:{enabled:!!e}})),!!e}function z(){try{const e=localStorage.getItem(X);if(e==="data-saver"||e==="high-quality")return e}catch{}try{if(navigator.connection?.saveData)return"data-saver"}catch{}return"high-quality"}function q(e){const t=e==="data-saver"?"data-saver":"high-quality";try{localStorage.setItem(X,t)}catch{}return window.dispatchEvent(new CustomEvent("cv:playback-mode-change",{detail:{mode:t}})),t}function M(){try{const e=JSON.parse(localStorage.getItem(E)||"{}");if(!e||typeof e!="object")return{...P};const t=e.theme==="custom"||H[e.theme]?e.theme:"crimson",s=/^#[0-9a-f]{6}$/i.test(String(e.customColor||""))?String(e.customColor):"",r=Number(e.height),o=[2,3,4,5].includes(r)?r:P.height;return{enabled:e.enabled!==!1,theme:t==="custom"&&!s?"crimson":t,customColor:s,height:o,glow:e.glow!==!1,longPagesOnly:e.longPagesOnly!==!1}}catch{return{...P}}}function I(e){return e.theme==="custom"&&e.customColor?{label:"Custom",bg:`linear-gradient(90deg, ${e.customColor}, ${e.customColor}cc)`,glow:`0 0 12px ${e.customColor}99`,swatch:e.customColor}:H[e.theme]||H.crimson}function me(){return m&&document.body?.contains(m)?m:document.body?(m=document.createElement("div"),m.id="cvScrollProgress",m.className="cv-scroll-progress",m.setAttribute("role","progressbar"),m.setAttribute("aria-label","Page scroll progress"),m.setAttribute("aria-valuemin","0"),m.setAttribute("aria-valuemax","100"),m.setAttribute("aria-valuenow","0"),L=document.createElement("div"),L.className="cv-scroll-progress-fill",m.appendChild(L),document.body.appendChild(m),m):null}function be(){R=0;const e=me();if(!e||!L)return;const t=M(),s=I(t);e.style.setProperty("--cv-sp-height",`${t.height}px`),e.style.setProperty("--cv-sp-bg",s.bg),e.style.setProperty("--cv-sp-glow",t.glow?s.glow:"none");const r=Math.max(document.documentElement?.scrollHeight||0,document.body?.scrollHeight||0),o=Math.max(0,r-window.innerHeight),c=t.longPagesOnly?Math.max(240,Math.round(window.innerHeight*.35)):20,g=t.enabled&&o>=c;e.classList.toggle("is-visible",g);const n=o>0?Math.min(1,Math.max(0,(window.scrollY||window.pageYOffset||0)/o)):0;L.style.transform=`scaleX(${n.toFixed(4)})`,e.setAttribute("aria-valuenow",String(Math.round(n*100)))}function w(){R||(R=requestAnimationFrame(be))}function B(e){const t={...M(),...e||{}};try{localStorage.setItem(E,JSON.stringify(t))}catch{}return w(),t}function se(){try{localStorage.removeItem(E)}catch{}return w(),{...P}}if(window.CineVerseScrollProgress={getConfig:M,updateConfig:B,resetConfig:se,refresh:w},window.addEventListener("scroll",w,{passive:!0}),window.addEventListener("resize",w,{passive:!0}),window.addEventListener("storage",e=>{e.key===E&&w()}),typeof ResizeObserver=="function"&&document.body){let e=0;new ResizeObserver(()=>{e&&clearTimeout(e),e=setTimeout(()=>{e=0,w()},180)}).observe(document.body)}document.readyState==="loading"?document.addEventListener("DOMContentLoaded",w,{once:!0}):w();function ne(){try{const e=String(navigator.userAgent||"");return!!(window.Capacitor?.isNativePlatform?.()||window.Capacitor||/; wv\)/i.test(e)||document.referrer?.startsWith?.("android-app://"))}catch{return!1}}function x(){try{return window.matchMedia?.("(display-mode: standalone)")?.matches||window.navigator.standalone===!0||ne()}catch{return!1}}function T(){const e=x();ne()&&document.documentElement.classList.add("cv-android-app"),document.querySelectorAll("[data-open-app-install], #cvInstallAppBtn").forEach(t=>{t.dataset.keepVisibleInApp!=="1"&&(t.hidden=e)})}function ge(){if(!("serviceWorker"in navigator))return;const e=()=>{navigator.serviceWorker.register("/service-worker.js",{scope:"/",updateViaCache:"none"}).then(s=>{document.addEventListener("visibilitychange",()=>{document.visibilityState==="visible"&&navigator.onLine!==!1&&s.update().catch(()=>{})})}).catch(()=>{})},t=()=>{setTimeout(()=>{typeof window.requestIdleCallback=="function"?window.requestIdleCallback(()=>e(),{timeout:5e3}):setTimeout(e,2500)},navigator.serviceWorker.controller?600:2500)};document.readyState==="complete"?t():window.addEventListener("load",t,{once:!0})}ge(),window.addEventListener("beforeinstallprompt",e=>{e.preventDefault(),b=e,T();const t=l("#cvAppModalInstallBtn");t&&(t.hidden=!1)}),window.addEventListener("appinstalled",()=>{b=null,T(),f("MovieStream BD App installed!"),F()});function D(e){try{const t=JSON.parse(localStorage.getItem(e)||"[]");return Array.isArray(t)?t:[]}catch{return[]}}function oe(){return window.CineVerseSearch?.getHistory?window.CineVerseSearch.getHistory():D(N).map(e=>typeof e=="string"?{q:e.trim(),ts:0}:{q:String(e?.q||"").trim(),ts:Number(e?.ts)||0}).filter(e=>e.q)}function fe(e){return e.length?`
       <div class="cv-history-strip">
-        ${history
-          .slice(0, 12)
-          .map(h => {
-            const pct =
-              h.duration > 0 && h.currentTime > 0
-                ? Math.min(100, Math.max(8, Math.round((h.currentTime / h.duration) * 100)))
-                : 22;
-            const poster = safeImg(h.poster);
-            const href = h.path
-              ? `watch.html?path=${encodeURIComponent(h.path)}&title=${encodeURIComponent(h.title || "")}`
-              : "./";
-            const tvBadgeSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="6" width="20" height="14" rx="2"/><polyline points="17 2 12 6 7 2"/></svg>`;
-            return `
-              <a class="cv-history-card" href="${esc(href)}">
+        ${e.slice(0,12).map(t=>{const s=t.duration>0&&t.currentTime>0?Math.min(100,Math.max(8,Math.round(t.currentTime/t.duration*100))):22,r=ve(t.poster),o=t.path?`watch.html?path=${encodeURIComponent(t.path)}&title=${encodeURIComponent(t.title||"")}`:"./";return`
+              <a class="cv-history-card" href="${i(o)}">
                 <div class="cv-history-thumb">
-                  ${poster ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(poster)}" alt="${esc(h.title || "")}">` : `<div class="cv-history-fallback">▶</div>`}
-                  <span class="cv-history-type-badge" aria-hidden="true">${tvBadgeSvg}</span>
-                  <div class="cv-history-progress"><span style="width:${pct}%"></span></div>
+                  ${r?`<img loading="lazy" referrerpolicy="no-referrer" src="${i(r)}" alt="${i(t.title||"")}">`:'<div class="cv-history-fallback">\u25B6</div>'}
+                  <span class="cv-history-type-badge" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="6" width="20" height="14" rx="2"/><polyline points="17 2 12 6 7 2"/></svg></span>
+                  <div class="cv-history-progress"><span style="width:${s}%"></span></div>
                 </div>
-                <b>${esc(h.title || "Untitled")}</b>
+                <b>${i(t.title||"Untitled")}</b>
               </a>
-            `;
-          })
-          .join("")}
+            `}).join("")}
       </div>
-    `;
-  }
-
-  async function shareApp() {
-    const shareData = {
-      title: "MovieStream BD — HD Streaming & Offline Cinema",
-      text: "Watch movies, K-Dramas, web series, anime & live sports on MovieStream BD.",
-      url: location.origin
-    };
-    if (navigator.share) {
-      try {
-        await navigator.share(shareData);
-        return;
-      } catch {}
-    }
-    try {
-      await navigator.clipboard.writeText(location.origin);
-      showToast("MovieStream BD link copied!");
-    } catch {
-      showToast("Copy link: " + location.origin);
-    }
-  }
-
-  function renderMeContent() {
-    const content = $("#cvMeContent");
-    if (!content) return;
-
-    const watchlist = loadJsonList(WATCHLIST_KEY);
-    const history = loadJsonList(HISTORY_KEY);
-    const searchHistory = loadSearchHistory();
-    const reminders = loadJsonList(REMINDERS_KEY);
-    const safeEnabled = getFamilySafe();
-    const playbackMode = getPlaybackMode();
-    const isDataSaver = playbackMode === "data-saver";
-
-    if (meViewMode === "history") {
-      content.innerHTML = `
+    `:'<p class="cv-me-empty-note">Movies and episodes you watch will appear here automatically.</p>'}async function we(){const e={title:"MovieStream BD \u2014 HD Streaming & Offline Cinema",text:"Watch movies, K-Dramas, web series, anime & live sports on MovieStream BD.",url:location.origin};if(navigator.share)try{await navigator.share(e);return}catch{}try{await navigator.clipboard.writeText(location.origin),f("MovieStream BD link copied!")}catch{f("Copy link: "+location.origin)}}function p(){const e=l("#cvMeContent");if(!e)return;const t=D(ue),s=D(Q),r=oe(),o=D(J),c=U(),n=z()==="data-saver";if(S==="history"){e.innerHTML=`
         <div class="cv-me-subhead">
-          <button type="button" class="cv-me-back-btn" data-me-view="hub">‹ Watch History (${history.length})</button>
-          ${history.length ? `<button type="button" id="cvClearHistoryBtn" class="cv-clear-btn">Clear All</button>` : ""}
+          <button type="button" class="cv-me-back-btn" data-me-view="hub">\u2039 Watch History (${s.length})</button>
+          ${s.length?'<button type="button" id="cvClearHistoryBtn" class="cv-clear-btn">Clear All</button>':""}
         </div>
-        ${
-          history.length
-            ? `<div class="cv-me-history-list">
-                ${history
-                  .map(h => {
-                    const pct = h.duration > 0 ? Math.min(100, Math.round((h.currentTime / h.duration) * 100)) : 0;
-                    const href = `watch.html?path=${encodeURIComponent(h.path || "")}&title=${encodeURIComponent(h.title || "")}`;
-                    return `<a class="cv-me-history-item" href="${esc(href)}">
-                      <span>${esc(h.title || "Untitled")}${h.isSeries && h.ep ? ` · S${h.se || 1}E${h.ep}` : ""}</span>
-                      <b>${pct ? pct + "%" : "Resume"} ›</b>
-                    </a>`;
-                  })
-                  .join("")}
-              </div>`
-            : `<p class="cv-me-empty-note">Your watch history is empty.</p>`
-        }
-      `;
-      return;
-    }
-
-    if (meViewMode === "reminders") {
-      content.innerHTML = `
+        ${s.length?`<div class="cv-me-history-list">
+                ${s.map(a=>{const d=a.duration>0?Math.min(100,Math.round(a.currentTime/a.duration*100)):0,h=`watch.html?path=${encodeURIComponent(a.path||"")}&title=${encodeURIComponent(a.title||"")}`;return`<a class="cv-me-history-item" href="${i(h)}">
+                      <span>${i(a.title||"Untitled")}${a.isSeries&&a.ep?` \xB7 S${a.se||1}E${a.ep}`:""}</span>
+                      <b>${d?d+"%":"Resume"} \u203A</b>
+                    </a>`}).join("")}
+              </div>`:'<p class="cv-me-empty-note">Your watch history is empty.</p>'}
+      `;return}if(S==="reminders"){e.innerHTML=`
         <div class="cv-me-subhead">
-          <button type="button" class="cv-me-back-btn" data-me-view="hub">‹ Release Reminders (${reminders.length})</button>
-          ${reminders.length ? `<button type="button" id="cvClearRemindersBtn" class="cv-clear-btn">Clear All</button>` : ""}
+          <button type="button" class="cv-me-back-btn" data-me-view="hub">\u2039 Release Reminders (${o.length})</button>
+          ${o.length?'<button type="button" id="cvClearRemindersBtn" class="cv-clear-btn">Clear All</button>':""}
         </div>
-        ${
-          reminders.length
-            ? `<div class="cv-me-history-list">
-                ${reminders
-                  .map(
-                    r => `<div class="cv-me-history-item">
-                      <span>${esc(r.title || r.name || "Scheduled Event")}</span>
-                      <b>${esc(r.time || r.date || "Reminder Set")}</b>
-                    </div>`
-                  )
-                  .join("")}
-              </div>`
-            : `<p class="cv-me-empty-note">No upcoming release or match reminders saved yet.</p>`
-        }
+        ${o.length?`<div class="cv-me-history-list">
+                ${o.map(a=>`<div class="cv-me-history-item">
+                      <span>${i(a.title||a.name||"Scheduled Event")}</span>
+                      <b>${i(a.time||a.date||"Reminder Set")}</b>
+                    </div>`).join("")}
+              </div>`:'<p class="cv-me-empty-note">No upcoming release or match reminders saved yet.</p>'}
         <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">
-          <a class="cv-util-pill" href="catalog.html?category=%2Fnew">Upcoming &amp; New Releases ›</a>
-          <a class="cv-util-pill" href="sports.html">Live Sports Schedule ›</a>
+          <a class="cv-util-pill" href="catalog.html?category=%2Fnew">Upcoming &amp; New Releases \u203A</a>
+          <a class="cv-util-pill" href="sports.html">Live Sports Schedule \u203A</a>
         </div>
-      `;
-      return;
-    }
-
-    if (meViewMode === "settings") {
-      const cfg = loadScrollProgressConfig();
-      const curLang = getApiLang();
-      content.innerHTML = `
+      `;return}if(S==="settings"){const a=M(),d=te();e.innerHTML=`
         <div class="cv-me-subhead">
-          <button type="button" class="cv-me-back-btn" data-me-view="hub">‹ Settings</button>
+          <button type="button" class="cv-me-back-btn" data-me-view="hub">\u2039 Settings</button>
         </div>
         <div class="cv-me-hub-card">
           <div class="cv-me-hub-row" style="cursor:default">
@@ -487,84 +48,62 @@
             </span>
             <span class="cv-me-row-right">
               <select id="cvMeLangSelect" class="cv-lang-select" aria-label="App Content Language">
-                ${Object.entries(LANG_LABELS)
-                  .map(([code, lbl]) => `<option value="${code}" ${curLang === code ? "selected" : ""}>${esc(lbl)} (${code.toUpperCase()})</option>`)
-                  .join("")}
+                ${Object.entries(C).map(([h,A])=>`<option value="${h}" ${d===h?"selected":""}>${i(A)} (${h.toUpperCase()})</option>`).join("")}
               </select>
             </span>
           </div>
           <div class="cv-me-hub-row cv-me-switch-row" style="flex-direction:column;align-items:stretch;gap:10px;padding:14px 16px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
               <span style="font-size:15px;font-weight:600">Playback Quality Mode</span>
-              <span style="font-size:12px;color:${isDataSaver ? "#34d399" : "#fda4af"};font-weight:700">${isDataSaver ? "Data Saver" : "High Quality"}</span>
+              <span style="font-size:12px;color:${n?"#34d399":"#fda4af"};font-weight:700">${n?"Data Saver":"High Quality"}</span>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-              <button type="button" class="cv-sp-chip ${isDataSaver ? "active" : ""}" data-set-playback-mode="data-saver" style="min-height:40px;border-radius:10px;border:1px solid ${isDataSaver ? "#10b981" : "rgba(255,255,255,.12)"};background:${isDataSaver ? "rgba(16,185,129,.2)" : "rgba(255,255,255,.04)"};color:${isDataSaver ? "#a7f3d0" : "#e2e8f0"};font-weight:700;cursor:pointer">⚡ Data Saver</button>
-              <button type="button" class="cv-sp-chip ${!isDataSaver ? "active" : ""}" data-set-playback-mode="high-quality" style="min-height:40px;border-radius:10px;border:1px solid ${!isDataSaver ? "#ef4444" : "rgba(255,255,255,.12)"};background:${!isDataSaver ? "rgba(239,68,68,.2)" : "rgba(255,255,255,.04)"};color:${!isDataSaver ? "#fecaca" : "#e2e8f0"};font-weight:700;cursor:pointer">✨ High Quality</button>
+              <button type="button" class="cv-sp-chip ${n?"active":""}" data-set-playback-mode="data-saver" style="min-height:40px;border-radius:10px;border:1px solid ${n?"#10b981":"rgba(255,255,255,.12)"};background:${n?"rgba(16,185,129,.2)":"rgba(255,255,255,.04)"};color:${n?"#a7f3d0":"#e2e8f0"};font-weight:700;cursor:pointer">\u26A1 Data Saver</button>
+              <button type="button" class="cv-sp-chip ${n?"":"active"}" data-set-playback-mode="high-quality" style="min-height:40px;border-radius:10px;border:1px solid ${n?"rgba(255,255,255,.12)":"#ef4444"};background:${n?"rgba(255,255,255,.04)":"rgba(239,68,68,.2)"};color:${n?"#e2e8f0":"#fecaca"};font-weight:700;cursor:pointer">\u2728 High Quality</button>
             </div>
-            <small style="font-size:12px;color:#94a3b8;line-height:1.4">${isDataSaver ? "Caps bitrate (≤480p) and limits background buffering to save mobile data." : "Uses highest available HD bitrate and full adaptive streaming."}</small>
+            <small style="font-size:12px;color:#94a3b8;line-height:1.4">${n?"Caps bitrate (\u2264480p) and limits background buffering to save mobile data.":"Uses highest available HD bitrate and full adaptive streaming."}</small>
           </div>
           <button type="button" class="cv-me-hub-row" data-me-view="search-history">
             <span class="cv-me-row-left"><span>Search History</span></span>
-            <span class="cv-me-row-right"><span>${searchHistory.length}</span><span class="cv-me-chevron">›</span></span>
+            <span class="cv-me-row-right"><span>${r.length}</span><span class="cv-me-chevron">\u203A</span></span>
           </button>
           <button type="button" class="cv-me-hub-row" data-me-view="scroll-progress">
             <span class="cv-me-row-left"><span>Scroll Progress Bar</span></span>
-            <span class="cv-me-row-right"><span>${cfg.enabled ? `${resolveScrollTheme(cfg).label} · ${cfg.height}px` : "Off"}</span><span class="cv-me-chevron">›</span></span>
+            <span class="cv-me-row-right"><span>${a.enabled?`${I(a).label} \xB7 ${a.height}px`:"Off"}</span><span class="cv-me-chevron">\u203A</span></span>
           </button>
           <button type="button" class="cv-me-hub-row" data-me-view="install">
             <span class="cv-me-row-left"><span>Install App &amp; TV Setup</span></span>
-            <span class="cv-me-row-right"><span class="cv-me-chevron">›</span></span>
+            <span class="cv-me-row-right"><span class="cv-me-chevron">\u203A</span></span>
           </button>
         </div>
-      `;
-      return;
-    }
-
-    if (meViewMode === "search-history") {
-      content.innerHTML = `
+      `;return}if(S==="search-history"){e.innerHTML=`
         <div class="cv-me-subhead">
-          <button type="button" class="cv-me-back-btn" data-me-view="settings">‹ Search History (${searchHistory.length})</button>
-          ${searchHistory.length ? `<button type="button" id="cvClearSearchHistoryBtn" class="cv-clear-btn">Clear All</button>` : ""}
+          <button type="button" class="cv-me-back-btn" data-me-view="settings">\u2039 Search History (${r.length})</button>
+          ${r.length?'<button type="button" id="cvClearSearchHistoryBtn" class="cv-clear-btn">Clear All</button>':""}
         </div>
-        ${
-          searchHistory.length
-            ? `<div class="cv-me-history-list">
-                ${searchHistory
-                  .map(
-                    item => `
+        ${r.length?`<div class="cv-me-history-list">
+                ${r.map(a=>`
                     <div class="cv-history-search-row">
-                      <a class="cv-history-search-pick" href="catalog.html?q=${encodeURIComponent(item.q)}">
-                        <span class="cv-history-search-text">${esc(item.q)}</span>
+                      <a class="cv-history-search-pick" href="catalog.html?q=${encodeURIComponent(a.q)}">
+                        <span class="cv-history-search-text">${i(a.q)}</span>
                       </a>
-                      <button type="button" class="cv-history-search-remove" data-me-del-search="${esc(item.q)}" aria-label="Remove ${esc(item.q)}">×</button>
+                      <button type="button" class="cv-history-search-remove" data-me-del-search="${i(a.q)}" aria-label="Remove ${i(a.q)}">\xD7</button>
                     </div>
-                  `
-                  )
-                  .join("")}
-              </div>`
-            : `<p class="cv-me-empty-note">Your search history is empty.</p>`
-        }
-      `;
-      return;
-    }
-
-    if (meViewMode === "scroll-progress") {
-      const cfg = loadScrollProgressConfig();
-      const activeTheme = resolveScrollTheme(cfg);
-      content.innerHTML = `
+                  `).join("")}
+              </div>`:'<p class="cv-me-empty-note">Your search history is empty.</p>'}
+      `;return}if(S==="scroll-progress"){const a=M(),d=I(a);e.innerHTML=`
         <div class="cv-me-subhead">
-          <button type="button" class="cv-me-back-btn" data-me-view="settings">‹ Scroll Progress Bar</button>
+          <button type="button" class="cv-me-back-btn" data-me-view="settings">\u2039 Scroll Progress Bar</button>
           <button type="button" id="cvSpResetBtn" class="cv-clear-btn">Reset</button>
         </div>
         <div class="cv-sp-settings">
           <div class="cv-sp-preview-box">
             <div class="cv-sp-preview-head">
               <span>Live Top Bar Preview</span>
-              <span>${cfg.enabled ? `${esc(activeTheme.label)} · ${cfg.height}px` : "Hidden"}</span>
+              <span>${a.enabled?`${i(d.label)} \xB7 ${a.height}px`:"Hidden"}</span>
             </div>
-            <div class="cv-sp-preview-track" style="height:${cfg.height}px">
-              <div class="cv-sp-preview-fill" style="background:${esc(activeTheme.bg)};box-shadow:${esc(cfg.glow ? activeTheme.glow : "none")};opacity:${cfg.enabled ? 1 : 0.25}"></div>
+            <div class="cv-sp-preview-track" style="height:${a.height}px">
+              <div class="cv-sp-preview-fill" style="background:${i(d.bg)};box-shadow:${i(a.glow?d.glow:"none")};opacity:${a.enabled?1:.25}"></div>
             </div>
           </div>
 
@@ -574,172 +113,121 @@
                 <b>Show Progress Bar</b>
                 <small>Tracks scroll depth at the top of the screen</small>
               </div>
-              <button type="button" class="cv-sp-toggle ${cfg.enabled ? "active" : ""}" data-sp-toggle="enabled" aria-pressed="${cfg.enabled ? "true" : "false"}">${cfg.enabled ? "ON" : "OFF"}</button>
+              <button type="button" class="cv-sp-toggle ${a.enabled?"active":""}" data-sp-toggle="enabled" aria-pressed="${a.enabled?"true":"false"}">${a.enabled?"ON":"OFF"}</button>
             </div>
             <div class="cv-sp-row">
               <div class="cv-sp-row-copy">
                 <b>Long Listing Pages Only</b>
                 <small>Auto-hide on short non-scrollable pages</small>
               </div>
-              <button type="button" class="cv-sp-toggle ${cfg.longPagesOnly ? "active" : ""}" data-sp-toggle="longPagesOnly" aria-pressed="${cfg.longPagesOnly ? "true" : "false"}">${cfg.longPagesOnly ? "ON" : "OFF"}</button>
+              <button type="button" class="cv-sp-toggle ${a.longPagesOnly?"active":""}" data-sp-toggle="longPagesOnly" aria-pressed="${a.longPagesOnly?"true":"false"}">${a.longPagesOnly?"ON":"OFF"}</button>
             </div>
             <div class="cv-sp-row">
               <div class="cv-sp-row-copy">
                 <b>Soft Glow Effect</b>
                 <small>Adds subtle ambient glow under the bar</small>
               </div>
-              <button type="button" class="cv-sp-toggle ${cfg.glow ? "active" : ""}" data-sp-toggle="glow" aria-pressed="${cfg.glow ? "true" : "false"}">${cfg.glow ? "ON" : "OFF"}</button>
+              <button type="button" class="cv-sp-toggle ${a.glow?"active":""}" data-sp-toggle="glow" aria-pressed="${a.glow?"true":"false"}">${a.glow?"ON":"OFF"}</button>
             </div>
           </div>
 
           <div class="cv-sp-card">
             <span class="cv-sp-label">Accent Color</span>
             <div class="cv-sp-swatches">
-              ${Object.entries(SCROLL_PROGRESS_THEMES)
-                .map(
-                  ([key, t]) => `
-                    <button type="button" class="cv-sp-swatch ${cfg.theme === key ? "active" : ""}" data-sp-theme="${key}">
-                      <span class="cv-sp-swatch-dot" style="background:${t.swatch}"></span>
-                      <span>${esc(t.label)}</span>
+              ${Object.entries(H).map(([h,A])=>`
+                    <button type="button" class="cv-sp-swatch ${a.theme===h?"active":""}" data-sp-theme="${h}">
+                      <span class="cv-sp-swatch-dot" style="background:${A.swatch}"></span>
+                      <span>${i(A.label)}</span>
                     </button>
-                  `
-                )
-                .join("")}
-              <input id="cvSpCustomColor" class="cv-sp-color-input" type="color" value="${esc(cfg.customColor || activeTheme.swatch)}" title="Custom bar color" aria-label="Custom progress bar color">
+                  `).join("")}
+              <input id="cvSpCustomColor" class="cv-sp-color-input" type="color" value="${i(a.customColor||d.swatch)}" title="Custom bar color" aria-label="Custom progress bar color">
             </div>
           </div>
 
           <div class="cv-sp-card">
             <span class="cv-sp-label">Thickness</span>
             <div class="cv-sp-chips">
-              ${[2, 3, 4, 5]
-                .map(
-                  px => `<button type="button" class="cv-sp-chip ${cfg.height === px ? "active" : ""}" data-sp-height="${px}">${px}px</button>`
-                )
-                .join("")}
+              ${[2,3,4,5].map(h=>`<button type="button" class="cv-sp-chip ${a.height===h?"active":""}" data-sp-height="${h}">${h}px</button>`).join("")}
             </div>
           </div>
         </div>
-      `;
-      return;
-    }
-
-    if (meViewMode === "install") {
-      const standalone = isRunningStandalone();
-      content.innerHTML = `
+      `;return}if(S==="install"){const a=x();e.innerHTML=`
         <div class="cv-me-subhead">
-          <button type="button" class="cv-me-back-btn" data-me-view="hub">‹ Android App &amp; Updates</button>
+          <button type="button" class="cv-me-back-btn" data-me-view="hub">\u2039 Android App &amp; Updates</button>
         </div>
         <div class="cv-me-install-box">
           <div id="cvUpdateStatusBox" class="cv-me-install-step">
-            <b>MovieStream BD App · Live Sync</b>
-            <p>${standalone ? "Running as installed app · Auto-syncs with website ✓" : "Install on Android for full-screen playback, auto-updates & offline saved videos."}</p>
+            <b>MovieStream BD App \xB7 Live Sync</b>
+            <p>${a?"Running as installed app \xB7 Auto-syncs with website \u2713":"Install on Android for full-screen playback, auto-updates & offline saved videos."}</p>
           </div>
-          ${!standalone ? `<button type="button" id="cvMeOpenAppInstaller" class="cv-discover-cta" style="width:100%;margin:4px 0">⬇ Download / Install Android App</button>` : ""}
-          <a class="cv-util-pill" href="saved.html?tab=offline" style="justify-content:center;width:100%">📥 Open Offline Downloaded Videos</a>
+          ${a?"":'<button type="button" id="cvMeOpenAppInstaller" class="cv-discover-cta" style="width:100%;margin:4px 0">\u2B07 Download / Install Android App</button>'}
+          <a class="cv-util-pill" href="saved.html?tab=offline" style="justify-content:center;width:100%">\u{1F4E5} Open Offline Downloaded Videos</a>
           <div class="cv-me-install-step">
             <b>Android / Chrome</b>
-            <p>Tap <b>Install App</b> or Chrome menu (⋮) → <b>Install app</b> / <b>Add to Home screen</b>. Updates automatically whenever the website updates.</p>
+            <p>Tap <b>Install App</b> or Chrome menu (\u22EE) \u2192 <b>Install app</b> / <b>Add to Home screen</b>. Updates automatically whenever the website updates.</p>
           </div>
           <div class="cv-me-install-step">
             <b>iPhone / iPad Safari</b>
-            <p>Tap Share icon → scroll down → <b>Add to Home Screen</b>.</p>
+            <p>Tap Share icon \u2192 scroll down \u2192 <b>Add to Home Screen</b>.</p>
           </div>
         </div>
-      `;
-      $("#cvMeOpenAppInstaller")?.addEventListener("click", () => {
-        const meModal = $("#cvMePanel");
-        if (meModal) meModal.hidden = true;
-        openAppDownloadModal();
-      });
-      Promise.allSettled([
-        fetch("/api/app-download-config").then(r => r.json()),
-        fetch("/api/movie-api/status").then(r => r.json())
-      ])
-        .then(([cfgRes, statusRes]) => {
-          const box = $("#cvUpdateStatusBox");
-          if (!box) return;
-          const cfg = cfgRes.status === "fulfilled" ? cfgRes.value : {};
-          const d = statusRes.status === "fulfilled" ? statusRes.value : {};
-          const rawDl = String(cfg?.apkUrl || "").trim();
-          const safeDl = /^(?:https?:\/\/|\/(?!\/))/i.test(rawDl) ? rawDl : "";
-          const dlFileName = String(cfg?.apkFileName || "MovieStreamBD.apk").trim() || "MovieStreamBD.apk";
-          const sizeMb = cfg?.apkSizeBytes > 0 ? `${(cfg.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : "";
-          const buildMeta = [sizeMb, cfg?.apkBuildNumber].filter(Boolean).join(" · ");
-          const cpActive = d?.cinepulseConfigured ? "CinePulse Active" : "Live Network";
-          box.innerHTML = `<b>MovieStream BD · ${standalone ? "App Installed ✓" : "Up to date ✓"}</b>
-            <p>${esc(cpActive)} · Auto-syncs live with website &amp; supports offline video playback.</p>
-            ${safeDl ? `<p style="margin-top:8px"><a class="cv-util-pill" href="${esc(safeDl)}" download="${esc(dlFileName)}" rel="noopener">⬇ Download Android APK${buildMeta ? ` (${esc(buildMeta)})` : ""} ›</a></p>` : ""}`;
-        })
-        .catch(() => {});
-      return;
-    }
-
-    // Default Hub (Matches Screenshot 3 cleanly with MovieStream BD branding)
-    const historySvg = `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>`;
-    const bookmarkSvg = `<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" opacity="0.9"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>`;
-    const bellSvg = `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>`;
-    const tvSvg = `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="14" rx="2"/><polyline points="17 2 12 6 7 2"/><polygon points="10 10 16 13 10 16 10 10" fill="currentColor"/></svg>`;
-    const gearSvg = `<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" opacity="0.9"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>`;
-    const shieldSvg = `<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" opacity="0.9"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/></svg>`;
-    const updateSvg = `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 8v7"/><path d="m9 12 3 3 3-3"/></svg>`;
-    const shareSvg = `<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" opacity="0.9"><path d="M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z"/></svg>`;
-
-    content.innerHTML = `
+      `,l("#cvMeOpenAppInstaller")?.addEventListener("click",()=>{const d=l("#cvMePanel");d&&(d.hidden=!0),W()}),Promise.allSettled([fetch("/api/app-download-config").then(d=>d.json()),fetch("/api/movie-api/status").then(d=>d.json())]).then(([d,h])=>{const A=l("#cvUpdateStatusBox");if(!A)return;const O=d.status==="fulfilled"?d.value:{},Ae=h.status==="fulfilled"?h.value:{},ce=String(O?.apkUrl||"").trim(),de=/^(?:https?:\/\/|\/(?!\/))/i.test(ce)?ce:"",$e=String(O?.apkFileName||"MovieStreamBD.apk").trim()||"MovieStreamBD.apk",pe=[O?.apkSizeBytes>0?`${(O.apkSizeBytes/(1024*1024)).toFixed(1)} MB`:"",O?.apkBuildNumber].filter(Boolean).join(" \xB7 "),Ce=Ae?.cinepulseConfigured?"CinePulse Active":"Live Network";A.innerHTML=`<b>MovieStream BD \xB7 ${a?"App Installed \u2713":"Up to date \u2713"}</b>
+            <p>${i(Ce)} \xB7 Auto-syncs live with website &amp; supports offline video playback.</p>
+            ${de?`<p style="margin-top:8px"><a class="cv-util-pill" href="${i(de)}" download="${i($e)}" rel="noopener">\u2B07 Download Android APK${pe?` (${i(pe)})`:""} \u203A</a></p>`:""}`}).catch(()=>{});return}const v='<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>',y='<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" opacity="0.9"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>',u='<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',k='<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="14" rx="2"/><polyline points="17 2 12 6 7 2"/><polygon points="10 10 16 13 10 16 10 10" fill="currentColor"/></svg>',$='<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" opacity="0.9"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>',Y='<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" opacity="0.9"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/></svg>',G='<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 8v7"/><path d="m9 12 3 3 3-3"/></svg>',Me='<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" opacity="0.9"><path d="M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z"/></svg>';e.innerHTML=`
       <div class="cv-me-hub-card">
         <div class="cv-me-hub-block">
           <button type="button" class="cv-me-hub-row cv-me-hub-head-row" data-me-view="history">
             <span class="cv-me-row-left">
-              ${historySvg}
+              ${v}
               <span>Watch History</span>
             </span>
-            <span class="cv-me-chevron">›</span>
+            <span class="cv-me-chevron">\u203A</span>
           </button>
-          ${renderWatchHistoryCards(history)}
+          ${fe(s)}
         </div>
 
         <a class="cv-me-hub-row" href="saved.html">
           <span class="cv-me-row-left">
-            ${bookmarkSvg}
+            ${y}
             <span>My List</span>
           </span>
-          <span class="cv-me-row-right"><span>${watchlist.length}</span><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span>${t.length}</span><span class="cv-me-chevron">\u203A</span></span>
         </a>
 
         <button type="button" class="cv-me-hub-row" data-me-view="reminders">
           <span class="cv-me-row-left">
-            ${bellSvg}
+            ${u}
             <span>Release Reminders</span>
           </span>
-          <span class="cv-me-row-right"><span>${reminders.length}</span><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span>${o.length}</span><span class="cv-me-chevron">\u203A</span></span>
         </button>
 
         <a class="cv-me-hub-row" href="saved.html?tab=offline">
           <span class="cv-me-row-left">
-            ${tvSvg}
+            ${k}
             <span>Offline Downloads</span>
           </span>
-          <span class="cv-me-row-right"><span class="cv-me-offline-pill">OFFLINE</span><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span class="cv-me-offline-pill">OFFLINE</span><span class="cv-me-chevron">\u203A</span></span>
         </a>
       </div>
 
       <div class="cv-me-hub-card" style="margin-top:12px">
         <button type="button" class="cv-me-hub-row" data-me-view="history">
           <span class="cv-me-row-left">
-            ${historySvg}
+            ${v}
             <span>Watched Titles</span>
           </span>
-          <span class="cv-me-row-right"><span>${history.length}</span><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span>${s.length}</span><span class="cv-me-chevron">\u203A</span></span>
         </button>
       </div>
 
       <div class="cv-me-hub-card" style="margin-top:12px">
         <button type="button" class="cv-me-hub-row" data-me-view="settings">
           <span class="cv-me-row-left">
-            ${gearSvg}
+            ${$}
             <span>Settings</span>
           </span>
-          <span class="cv-me-row-right"><span>${esc(LANG_LABELS[getApiLang()] || "English")}</span><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span>${i(C[te()]||"English")}</span><span class="cv-me-chevron">\u203A</span></span>
         </button>
 
         <div class="cv-me-hub-row cv-me-switch-row">
@@ -747,51 +235,41 @@
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
             <span style="display:flex;flex-direction:column;gap:2px">
               <span>Data Saver Playback</span>
-              <small style="font-size:11.5px;font-weight:500;color:#94a3b8">${isDataSaver ? "Active · Limits bitrate & background data" : "Off · High Quality HD playback"}</small>
+              <small style="font-size:11.5px;font-weight:500;color:#94a3b8">${n?"Active \xB7 Limits bitrate & background data":"Off \xB7 High Quality HD playback"}</small>
             </span>
           </span>
-          <button type="button" id="cvDataSaverSwitch" class="cv-ios-switch ${isDataSaver ? "is-on" : ""}" role="switch" aria-checked="${isDataSaver ? "true" : "false"}" aria-label="Toggle Data Saver Playback">
+          <button type="button" id="cvDataSaverSwitch" class="cv-ios-switch ${n?"is-on":""}" role="switch" aria-checked="${n?"true":"false"}" aria-label="Toggle Data Saver Playback">
             <span class="cv-ios-switch-thumb"></span>
           </button>
         </div>
 
         <div class="cv-me-hub-row cv-me-switch-row">
           <span class="cv-me-row-left">
-            ${shieldSvg}
+            ${Y}
             <span>Family-Safe Mode</span>
           </span>
-          <button type="button" id="cvFamilySafeSwitch" class="cv-ios-switch ${safeEnabled ? "is-on" : ""}" role="switch" aria-checked="${safeEnabled ? "true" : "false"}" aria-label="Toggle Family-Safe Mode">
+          <button type="button" id="cvFamilySafeSwitch" class="cv-ios-switch ${c?"is-on":""}" role="switch" aria-checked="${c?"true":"false"}" aria-label="Toggle Family-Safe Mode">
             <span class="cv-ios-switch-thumb"></span>
           </button>
         </div>
 
         <button type="button" class="cv-me-hub-row" data-me-view="install">
           <span class="cv-me-row-left">
-            ${updateSvg}
+            ${G}
             <span>Android App &amp; Updates</span>
           </span>
-          <span class="cv-me-row-right"><span>${isRunningStandalone() ? "Installed" : "Get App"}</span><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span>${x()?"Installed":"Get App"}</span><span class="cv-me-chevron">\u203A</span></span>
         </button>
 
         <button type="button" id="cvMeShareAppBtn" class="cv-me-hub-row">
           <span class="cv-me-row-left">
-            ${shareSvg}
+            ${Me}
             <span>Share MovieStream BD</span>
           </span>
-          <span class="cv-me-row-right"><span class="cv-me-chevron">›</span></span>
+          <span class="cv-me-row-right"><span class="cv-me-chevron">\u203A</span></span>
         </button>
       </div>
-    `;
-  }
-
-  function showMe() {
-    let modal = $("#cvMePanel");
-    if (!modal) {
-      modal = document.createElement("div");
-      modal.id = "cvMePanel";
-      modal.className = "cv-me-panel";
-      modal.hidden = true;
-      modal.innerHTML = `
+    `}function ie(){let e=l("#cvMePanel");e||(e=document.createElement("div"),e.id="cvMePanel",e.className="cv-me-panel",e.hidden=!0,e.innerHTML=`
         <div class="cv-me-card cv-me-hub-shell" role="dialog" aria-modal="true" aria-label="MovieStream BD Profile & Settings">
           <div class="cv-me-brand-head">
             <div class="cv-me-brand-left">
@@ -811,499 +289,85 @@
               <button type="button" class="cv-me-head-icon-btn" data-me-view="settings" aria-label="Settings" title="Settings">
                 <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
               </button>
-              <button type="button" class="cv-me-close" aria-label="Close">×</button>
+              <button type="button" class="cv-me-close" aria-label="Close">\xD7</button>
             </div>
           </div>
           <div id="cvMeContent"></div>
         </div>
-      `;
-      document.body.appendChild(modal);
-
-      modal.addEventListener("click", async e => {
-        if (e.target === modal || e.target.closest(".cv-me-close")) {
-          modal.hidden = true;
-          return;
-        }
-        const safeBtn = e.target.closest("#cvFamilySafeSwitch");
-        if (safeBtn) {
-          const next = setFamilySafe(!getFamilySafe());
-          renderMeContent();
-          showToast(next ? "Family-Safe Mode ON (18+ hidden)" : "Family-Safe Mode OFF (Unrestricted search)");
-          return;
-        }
-        const saverSwitch = e.target.closest("#cvDataSaverSwitch");
-        if (saverSwitch) {
-          const next = setPlaybackMode(getPlaybackMode() === "data-saver" ? "high-quality" : "data-saver");
-          renderMeContent();
-          showToast(next === "data-saver" ? "Data Saver ON (≤480p & low background buffer)" : "High Quality Playback ON (Max HD)");
-          return;
-        }
-        const modePick = e.target.closest("[data-set-playback-mode]");
-        if (modePick) {
-          const next = setPlaybackMode(modePick.dataset.setPlaybackMode);
-          renderMeContent();
-          showToast(next === "data-saver" ? "Data Saver ON (≤480p & low background buffer)" : "High Quality Playback ON (Max HD)");
-          return;
-        }
-        if (e.target.closest("#cvMeShareAppBtn")) {
-          await shareApp();
-          return;
-        }
-        const viewBtn = e.target.closest("[data-me-view]");
-        if (viewBtn) {
-          meViewMode = viewBtn.dataset.meView || "hub";
-          renderMeContent();
-          return;
-        }
-        const delSearch = e.target.closest("[data-me-del-search]");
-        if (delSearch) {
-          const q = delSearch.dataset.meDelSearch || "";
-          if (window.CineVerseSearch?.removeHistory) {
-            window.CineVerseSearch.removeHistory(q);
-          } else {
-            const next = loadSearchHistory().filter(x => x.q.toLowerCase() !== q.toLowerCase());
-            try { localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(next)); } catch {}
-          }
-          renderMeContent();
-          return;
-        }
-        if (e.target.closest("#cvClearSearchHistoryBtn")) {
-          if (window.CineVerseSearch?.clearHistory) {
-            window.CineVerseSearch.clearHistory();
-          } else {
-            try { localStorage.removeItem(SEARCH_HISTORY_KEY); } catch {}
-          }
-          renderMeContent();
-          return;
-        }
-        if (e.target.closest("#cvClearRemindersBtn")) {
-          try { localStorage.removeItem(REMINDERS_KEY); } catch {}
-          renderMeContent();
-          return;
-        }
-        if (e.target.closest("#cvClearHistoryBtn")) {
-          try {
-            localStorage.removeItem(HISTORY_KEY);
-          } catch {}
-          renderMeContent();
-          return;
-        }
-        const spToggle = e.target.closest("[data-sp-toggle]");
-        if (spToggle) {
-          const key = spToggle.dataset.spToggle;
-          const cur = loadScrollProgressConfig();
-          saveScrollProgressConfig({ [key]: !cur[key] });
-          renderMeContent();
-          return;
-        }
-        const spTheme = e.target.closest("[data-sp-theme]");
-        if (spTheme) {
-          saveScrollProgressConfig({ theme: spTheme.dataset.spTheme || "crimson" });
-          renderMeContent();
-          return;
-        }
-        const spHeight = e.target.closest("[data-sp-height]");
-        if (spHeight) {
-          saveScrollProgressConfig({ height: Number(spHeight.dataset.spHeight) || 3 });
-          renderMeContent();
-          return;
-        }
-        if (e.target.closest("#cvSpResetBtn")) {
-          resetScrollProgressConfig();
-          renderMeContent();
-          return;
-        }
-        if (e.target.closest("#cvTriggerPwaInstall") && deferredPrompt) {
-          deferredPrompt.prompt();
-          try {
-            await deferredPrompt.userChoice;
-          } catch {}
-          deferredPrompt = null;
-          renderMeContent();
-        }
-      });
-
-      modal.addEventListener("change", e => {
-        if (e.target?.id === "cvMeLangSelect") {
-          const next = setApiLang(e.target.value);
-          showToast(`Content language: ${LANG_LABELS[next] || next.toUpperCase()}`);
-          renderMeContent();
-        }
-      });
-
-      modal.addEventListener("input", e => {
-        if (e.target?.id === "cvSpCustomColor") {
-          saveScrollProgressConfig({ theme: "custom", customColor: e.target.value });
-          const previewFill = modal.querySelector(".cv-sp-preview-fill");
-          const previewHead = modal.querySelector(".cv-sp-preview-head span:last-child");
-          const cfg = loadScrollProgressConfig();
-          const t = resolveScrollTheme(cfg);
-          if (previewFill) {
-            previewFill.style.background = t.bg;
-            previewFill.style.boxShadow = cfg.glow ? t.glow : "none";
-          }
-          if (previewHead) previewHead.textContent = cfg.enabled ? `${t.label} · ${cfg.height}px` : "Hidden";
-        }
-      });
-    }
-    meViewMode = "hub";
-    modal.hidden = false;
-    renderMeContent();
-  }
-
-  const FB_PAGE_URL = "https://www.facebook.com/moviestreamBd";
-  const FB_SESSION_ENTERED_KEY = "cv_fb_entered_session_v3";
-
-  function closeFacebookFollowPopup() {
-    const popup = $("#cvFbFollowModal");
-    if (!popup || popup.hidden) return;
-    popup.hidden = true;
-  }
-
-  function showFacebookFollowPopup() {
-    let popup = $("#cvFbFollowModal");
-    if (!popup) {
-      popup = document.createElement("div");
-      popup.id = "cvFbFollowModal";
-      popup.className = "cv-fb-backdrop";
-      popup.hidden = true;
-      popup.innerHTML = `
+      `,document.body.appendChild(e),e.addEventListener("click",async t=>{if(t.target===e||t.target.closest(".cv-me-close")){e.hidden=!0;return}if(t.target.closest("#cvFamilySafeSwitch")){const u=ae(!U());p(),f(u?"Family-Safe Mode ON (18+ hidden)":"Family-Safe Mode OFF (Unrestricted search)");return}if(t.target.closest("#cvDataSaverSwitch")){const u=q(z()==="data-saver"?"high-quality":"data-saver");p(),f(u==="data-saver"?"Data Saver ON (\u2264480p & low background buffer)":"High Quality Playback ON (Max HD)");return}const o=t.target.closest("[data-set-playback-mode]");if(o){const u=q(o.dataset.setPlaybackMode);p(),f(u==="data-saver"?"Data Saver ON (\u2264480p & low background buffer)":"High Quality Playback ON (Max HD)");return}if(t.target.closest("#cvMeShareAppBtn")){await we();return}const c=t.target.closest("[data-me-view]");if(c){S=c.dataset.meView||"hub",p();return}const g=t.target.closest("[data-me-del-search]");if(g){const u=g.dataset.meDelSearch||"";if(window.CineVerseSearch?.removeHistory)window.CineVerseSearch.removeHistory(u);else{const k=oe().filter($=>$.q.toLowerCase()!==u.toLowerCase());try{localStorage.setItem(N,JSON.stringify(k))}catch{}}p();return}if(t.target.closest("#cvClearSearchHistoryBtn")){if(window.CineVerseSearch?.clearHistory)window.CineVerseSearch.clearHistory();else try{localStorage.removeItem(N)}catch{}p();return}if(t.target.closest("#cvClearRemindersBtn")){try{localStorage.removeItem(J)}catch{}p();return}if(t.target.closest("#cvClearHistoryBtn")){try{localStorage.removeItem(Q)}catch{}p();return}const n=t.target.closest("[data-sp-toggle]");if(n){const u=n.dataset.spToggle,k=M();B({[u]:!k[u]}),p();return}const v=t.target.closest("[data-sp-theme]");if(v){B({theme:v.dataset.spTheme||"crimson"}),p();return}const y=t.target.closest("[data-sp-height]");if(y){B({height:Number(y.dataset.spHeight)||3}),p();return}if(t.target.closest("#cvSpResetBtn")){se(),p();return}if(t.target.closest("#cvTriggerPwaInstall")&&b){b.prompt();try{await b.userChoice}catch{}b=null,p()}}),e.addEventListener("change",t=>{if(t.target?.id==="cvMeLangSelect"){const s=he(t.target.value);f(`Content language: ${C[s]||s.toUpperCase()}`),p()}}),e.addEventListener("input",t=>{if(t.target?.id==="cvSpCustomColor"){B({theme:"custom",customColor:t.target.value});const s=e.querySelector(".cv-sp-preview-fill"),r=e.querySelector(".cv-sp-preview-head span:last-child"),o=M(),c=I(o);s&&(s.style.background=c.bg,s.style.boxShadow=o.glow?c.glow:"none"),r&&(r.textContent=o.enabled?`${c.label} \xB7 ${o.height}px`:"Hidden")}})),S="hub",e.hidden=!1,p()}const V="https://www.facebook.com/moviestreamBd",j="cv_fb_entered_session_v3";function _(){const e=l("#cvFbFollowModal");!e||e.hidden||(e.hidden=!0)}function le(){let e=l("#cvFbFollowModal");e||(e=document.createElement("div"),e.id="cvFbFollowModal",e.className="cv-fb-backdrop",e.hidden=!0,e.innerHTML=`
         <div class="cv-fb-card" role="dialog" aria-modal="true" aria-labelledby="cvFbTitle">
-          <button type="button" class="cv-fb-close" aria-label="Close popup">×</button>
+          <button type="button" class="cv-fb-close" aria-label="Close popup">\xD7</button>
           <div class="cv-fb-icon-wrap" aria-hidden="true">
             <svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor">
               <path d="M14 13.5h2.5l1-4H14v-2c0-1.03 0-2 2-2h1.5V2.14c-.326-.043-1.557-.14-2.857-.14C11.928 2 10 3.657 10 6.7v2.8H7v4h3V22h4v-8.5z"/>
             </svg>
           </div>
-          <div class="cv-fb-badge">MovieStream BD · Facebook</div>
-          <h2 id="cvFbTitle" class="cv-fb-title">নিয়মিত আপডেট পেতে ফলো করুন</h2>
-          <a class="cv-fb-link-box" href="${FB_PAGE_URL}" target="_blank" rel="noopener noreferrer" data-fb-follow-link>
+          <div class="cv-fb-badge">MovieStream BD \xB7 Facebook</div>
+          <h2 id="cvFbTitle" class="cv-fb-title">\u09A8\u09BF\u09DF\u09AE\u09BF\u09A4 \u0986\u09AA\u09A1\u09C7\u099F \u09AA\u09C7\u09A4\u09C7 \u09AB\u09B2\u09CB \u0995\u09B0\u09C1\u09A8</h2>
+          <a class="cv-fb-link-box" href="${V}" target="_blank" rel="noopener noreferrer" data-fb-follow-link>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="#60a5fa" aria-hidden="true"><path d="M14 13.5h2.5l1-4H14v-2c0-1.03 0-2 2-2h1.5V2.14c-.326-.043-1.557-.14-2.857-.14C11.928 2 10 3.657 10 6.7v2.8H7v4h3V22h4v-8.5z"/></svg>
-            <span>${FB_PAGE_URL}</span>
+            <span>${V}</span>
           </a>
           <div class="cv-fb-actions">
-            <a class="cv-fb-follow-btn" href="${FB_PAGE_URL}" target="_blank" rel="noopener noreferrer" data-fb-follow-link>
+            <a class="cv-fb-follow-btn" href="${V}" target="_blank" rel="noopener noreferrer" data-fb-follow-link>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M14 13.5h2.5l1-4H14v-2c0-1.03 0-2 2-2h1.5V2.14c-.326-.043-1.557-.14-2.857-.14C11.928 2 10 3.657 10 6.7v2.8H7v4h3V22h4v-8.5z"/></svg>
               <span>FOLLOW NOW</span>
             </a>
             <button type="button" class="cv-fb-later-btn">Maybe Later</button>
           </div>
         </div>
-      `;
-      document.body.appendChild(popup);
-
-      popup.addEventListener("click", e => {
-        if (e.target === popup || e.target.closest(".cv-fb-close") || e.target.closest(".cv-fb-later-btn")) {
-          closeFacebookFollowPopup();
-          return;
-        }
-        if (e.target.closest("[data-fb-follow-link]")) {
-          closeFacebookFollowPopup();
-          showToast("Thanks for following MovieStream BD!");
-        }
-      });
-    }
-    popup.hidden = false;
-  }
-
-  function maybeShowFacebookEntryPopup() {
-    const pathName = String(window.location.pathname || "/").toLowerCase();
-    if (/\/(?:admin|community-admin|upload)\.html$/i.test(pathName)) return;
-
-    const isMovieFlowPage = /\/(?:watch|download)\.html$/i.test(pathName);
-    if (isMovieFlowPage) {
-      // Entering a movie must never show the popup, and exiting back out of it must not trigger it either.
-      try { sessionStorage.setItem(FB_SESSION_ENTERED_KEY, "1"); } catch {}
-      return;
-    }
-
-    let navType = "";
-    try {
-      navType = performance.getEntriesByType?.("navigation")?.[0]?.type || "";
-    } catch {}
-    const isInternalNav = Boolean(document.referrer && document.referrer.startsWith(window.location.origin));
-    let alreadyEnteredSession = false;
-    try {
-      alreadyEnteredSession = sessionStorage.getItem(FB_SESSION_ENTERED_KEY) === "1";
-    } catch {}
-
-    // Show ONLY when freshly entering the website OR reloading the page.
-    // Never show on back_forward (exiting a movie) or internal navigation between pages.
-    if (navType !== "reload") {
-      if (navType === "back_forward" || isInternalNav || alreadyEnteredSession) {
-        return;
-      }
-    }
-
-    try { sessionStorage.setItem(FB_SESSION_ENTERED_KEY, "1"); } catch {}
-
-    setTimeout(() => {
-      const meOpen = $("#cvMePanel") && !$("#cvMePanel").hidden;
-      const searchOpen = $("#cvSearchOverlay") && !$("#cvSearchOverlay").hidden;
-      const appOpen = $("#cvAppInstallModal") && !$("#cvAppInstallModal").hidden;
-      if (meOpen || searchOpen || appOpen) return;
-      showFacebookFollowPopup();
-    }, 650);
-  }
-
-  function closeAppDownloadModal() {
-    const modal = $("#cvAppInstallModal");
-    if (!modal) return;
-    modal.hidden = true;
-  }
-
-  async function triggerOneTapInstall(btnEl) {
-    if (!deferredPrompt) return false;
-    if (btnEl) {
-      btnEl.disabled = true;
-    }
-    try {
-      await deferredPrompt.prompt();
-      const choice = await deferredPrompt.userChoice.catch(() => ({ outcome: "dismissed" }));
-      if (choice?.outcome === "accepted") {
-        deferredPrompt = null;
-        syncAppInstallButtons();
-        closeAppDownloadModal();
-        showToast("Installing MovieStream BD Android App…");
-        return true;
-      }
-    } catch {}
-    if (btnEl) {
-      btnEl.disabled = false;
-    }
-    return false;
-  }
-
-  function openAppDownloadModal() {
-    let modal = $("#cvAppInstallModal");
-    const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent || "");
-    const isInAppWebView = /\b(?:fban|fbav|fb_iab|instagram|line|wv)\b/i.test(navigator.userAgent || "");
-    const isInIframe = (() => {
-      try {
-        return window.self !== window.top;
-      } catch {
-        return true;
-      }
-    })();
-    const standalone = isRunningStandalone();
-
-    if (!modal) {
-      modal = document.createElement("div");
-      modal.id = "cvAppInstallModal";
-      modal.className = "cv-app-modal-backdrop";
-      modal.hidden = true;
-      modal.innerHTML = `
+      `,document.body.appendChild(e),e.addEventListener("click",t=>{if(t.target===e||t.target.closest(".cv-fb-close")||t.target.closest(".cv-fb-later-btn")){_();return}t.target.closest("[data-fb-follow-link]")&&(_(),f("Thanks for following MovieStream BD!"))})),e.hidden=!1}function ye(){const e=String(window.location.pathname||"/").toLowerCase();if(/\/(?:admin|community-admin|upload)\.html$/i.test(e))return;if(/\/(?:watch|download)\.html$/i.test(e)){try{sessionStorage.setItem(j,"1")}catch{}return}let s="";try{s=performance.getEntriesByType?.("navigation")?.[0]?.type||""}catch{}const r=!!(document.referrer&&document.referrer.startsWith(window.location.origin));let o=!1;try{o=sessionStorage.getItem(j)==="1"}catch{}if(!(s!=="reload"&&(s==="back_forward"||r||o))){try{sessionStorage.setItem(j,"1")}catch{}setTimeout(()=>{const c=l("#cvMePanel")&&!l("#cvMePanel").hidden,g=l("#cvSearchOverlay")&&!l("#cvSearchOverlay").hidden,n=l("#cvAppInstallModal")&&!l("#cvAppInstallModal").hidden;c||g||n||le()},650)}}function F(){const e=l("#cvAppInstallModal");e&&(e.hidden=!0)}async function Se(e){if(!b)return!1;e&&(e.disabled=!0);try{if(await b.prompt(),(await b.userChoice.catch(()=>({outcome:"dismissed"})))?.outcome==="accepted")return b=null,T(),F(),f("Installing MovieStream BD Android App\u2026"),!0}catch{}return e&&(e.disabled=!1),!1}function W(){let e=l("#cvAppInstallModal");const t=/iphone|ipad|ipod/i.test(navigator.userAgent||""),s=/\b(?:fban|fbav|fb_iab|instagram|line|wv)\b/i.test(navigator.userAgent||""),r=(()=>{try{return window.self!==window.top}catch{return!0}})(),o=x();e||(e=document.createElement("div"),e.id="cvAppInstallModal",e.className="cv-app-modal-backdrop",e.hidden=!0,e.innerHTML=`
         <div class="cv-app-modal-card" role="dialog" aria-modal="true" aria-labelledby="cvAppModalTitle">
-          <button type="button" class="cv-app-modal-close" aria-label="Close">×</button>
+          <button type="button" class="cv-app-modal-close" aria-label="Close">\xD7</button>
           <div class="cv-app-modal-head">
             <img class="cv-app-modal-icon" src="/images/pwa-192x192.png" alt="MovieStream BD App">
             <div>
               <span class="cv-app-modal-badge">Official Android &amp; Mobile App</span>
               <h2 id="cvAppModalTitle" class="cv-app-modal-title">MovieStream BD App</h2>
-              <p class="cv-app-modal-sub">ওয়েবসাইটের সাথে লাইভ আপডেট · অফলাইন ভিডিও প্লেয়ার</p>
+              <p class="cv-app-modal-sub">\u0993\u09DF\u09C7\u09AC\u09B8\u09BE\u0987\u099F\u09C7\u09B0 \u09B8\u09BE\u09A5\u09C7 \u09B2\u09BE\u0987\u09AD \u0986\u09AA\u09A1\u09C7\u099F \xB7 \u0985\u09AB\u09B2\u09BE\u0987\u09A8 \u09AD\u09BF\u09A1\u09BF\u0993 \u09AA\u09CD\u09B2\u09C7\u09DF\u09BE\u09B0</p>
             </div>
           </div>
 
           <div class="cv-app-modal-features">
-            <div class="cv-app-feat"><b>🔄 Live Auto-Update</b><span>ওয়েবসাইট আপডেট হলে অ্যাপও সাথে সাথে আপডেট হবে</span></div>
-            <div class="cv-app-feat"><b>📥 Offline Video</b><span>সেভ করা মুভি ও সিরিজ ইন্টারনেট ছাড়াই চলবে</span></div>
-            <div class="cv-app-feat"><b>⚡ Full-Screen App</b><span>ব্রাউজার বার ছাড়াই ফাস্ট অ্যান্ড্রয়েড অ্যাপ অভিজ্ঞতা</span></div>
+            <div class="cv-app-feat"><b>\u{1F504} Live Auto-Update</b><span>\u0993\u09DF\u09C7\u09AC\u09B8\u09BE\u0987\u099F \u0986\u09AA\u09A1\u09C7\u099F \u09B9\u09B2\u09C7 \u0985\u09CD\u09AF\u09BE\u09AA\u0993 \u09B8\u09BE\u09A5\u09C7 \u09B8\u09BE\u09A5\u09C7 \u0986\u09AA\u09A1\u09C7\u099F \u09B9\u09AC\u09C7</span></div>
+            <div class="cv-app-feat"><b>\u{1F4E5} Offline Video</b><span>\u09B8\u09C7\u09AD \u0995\u09B0\u09BE \u09AE\u09C1\u09AD\u09BF \u0993 \u09B8\u09BF\u09B0\u09BF\u099C \u0987\u09A8\u09CD\u099F\u09BE\u09B0\u09A8\u09C7\u099F \u099B\u09BE\u09DC\u09BE\u0987 \u099A\u09B2\u09AC\u09C7</span></div>
+            <div class="cv-app-feat"><b>\u26A1 Full-Screen App</b><span>\u09AC\u09CD\u09B0\u09BE\u0989\u099C\u09BE\u09B0 \u09AC\u09BE\u09B0 \u099B\u09BE\u09DC\u09BE\u0987 \u09AB\u09BE\u09B8\u09CD\u099F \u0985\u09CD\u09AF\u09BE\u09A8\u09CD\u09A1\u09CD\u09B0\u09DF\u09C7\u09A1 \u0985\u09CD\u09AF\u09BE\u09AA \u0985\u09AD\u09BF\u099C\u09CD\u099E\u09A4\u09BE</span></div>
           </div>
 
           <div id="cvAppModalActions" class="cv-app-modal-actions"></div>
           <div id="cvAppModalGuide" class="cv-app-modal-guide"></div>
 
           <div class="cv-app-modal-foot">
-            <a class="cv-app-modal-offline-link" href="saved.html?tab=offline">📥 Offline Downloads দেখুন ›</a>
+            <a class="cv-app-modal-offline-link" href="saved.html?tab=offline">\u{1F4E5} Offline Downloads \u09A6\u09C7\u0996\u09C1\u09A8 \u203A</a>
           </div>
         </div>
-      `;
-      document.body.appendChild(modal);
-
-      modal.addEventListener("click", async e => {
-        if (e.target === modal || e.target.closest(".cv-app-modal-close")) {
-          closeAppDownloadModal();
-          return;
-        }
-        const installBtn = e.target.closest("#cvAppModalInstallBtn");
-        if (installBtn) {
-          const ok = await triggerOneTapInstall(installBtn);
-          if (!ok && !deferredPrompt) {
-            showToast("Chrome মেনু (⋮) → Install app / Add to Home screen চাপুন");
-          }
-          return;
-        }
-        if (e.target.closest("#cvAppCopyUrlBtn")) {
-          try {
-            await navigator.clipboard.writeText(location.origin);
-            showToast("Website link copied! Open in Chrome to install.");
-          } catch {
-            showToast(location.origin);
-          }
-        }
-      });
-    }
-
-    const actionsEl = $("#cvAppModalActions");
-    const guideEl = $("#cvAppModalGuide");
-    if (actionsEl) {
-      if (standalone) {
-        actionsEl.innerHTML = `<div class="cv-app-installed-pill">✓ MovieStream BD App ইতিমধ্যে ইনস্টল করা আছে (Live Sync Active)</div>`;
-      } else if (isIOS) {
-        actionsEl.innerHTML = `
-          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta" ${deferredPrompt ? "" : "hidden"}>
-            <span>⬇ Add Web App to Home Screen</span>
+      `,document.body.appendChild(e),e.addEventListener("click",async n=>{if(n.target===e||n.target.closest(".cv-app-modal-close")){F();return}const v=n.target.closest("#cvAppModalInstallBtn");if(v){!await Se(v)&&!b&&f("Chrome \u09AE\u09C7\u09A8\u09C1 (\u22EE) \u2192 Install app / Add to Home screen \u099A\u09BE\u09AA\u09C1\u09A8");return}if(n.target.closest("#cvAppCopyUrlBtn"))try{await navigator.clipboard.writeText(location.origin),f("Website link copied! Open in Chrome to install.")}catch{f(location.origin)}}));const c=l("#cvAppModalActions"),g=l("#cvAppModalGuide");if(c&&(o?c.innerHTML='<div class="cv-app-installed-pill">\u2713 MovieStream BD App \u0987\u09A4\u09BF\u09AE\u09A7\u09CD\u09AF\u09C7 \u0987\u09A8\u09B8\u09CD\u099F\u09B2 \u0995\u09B0\u09BE \u0986\u099B\u09C7 (Live Sync Active)</div>':t?c.innerHTML=`
+          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta" ${b?"":"hidden"}>
+            <span>\u2B07 Add Web App to Home Screen</span>
           </button>
           <div id="cvAppApkSlot"></div>
-        `;
-      } else if (isInIframe) {
-        actionsEl.innerHTML = `
+        `:r?c.innerHTML=`
           <div id="cvAppApkSlot"></div>
-          <a class="cv-app-copy-btn" href="${esc(location.href)}" target="_blank" rel="noopener noreferrer" style="text-align:center;text-decoration:none">
-            <span>↗ Open Website in Browser</span>
+          <a class="cv-app-copy-btn" href="${i(location.href)}" target="_blank" rel="noopener noreferrer" style="text-align:center;text-decoration:none">
+            <span>\u2197 Open Website in Browser</span>
           </a>
-        `;
-      } else {
-        actionsEl.innerHTML = `
+        `:c.innerHTML=`
           <div id="cvAppApkSlot"></div>
-          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta" ${deferredPrompt ? "" : "hidden"}>
-            <span>📲 Install Web Shortcut (PWA)</span>
+          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta" ${b?"":"hidden"}>
+            <span>\u{1F4F2} Install Web Shortcut (PWA)</span>
           </button>
-        `;
-      }
-    }
-
-    if (guideEl) {
-      if (standalone) {
-        guideEl.innerHTML = `<p>আপনি সরাসরি অফিশিয়াল অ্যাপ থেকে ব্যবহার করছেন। ওয়েবসাইটে নতুন কিছু এলে অ্যাপে সাথে সাথে আপডেট পাবেন এবং Offline tab-এ সেভ করা ভিডিও ইন্টারনেট ছাড়াই চালাতে পারবেন।</p>`;
-      } else if (isIOS) {
-        guideEl.innerHTML = `
-          <b>iPhone / iPad Safari-তে ইনস্টল করতে:</b>
-          <p>১. নিচের <b>Share</b> আইকনে চাপুন।<br>২. <b>Add to Home Screen</b> সিলেক্ট করে <b>Add</b> চাপুন।</p>
-        `;
-      } else if (isInAppWebView) {
-        guideEl.innerHTML = `
-          <b>Android APK ইনস্টল করার নিয়ম:</b>
-          <p>১. উপরের <b>Download Android APK</b> বাটনে চাপ দিন (ডাউনলোড না হলে ডান কোণার <b>⋮</b> মেনু থেকে <b>Open in Chrome</b> চাপুন)।<br>২. ডাউনলোড শেষে ফাইলটিতে ট্যাপ করে <b>Install</b> করুন।</p>
-          <button type="button" id="cvAppCopyUrlBtn" class="cv-app-copy-btn">📋 Copy Website Link</button>
-        `;
-      } else {
-        guideEl.innerHTML = `
-          <b>Android APK ডাউনলোড ও ইনস্টল করার নিয়ম:</b>
-          <p>১. উপরের <b>Download Android APK</b> বাটনে চাপ দিয়ে <code>MovieStreamBD.apk</code> ফাইলটি ডাউনলোড করুন।<br>২. ডাউনলোড শেষে ফাইলটিতে ট্যাপ করে <b>Install</b> করুন (প্রয়োজনে <i>Install unknown apps</i> allow করুন)।</p>
-        `;
-      }
-    }
-
-    modal.hidden = false;
-
-    if (!standalone && !isIOS) {
-      const slotInit = $("#cvAppApkSlot");
-      if (slotInit) {
-        slotInit.innerHTML = `<a class="cv-app-apk-link" href="/api/download-apk/MovieStreamBD.apk" download="MovieStreamBD.apk" rel="noopener">⬇ Download Android APK (MovieStreamBD.apk)</a>`;
-      }
-      fetch("/api/app-download-config", { cache: "no-store" })
-        .then(r => r.json())
-        .then(cfg => {
-          const slot = $("#cvAppApkSlot");
-          const rawUrl = String(cfg?.apkUrl || "").trim();
-          const apkUrl = /^(?:https?:\/\/|\/(?!\/))/i.test(rawUrl) ? rawUrl : "";
-          if (!slot) return;
-          if (!apkUrl) {
-            slot.innerHTML = `<div class="cv-app-installed-pill" style="background:rgba(244,63,94,.12);border-color:rgba(253,164,175,.3);color:#fda4af">Android APK এখনো আপলোড করা হয়নি — সাইটে .apk বা ANDROID_APK_URL যুক্ত করুন।</div>`;
-            return;
-          }
-          const fileName = String(cfg?.apkFileName || "MovieStreamBD.apk").trim() || "MovieStreamBD.apk";
-          const sizeMb = cfg?.apkSizeBytes > 0 ? `${(cfg.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : "";
-          const metaLabel = [fileName, sizeMb, cfg?.apkBuildNumber ? `Build ${cfg.apkBuildNumber}` : ""].filter(Boolean).join(" · ");
-          slot.innerHTML = `<a class="cv-app-apk-link" href="${esc(apkUrl)}" download="${esc(fileName)}" rel="noopener">⬇ Download Android APK (${esc(metaLabel)})</a>`;
-        })
-        .catch(() => {});
-    }
-  }
-
-  function ensureOfflineBanner() {
-    let banner = $("#cvOfflineBanner");
-    if (!banner && document.body) {
-      banner = document.createElement("div");
-      banner.id = "cvOfflineBanner";
-      banner.className = "cv-offline-banner";
-      banner.hidden = true;
-      banner.setAttribute("role", "status");
-      banner.innerHTML = `
+        `),g&&(o?g.innerHTML="<p>\u0986\u09AA\u09A8\u09BF \u09B8\u09B0\u09BE\u09B8\u09B0\u09BF \u0985\u09AB\u09BF\u09B6\u09BF\u09DF\u09BE\u09B2 \u0985\u09CD\u09AF\u09BE\u09AA \u09A5\u09C7\u0995\u09C7 \u09AC\u09CD\u09AF\u09AC\u09B9\u09BE\u09B0 \u0995\u09B0\u099B\u09C7\u09A8\u0964 \u0993\u09DF\u09C7\u09AC\u09B8\u09BE\u0987\u099F\u09C7 \u09A8\u09A4\u09C1\u09A8 \u0995\u09BF\u099B\u09C1 \u098F\u09B2\u09C7 \u0985\u09CD\u09AF\u09BE\u09AA\u09C7 \u09B8\u09BE\u09A5\u09C7 \u09B8\u09BE\u09A5\u09C7 \u0986\u09AA\u09A1\u09C7\u099F \u09AA\u09BE\u09AC\u09C7\u09A8 \u098F\u09AC\u0982 Offline tab-\u098F \u09B8\u09C7\u09AD \u0995\u09B0\u09BE \u09AD\u09BF\u09A1\u09BF\u0993 \u0987\u09A8\u09CD\u099F\u09BE\u09B0\u09A8\u09C7\u099F \u099B\u09BE\u09DC\u09BE\u0987 \u099A\u09BE\u09B2\u09BE\u09A4\u09C7 \u09AA\u09BE\u09B0\u09AC\u09C7\u09A8\u0964</p>":t?g.innerHTML=`
+          <b>iPhone / iPad Safari-\u09A4\u09C7 \u0987\u09A8\u09B8\u09CD\u099F\u09B2 \u0995\u09B0\u09A4\u09C7:</b>
+          <p>\u09E7. \u09A8\u09BF\u099A\u09C7\u09B0 <b>Share</b> \u0986\u0987\u0995\u09A8\u09C7 \u099A\u09BE\u09AA\u09C1\u09A8\u0964<br>\u09E8. <b>Add to Home Screen</b> \u09B8\u09BF\u09B2\u09C7\u0995\u09CD\u099F \u0995\u09B0\u09C7 <b>Add</b> \u099A\u09BE\u09AA\u09C1\u09A8\u0964</p>
+        `:s?g.innerHTML=`
+          <b>Android APK \u0987\u09A8\u09B8\u09CD\u099F\u09B2 \u0995\u09B0\u09BE\u09B0 \u09A8\u09BF\u09DF\u09AE:</b>
+          <p>\u09E7. \u0989\u09AA\u09B0\u09C7\u09B0 <b>Download Android APK</b> \u09AC\u09BE\u099F\u09A8\u09C7 \u099A\u09BE\u09AA \u09A6\u09BF\u09A8 (\u09A1\u09BE\u0989\u09A8\u09B2\u09CB\u09A1 \u09A8\u09BE \u09B9\u09B2\u09C7 \u09A1\u09BE\u09A8 \u0995\u09CB\u09A3\u09BE\u09B0 <b>\u22EE</b> \u09AE\u09C7\u09A8\u09C1 \u09A5\u09C7\u0995\u09C7 <b>Open in Chrome</b> \u099A\u09BE\u09AA\u09C1\u09A8)\u0964<br>\u09E8. \u09A1\u09BE\u0989\u09A8\u09B2\u09CB\u09A1 \u09B6\u09C7\u09B7\u09C7 \u09AB\u09BE\u0987\u09B2\u099F\u09BF\u09A4\u09C7 \u099F\u09CD\u09AF\u09BE\u09AA \u0995\u09B0\u09C7 <b>Install</b> \u0995\u09B0\u09C1\u09A8\u0964</p>
+          <button type="button" id="cvAppCopyUrlBtn" class="cv-app-copy-btn">\u{1F4CB} Copy Website Link</button>
+        `:g.innerHTML=`
+          <b>Android APK \u09A1\u09BE\u0989\u09A8\u09B2\u09CB\u09A1 \u0993 \u0987\u09A8\u09B8\u09CD\u099F\u09B2 \u0995\u09B0\u09BE\u09B0 \u09A8\u09BF\u09DF\u09AE:</b>
+          <p>\u09E7. \u0989\u09AA\u09B0\u09C7\u09B0 <b>Download Android APK</b> \u09AC\u09BE\u099F\u09A8\u09C7 \u099A\u09BE\u09AA \u09A6\u09BF\u09DF\u09C7 <code>MovieStreamBD.apk</code> \u09AB\u09BE\u0987\u09B2\u099F\u09BF \u09A1\u09BE\u0989\u09A8\u09B2\u09CB\u09A1 \u0995\u09B0\u09C1\u09A8\u0964<br>\u09E8. \u09A1\u09BE\u0989\u09A8\u09B2\u09CB\u09A1 \u09B6\u09C7\u09B7\u09C7 \u09AB\u09BE\u0987\u09B2\u099F\u09BF\u09A4\u09C7 \u099F\u09CD\u09AF\u09BE\u09AA \u0995\u09B0\u09C7 <b>Install</b> \u0995\u09B0\u09C1\u09A8 (\u09AA\u09CD\u09B0\u09DF\u09CB\u099C\u09A8\u09C7 <i>Install unknown apps</i> allow \u0995\u09B0\u09C1\u09A8)\u0964</p>
+        `),e.hidden=!1,!o&&!t){const n=l("#cvAppApkSlot");n&&(n.innerHTML='<a class="cv-app-apk-link" href="/api/download-apk/MovieStreamBD.apk" download="MovieStreamBD.apk" rel="noopener">\u2B07 Download Android APK (MovieStreamBD.apk)</a>'),fetch("/api/app-download-config",{cache:"no-store"}).then(v=>v.json()).then(v=>{const y=l("#cvAppApkSlot"),u=String(v?.apkUrl||"").trim(),k=/^(?:https?:\/\/|\/(?!\/))/i.test(u)?u:"";if(!y)return;if(!k){y.innerHTML='<div class="cv-app-installed-pill" style="background:rgba(244,63,94,.12);border-color:rgba(253,164,175,.3);color:#fda4af">Android APK \u098F\u0996\u09A8\u09CB \u0986\u09AA\u09B2\u09CB\u09A1 \u0995\u09B0\u09BE \u09B9\u09DF\u09A8\u09BF \u2014 \u09B8\u09BE\u0987\u099F\u09C7 .apk \u09AC\u09BE ANDROID_APK_URL \u09AF\u09C1\u0995\u09CD\u09A4 \u0995\u09B0\u09C1\u09A8\u0964</div>';return}const $=String(v?.apkFileName||"MovieStreamBD.apk").trim()||"MovieStreamBD.apk",Y=v?.apkSizeBytes>0?`${(v.apkSizeBytes/(1024*1024)).toFixed(1)} MB`:"",G=[$,Y,v?.apkBuildNumber?`Build ${v.apkBuildNumber}`:""].filter(Boolean).join(" \xB7 ");y.innerHTML=`<a class="cv-app-apk-link" href="${i(k)}" download="${i($)}" rel="noopener">\u2B07 Download Android APK (${i(G)})</a>`}).catch(()=>{})}}function ke(){let e=l("#cvOfflineBanner");return!e&&document.body&&(e=document.createElement("div"),e.id="cvOfflineBanner",e.className="cv-offline-banner",e.hidden=!0,e.setAttribute("role","status"),e.innerHTML=`
         <span class="cv-offline-dot" aria-hidden="true"></span>
-        <span class="cv-offline-text">Offline Mode · ইন্টারনেট নেই</span>
-        <a class="cv-offline-btn" href="saved.html?tab=offline">▶ Offline Videos</a>
-      `;
-      document.body.appendChild(banner);
-    }
-    return banner;
-  }
-
-  function syncOfflineBanner() {
-    const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
-    const banner = ensureOfflineBanner();
-    if (banner) {
-      banner.hidden = !isOffline;
-    }
-  }
-
-  window.CineVerseAccount = {
-    open: showMe,
-    openFacebookPopup: showFacebookFollowPopup,
-    openAppDownloadModal,
-    isStandalone: isRunningStandalone,
-    getFamilySafe,
-    setFamilySafe,
-    getPlaybackMode,
-    setPlaybackMode
-  };
-
-  window.addEventListener("cv:search-history-change", () => {
-    const modal = $("#cvMePanel");
-    if (modal && !modal.hidden) renderMeContent();
-  });
-
-  window.addEventListener("cv:playback-mode-change", () => {
-    const modal = $("#cvMePanel");
-    if (modal && !modal.hidden) renderMeContent();
-  });
-
-  window.addEventListener("online", syncOfflineBanner);
-  window.addEventListener("offline", syncOfflineBanner);
-
-  window.addEventListener("pagehide", () => {
-    closeFacebookFollowPopup();
-  });
-
-  document.addEventListener("keydown", e => {
-    if (e.key === "Escape") {
-      closeFacebookFollowPopup();
-      closeAppDownloadModal();
-    }
-  });
-
-  document.addEventListener("click", e => {
-    if (e.target.closest("#cvMeOpen, [data-open-me]")) {
-      e.preventDefault();
-      showMe();
-      return;
-    }
-    if (e.target.closest("[data-open-app-install], #cvInstallAppBtn")) {
-      e.preventDefault();
-      openAppDownloadModal();
-    }
-  });
-
-  const bootAccountUi = () => {
-    syncAppInstallButtons();
-    syncOfflineBanner();
-    maybeShowFacebookEntryPopup();
-  };
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", bootAccountUi, { once: true });
-  } else {
-    bootAccountUi();
-  }
-})();
+        <span class="cv-offline-text">Offline Mode \xB7 \u0987\u09A8\u09CD\u099F\u09BE\u09B0\u09A8\u09C7\u099F \u09A8\u09C7\u0987</span>
+        <a class="cv-offline-btn" href="saved.html?tab=offline">\u25B6 Offline Videos</a>
+      `,document.body.appendChild(e)),e}function K(){const e=typeof navigator<"u"&&navigator.onLine===!1,t=ke();t&&(t.hidden=!e)}window.CineVerseAccount={open:ie,openFacebookPopup:le,openAppDownloadModal:W,isStandalone:x,getFamilySafe:U,setFamilySafe:ae,getPlaybackMode:z,setPlaybackMode:q},window.addEventListener("cv:search-history-change",()=>{const e=l("#cvMePanel");e&&!e.hidden&&p()}),window.addEventListener("cv:playback-mode-change",()=>{const e=l("#cvMePanel");e&&!e.hidden&&p()}),window.addEventListener("online",K),window.addEventListener("offline",K),window.addEventListener("pagehide",()=>{_()}),document.addEventListener("keydown",e=>{e.key==="Escape"&&(_(),F())}),document.addEventListener("click",e=>{if(e.target.closest("#cvMeOpen, [data-open-me]")){e.preventDefault(),ie();return}e.target.closest("[data-open-app-install], #cvInstallAppBtn")&&(e.preventDefault(),W())});const re=()=>{T(),K(),ye()};document.readyState==="loading"?document.addEventListener("DOMContentLoaded",re,{once:!0}):re()})();

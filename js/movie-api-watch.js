@@ -1,891 +1,64 @@
-(() => {
-  "use strict";
-  const $ = s => document.querySelector(s);
-  const esc = s =>
-    String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const imageValue = value => {
-    if (typeof value === "string") return value;
-    if (Array.isArray(value)) return imageValue(value[0]);
-    if (value && typeof value === "object") return imageValue(value.url || value.src || value.imageUrl || value.image_url || value.original || value.large || value.medium || value.path);
-    return "";
-  };
-  const posterOf = item => imageValue(
-    item?.poster || item?.posterUrl || item?.poster_url || item?.cover || item?.coverUrl ||
-    item?.coverImage || item?.cover_image || item?.previewImage || item?.preview_image ||
-    item?.bannerImage || item?.banner_image || item?.image || item?.imageUrl || item?.image_url ||
-    item?.thumbnail || item?.thumbnailUrl || item?.thumbnail_url || item?.pic || item?.img ||
-    item?.stills?.[0]?.url || item?.rawPoster
-  );
-  const rawPosterOf = item => {
-    const u = imageValue(item?.rawPoster);
-    return /^(?:https?:\/\/|\/\/|\/api\/)/i.test(String(u || "")) ? String(u) : "";
-  };
-  const safeImg = u => (/^(?:https?:\/\/|\/\/|\/api\/)/i.test(String(u || "")) ? String(u) : "");
-  const isWatchUpcoming = detail => {
-    if (!detail || typeof detail !== "object") return false;
-    const bdt = new Date(Date.now() + 6 * 3600 * 1000);
-    const endToday = Date.UTC(bdt.getUTCFullYear(), bdt.getUTCMonth(), bdt.getUTCDate(), 23, 59, 59, 999) - 6 * 3600 * 1000;
-    const currentYear = bdt.getUTCFullYear();
-    const rawDate = String(detail.releaseDate || detail.appointmentDate || "").trim();
-    if (rawDate) {
-      const ts = Date.parse(rawDate);
-      if (Number.isFinite(ts) && ts > 0) {
-        if (ts > endToday + 2 * 86400 * 1000) return true;
-        if (ts > endToday && detail.hasResource !== true) return true;
-        if (ts <= endToday) return false;
-      }
-    }
-    const yearNum = Number(String(detail.year || "").match(/\b(19\d\d|20\d\d)\b/)?.[1] || 0);
-    if (yearNum > currentYear) return true;
-    if (yearNum > 0 && yearNum < currentYear && detail.isUpcoming !== true) return false;
-    return detail.isUpcoming === true;
-  };
-  const WATCHLIST_KEY = "cv_watchlist_v1";
-
-  const params = new URLSearchParams(location.search);
-  const normalizeWatchPath = raw => {
-    let v = String(raw || "").trim();
-    if (/^%2f/i.test(v)) {
-      try { v = decodeURIComponent(v); } catch {}
-    }
-    return v;
-  };
-  const initialSubjectId = String(params.get("subjectId") || params.get("id") || "").trim();
-  let path = normalizeWatchPath(params.get("path") || "");
-  if (!path && initialSubjectId) {
-    path = `/mb/title-${initialSubjectId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
-  }
-  const initialWatchPath = path;
-  const offlineId = params.get("offline") || "";
-  let requestedTitle = params.get("title") || "";
-  const root = $("#movieWatchRoot");
-  const statusEl = $("#movieWatchStatus");
-
-  let watchDetail = null;
-  let episodes = [];
-  let currentDubs = [];
-  let seasonGroups = new Map();
-  let playerApi = null;
-  let selectedEpIdx = 0;
-  let selectedSeasonNum = 0;
-  let showAllEpisodes = false;
-  let streamReqId = 0;
-  let manualDubSelected = false;
-  let currentPlayableSources = [];
-  let currentSubtitles = [];
-
-  function getPlaybackMode() {
-    if (playerApi?.getPlaybackMode) {
-      return playerApi.getPlaybackMode();
-    }
-    if (window.CineVerseAccount?.getPlaybackMode) {
-      return window.CineVerseAccount.getPlaybackMode();
-    }
-    try {
-      const saved = localStorage.getItem("cv_playback_quality_mode_v1");
-      if (saved === "data-saver" || saved === "high-quality") return saved;
-    } catch {}
-    try {
-      if (navigator.connection?.saveData) return "data-saver";
-    } catch {}
-    return "high-quality";
-  }
-
-  function currentOfflineKey() {
-    if (!window.CineVerseOffline || !path) return "";
-    const ep = episodes[selectedEpIdx];
-    const se = Number(ep?.seasonNumber ?? ep?.se ?? 0) || 0;
-    const epNum = ep?.ep != null ? Number(ep.ep) : Number(ep?.episodeNumber ?? ep?.number ?? 1);
-    return window.CineVerseOffline.buildId(path, se, epNum);
-  }
-
-  function decorateOfflineUrl(rawUrl) {
-    try {
-      const u = new URL(String(rawUrl || ""), location.origin);
-      if (u.origin === location.origin && (u.pathname === "/api/cinepulse-media" || u.pathname === "/api/mlbd-stream.mp4")) {
-        u.searchParams.set("download", "1");
-        return u.pathname + u.search;
-      }
-      return u.href;
-    } catch {
-      return String(rawUrl || "");
-    }
-  }
-
-  function pickOfflineMp4Source() {
-    const mp4s = currentPlayableSources.filter(s => {
-      const u = String(s?.url || "");
-      const m = String(s?.mime || "") + " " + String(s?.format || "");
-      return u && !/\.m3u8(?:$|[?#])/i.test(u) && !/hls|m3u8|dash/i.test(m) && !/\/api\/mlbd-hls\.m3u8/i.test(u);
-    });
-    if (!mp4s.length) return null;
-    const activeQ = String(playerApi?.getState?.()?.activeQuality || "");
-    const nonTrailers = mp4s.filter(s => !s.isTrailer);
-    const pool = nonTrailers.length ? nonTrailers : mp4s;
-    return pool.find(s => activeQ && s.quality === activeQ) || pool[0];
-  }
-
-  async function refreshOfflineBar() {
-    const btn = $("#cvUtilOfflineSave");
-    const bar = $("#cvOfflineBar");
-    const barText = $("#cvOfflineBarText");
-    const barFill = $("#cvOfflineBarFill");
-    const pauseBtn = $("#cvOfflinePauseBtn");
-    const playLink = $("#cvOfflinePlayLink");
-    const barExportBtn = $("#cvOfflineBarExportBtn");
-    const rmBtn = $("#cvOfflineRemoveBtn");
-    if (!btn || !window.CineVerseOffline || offlineId) return;
-
-    const id = currentOfflineKey();
-    if (!id) return;
-    const rec = await window.CineVerseOffline.getDownload(id);
-    const span = btn.querySelector("span");
-
-    if (!rec) {
-      btn.classList.remove("active");
-      if (span) span.textContent = "Save Offline";
-      if (bar) {
-        bar.hidden = true;
-        bar.style.display = "none";
-      }
-      return;
-    }
-
-    const total = Number(rec.totalBytes || 0);
-    const done = Number(rec.downloadedBytes || 0);
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-    const fmt = window.CineVerseOffline.formatBytes;
-
-    if (rec.status === "complete") {
-      btn.classList.add("active");
-      if (span) span.textContent = "Saved Offline ✓";
-      if (bar) {
-        bar.hidden = false;
-        bar.style.display = "flex";
-      }
-      if (barText) barText.textContent = `Offline Ready · ${rec.quality || "HD"} · ${fmt(done || total)}`;
-      if (barFill) barFill.style.width = "100%";
-      if (pauseBtn) pauseBtn.hidden = true;
-      if (playLink) {
-        playLink.hidden = false;
-        playLink.href = `watch.html?offline=${encodeURIComponent(rec.id)}`;
-      }
-      if (barExportBtn) barExportBtn.hidden = false;
-      if (rmBtn) rmBtn.hidden = false;
-    } else if (rec.status === "downloading" || window.CineVerseOffline.isActive(id)) {
-      btn.classList.add("active");
-      if (span) span.textContent = total > 0 ? `Saving ${pct}%` : "Saving…";
-      if (bar) {
-        bar.hidden = false;
-        bar.style.display = "flex";
-      }
-      if (barText) barText.textContent = `Downloading offline: ${fmt(done)} / ${total > 0 ? fmt(total) : "?"} (${pct}%)`;
-      if (barFill) barFill.style.width = `${pct}%`;
-      if (pauseBtn) {
-        pauseBtn.hidden = false;
-        pauseBtn.textContent = "Pause";
-      }
-      if (playLink) playLink.hidden = true;
-      if (barExportBtn) barExportBtn.hidden = true;
-      if (rmBtn) rmBtn.hidden = false;
-    } else {
-      btn.classList.remove("active");
-      if (span) span.textContent = `Resume Offline (${pct}%)`;
-      if (bar) {
-        bar.hidden = false;
-        bar.style.display = "flex";
-      }
-      if (barText) barText.textContent = rec.status === "error"
-        ? `Paused (${fmt(done)} saved) · ${rec.error || "Tap Resume"}`
-        : `Paused offline download (${fmt(done)} / ${total > 0 ? fmt(total) : "?"})`;
-      if (barFill) barFill.style.width = `${pct}%`;
-      if (pauseBtn) {
-        pauseBtn.hidden = false;
-        pauseBtn.textContent = "Resume";
-      }
-      if (playLink) playLink.hidden = true;
-      if (barExportBtn) barExportBtn.hidden = true;
-      if (rmBtn) rmBtn.hidden = false;
-    }
-  }
-
-  async function triggerWatchOfflineAction() {
-    if (!window.CineVerseOffline) {
-      showToast("Offline storage module unavailable");
-      return;
-    }
-    const id = currentOfflineKey();
-    if (!id) return;
-    const existing = await window.CineVerseOffline.getDownload(id);
-    if (existing?.status === "complete") {
-      const bar = $("#cvOfflineBar");
-      if (bar) bar.hidden = false;
-      showToast("Already saved offline! Tap Play Offline or visit My List.");
-      return;
-    }
-    if (existing && window.CineVerseOffline.isActive(id)) {
-      window.CineVerseOffline.pauseDownload(id);
-      showToast("Offline download paused");
-      return;
-    }
-    if (existing && existing.sourceUrl) {
-      showToast("Resuming offline download…");
-      window.CineVerseOffline.resumeDownload(id).catch(err => {
-        if (err?.name !== "AbortError") showToast(err?.message || "Offline download paused");
-      });
-      refreshOfflineBar();
-      return;
-    }
-
-    const mp4 = pickOfflineMp4Source();
-    if (!mp4) {
-      showToast("Direct MP4 offline source unavailable for this stream yet");
-      return;
-    }
-    const ep = episodes[selectedEpIdx];
-    const se = Number(ep?.seasonNumber ?? ep?.se ?? 0) || 0;
-    const epNum = ep?.ep != null ? Number(ep.ep) : Number(ep?.episodeNumber ?? ep?.number ?? 1);
-    const isSeries = episodes.length > 1 || se > 0;
-    const episodeLabel = isSeries ? ep?.label || `S${String(Math.max(1, se)).padStart(2, "0")} E${String(epNum).padStart(2, "0")}` : "";
-
-    showToast("Saving video for offline playback…");
-    window.CineVerseOffline
-      .startDownload({
-        id,
-        path,
-        title: watchDetail?.title || requestedTitle || "MovieStream BD",
-        episodeLabel,
-        se,
-        ep: epNum,
-        quality: mp4.quality || "HD",
-        totalBytes: Number(mp4.size || 0) || 0,
-        url: decorateOfflineUrl(mp4.url),
-        fallbackUrl: mp4.proxyUrl && mp4.proxyUrl !== mp4.url ? decorateOfflineUrl(mp4.proxyUrl) : "",
-        posterUrl: safeImg(watchDetail?.poster || ""),
-        posterFallbackUrl: safeImg(watchDetail?.rawPoster || ""),
-        subtitles: currentSubtitles
-      })
-      .then(() => {
-        showToast("Saved offline! Watch anytime in Downloads.");
-      })
-      .catch(err => {
-        if (err?.name !== "AbortError") showToast(err?.message || "Offline download failed");
-      });
-    refreshOfflineBar();
-  }
-
-  function showToast(msg) {
-    document.querySelector(".cv-toast")?.remove();
-    const t = document.createElement("div");
-    t.className = "cv-toast";
-    t.textContent = msg;
-    document.body.appendChild(t);
-    setTimeout(() => t.remove(), 2600);
-  }
-
-  async function safeFetchJson(url, opts = {}) {
-    let lastErr = null;
-    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 11000;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      let ctrl = null;
-      let timer = 0;
-      try {
-        const fetchOpts = { ...opts };
-        delete fetchOpts.timeoutMs;
-        if (!fetchOpts.signal && typeof AbortController !== "undefined") {
-          ctrl = new AbortController();
-          fetchOpts.signal = ctrl.signal;
-          timer = setTimeout(() => ctrl.abort(), timeoutMs);
-        }
-        const res = await fetch(url, fetchOpts);
-        if (timer) clearTimeout(timer);
-        const text = await res.text();
-        const trimmed = String(text || "").trim();
-        const looksHtml = trimmed.startsWith("<") || /^<!doctype/i.test(trimmed);
-        if (looksHtml || res.status === 502 || res.status === 503 || res.status === 504) {
-          if (attempt === 0) {
-            await new Promise(resolve => setTimeout(resolve, 700));
-            continue;
-          }
-          throw new Error(
-            looksHtml
-              ? `Server returned an unexpected page (HTTP ${res.status}). Please tap Retry.`
-              : `Upstream server busy (HTTP ${res.status}). Please tap Retry.`
-          );
-        }
-        let data;
-        try {
-          data = trimmed ? JSON.parse(trimmed) : {};
-        } catch {
-          if (attempt === 0) {
-            await new Promise(resolve => setTimeout(resolve, 700));
-            continue;
-          }
-          throw new Error(`Invalid server response (HTTP ${res.status}). Please tap Retry.`);
-        }
-        return { res, data };
-      } catch (err) {
-        if (timer) clearTimeout(timer);
-        lastErr = err;
-        if (attempt === 0) {
-          await new Promise(resolve => setTimeout(resolve, 700));
-          continue;
-        }
-      }
-    }
-    throw lastErr || new Error("Network error while connecting to server.");
-  }
-
-  function getWatchlist() {
-    try {
-      const list = JSON.parse(localStorage.getItem(WATCHLIST_KEY) || "[]");
-      return Array.isArray(list) ? list : [];
-    } catch {
-      return [];
-    }
-  }
-
-  function isInWatchlist() {
-    return getWatchlist().some(x => x.path === path);
-  }
-
-  function toggleWatchlist() {
-    const list = getWatchlist();
-    const exists = list.some(x => x.path === path);
-    const entry = {
-      path,
-      title: watchDetail?.title || requestedTitle || "Saved Title",
-      poster: watchDetail?.poster || "",
-      rawPoster: watchDetail?.rawPoster || "",
-      rating: watchDetail?.rating || "",
-      year: watchDetail?.year || "",
-      typeBadge: watchDetail?.typeBadge || (watchDetail?.isMovie ? "Movie" : "Series"),
-      folder: "watchLater",
-      addedAt: Date.now()
-    };
-    const next = exists ? list.filter(x => x.path !== path) : [entry, ...list].slice(0, 60);
-    try {
-      localStorage.setItem(WATCHLIST_KEY, JSON.stringify(next));
-    } catch {}
-    syncWatchlistButtons();
-    showToast(exists ? "Removed from your list" : "Added to your list");
-  }
-
-  function syncWatchlistButtons() {
-    const active = isInWatchlist();
-    const topBtn = $("#cvWatchTopList");
-    const actionBtn = $("#cvWatchActionList");
-    if (topBtn) topBtn.classList.toggle("active", active);
-    if (actionBtn) {
-      actionBtn.classList.toggle("active", active);
-      actionBtn.innerHTML = active
-        ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg><span>In my list</span>`
-        : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></svg><span>Add to list</span>`;
-    }
-  }
-
-  async function shareCurrentTitle() {
-    const title = watchDetail?.title || requestedTitle || "MovieStream BD";
-    const url = location.href;
-    if (navigator.share) {
-      try {
-        await navigator.share({ title, url });
-        return;
-      } catch {}
-    }
-    try {
-      await navigator.clipboard.writeText(url);
-      showToast("Watch link copied to clipboard");
-    } catch {
-      showToast("Copy link from your browser address bar");
-    }
-  }
-
-  function renderEpisodeButtons(groups) {
-    const strip = $("#cvEpisodeStrip");
-    if (!strip) return;
-    const activeGroup = groups.get(selectedSeasonNum) || [...groups.values()][0] || [];
-    strip.classList.toggle("expanded", showAllEpisodes);
-
-    const allBtn =
-      activeGroup.length > 1
-        ? `<button type="button" class="cv-ep-btn ${showAllEpisodes ? "active" : ""}" id="cvToggleAllEps">All</button>`
-        : "";
-    const btns = activeGroup
-      .map(({ ep, idx }) => {
-        const labelNum = String(ep.episodeNumber || ep.number || idx + 1).padStart(2, "0");
-        return `<button type="button" class="cv-ep-btn ${idx === selectedEpIdx ? "active" : ""}" data-watch-ep="${idx}" aria-label="Play episode ${labelNum}">${labelNum}</button>`;
-      })
-      .join("");
-
-    strip.innerHTML =
-      activeGroup.length <= 1 && watchDetail?.isMovie
-        ? `<button type="button" class="cv-ep-btn active" data-watch-ep="0">Full Movie</button>`
-        : allBtn + btns;
-  }
-
-  function updateDownloadLink() {
-    const dlBtn = $("#movieWatchDownload");
-    const fullCenterLink = $("#cvWatchDlCenterLink");
-    const qs = new URLSearchParams({
-      path: String(path || ""),
-      title: String(watchDetail?.title || requestedTitle || ""),
-      episode: String(selectedEpIdx)
-    });
-    const activeQual = String(playerApi?.getState?.().activeQuality || "").trim();
-    if (activeQual && !/^auto$/i.test(activeQual)) {
-      const numQ = activeQual.match(/\d{3,4}/)?.[0];
-      qs.set("quality", numQ ? `${numQ}p` : activeQual);
-    }
-    const href = `download.html?${qs.toString()}`;
-    if (dlBtn) dlBtn.href = href;
-    if (fullCenterLink) fullCenterLink.href = href;
-  }
-
-  function stripExternalBrandLabel(raw) {
-    return String(raw || "")
-      .replace(/movielinkbd(?:\.[a-z0-9-]+)*/gi, "MovieStreamBD")
-      .replace(/movie\s*link\s*bd/gi, "MovieStreamBD")
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-
-  function formatInlineDlBytes(val) {
-    if (typeof val === "string" && /\b(?:mb|gb|kb|tb)\b/i.test(val)) return val.trim();
-    const n = Number(val || 0);
-    if (!Number.isFinite(n) || n <= 0) return "";
-    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-    if (n >= 1024 * 1024) return `${Math.round(n / (1024 * 1024))} MB`;
-    return `${Math.max(1, Math.round(n / 1024))} KB`;
-  }
-
-  function sanitizeInlineDlUrl(raw) {
-    const s = String(raw || "").trim();
-    if (!s) return "";
-    try {
-      const u = new URL(s, location.origin);
-      if (!/^https?:$/i.test(u.protocol)) return "";
-      if (u.pathname === "/api/mb-stream.mp4") {
-        const t = u.searchParams.get("t") || "";
-        return t ? `/api/cinepulse-media?t=${encodeURIComponent(t)}` : "";
-      }
-      for (const k of ["api_key", "apikey", "x-api-key", "x_api_key"]) {
-        u.searchParams.delete(k);
-      }
-      return u.origin === location.origin ? u.pathname + u.search : u.href;
-    } catch {
-      return "";
-    }
-  }
-
-  function decorateInlineDlUrl(rawUrl, filename) {
-    const clean = sanitizeInlineDlUrl(rawUrl);
-    if (!clean) return "";
-    try {
-      const u = new URL(clean, location.origin);
-      if (
-        u.origin === location.origin &&
-        (u.pathname === "/api/cinepulse-media" ||
-          u.pathname === "/api/mlbd-stream.mp4" ||
-          u.pathname === "/api/movie-api/download-file")
-      ) {
-        u.searchParams.set("download", "1");
-        if (filename) u.searchParams.set("filename", filename);
-        return u.pathname + u.search;
-      }
-      return u.origin === location.origin ? u.pathname + u.search : u.href;
-    } catch {
-      return clean;
-    }
-  }
-
-  function buildInlineDlFilename(ep, quality) {
-    const stem = String(watchDetail?.title || requestedTitle || "MovieStreamBD")
-      .replace(/[\\/:*?"<>|\r\n]+/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 96) || "MovieStreamBD";
-    const se = Number(ep?.seasonNumber ?? ep?.se ?? 0) || 0;
-    const epNum = Number(ep?.episodeNumber ?? ep?.number ?? 0) || 0;
-    const isMulti = episodes.length > 1 || (!watchDetail?.isMovie && (se > 0 || epNum > 0));
-    const epTag = isMulti
-      ? (se > 0 ? ` - S${String(se).padStart(2, "0")}E${String(epNum || 1).padStart(2, "0")}` : ` - EP${String(epNum || 1).padStart(2, "0")}`)
-      : "";
-    const qTag = String(quality || "HD").replace(/[\\/:*?"<>|\r\n]+/g, "").trim() || "HD";
-    return `${stem}${epTag} - ${qTag}.mp4`;
-  }
-
-  function renderInlineWatchDownloads(epIdx = selectedEpIdx, opts = {}) {
-    const box = $("#cvWatchDownloadsBox");
-    if (!box || offlineId) return;
-    const ep = episodes[epIdx] || episodes[0] || {};
-    const loadingStream = Boolean(opts.loadingStream);
-    const extraBtns = Array.isArray(opts.extraDownloadButtons) ? opts.extraDownloadButtons : [];
-
-    // 1. Collect Direct MP4 links (exclude HLS .m3u8 and HTML embeds)
-    const isHlsOrEmbed = (url, item) => {
-      const fmt = String(item?.format || item?.type || item?.mime || item?.mimeType || "").toLowerCase();
-      const u = String(url || "");
-      return (
-        fmt === "embed" ||
-        fmt === "text/html" ||
-        fmt.includes("hls") ||
-        fmt.includes("mpegurl") ||
-        fmt.includes("dash") ||
-        /\.m3u8(?:$|[?#])/i.test(u) ||
-        /\/api\/(?:mlbd-hls|ios-hls|sports-hls)/i.test(u) ||
-        /(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(u)
-      );
-    };
-
-    const mp4Candidates = [
-      ...(Array.isArray(currentPlayableSources) ? currentPlayableSources : []),
-      ...(Array.isArray(ep?.sources) ? ep.sources : []),
-      ...(Array.isArray(ep?.downloadButtons) ? ep.downloadButtons.filter(b => b && b.type === "mp4") : []),
-      ...extraBtns.filter(b => b && b.type === "mp4")
-    ];
-
-    const mp4Links = [];
-    const seenMp4 = new Set();
-    for (const s of mp4Candidates) {
-      const rawUrl = s?.downloadUrl || s?.url || s?.proxyUrl || "";
-      if (!rawUrl || isHlsOrEmbed(rawUrl, s)) continue;
-      const cleanUrl = sanitizeInlineDlUrl(rawUrl);
-      if (!cleanUrl) continue;
-      const qRaw = String(s?.quality || s?.resolution || "HD").trim();
-      const qNum = Number(qRaw.match(/\d{3,4}/)?.[0] || 0);
-      const quality = qNum ? `${qNum}p` : (/4k/i.test(qRaw) ? "4K" : qRaw || "HD");
-      const dedupeKey = (() => {
-        try {
-          const u = new URL(cleanUrl, location.origin);
-          const tok = u.searchParams.get("mb") || u.searchParams.get("mlbd") || u.searchParams.get("t") || u.pathname;
-          return `${tok}:${quality}`.toLowerCase();
-        } catch {
-          return `${cleanUrl}:${quality}`.toLowerCase();
-        }
-      })();
-      if (seenMp4.has(dedupeKey)) continue;
-      seenMp4.add(dedupeKey);
-      const fname = buildInlineDlFilename(ep, quality);
-      const href = decorateInlineDlUrl(cleanUrl, fname);
-      if (!href) continue;
-      const sizeText = formatInlineDlBytes(s?.sizeText || s?.sizeBytes || s?.size || 0);
-      const langText = String(s?.language || watchDetail?.language || "").split("·")[0].trim();
-      mp4Links.push({
-        quality,
-        qNum,
-        href,
-        fname,
-        sizeText,
-        langText,
-        isTrailer: Boolean(s?.isTrailer),
-        isExternal: /^https?:\/\//i.test(href)
-      });
-    }
-    mp4Links.sort((a, b) => (a.isTrailer ? 1 : 0) - (b.isTrailer ? 1 : 0) || b.qNum - a.qNum);
-
-    // 2. Collect Gateway / Mirror download links (480p / 720p / 1080p / 4K / Best Quality)
-    const rawGateway = [
-      ...(Array.isArray(ep?.downloadButtons) ? ep.downloadButtons : []),
-      ...extraBtns,
-      ...(episodes.length <= 1 && Array.isArray(watchDetail?.downloadButtons) ? watchDetail.downloadButtons : [])
-    ];
-    const gatewayLinks = [];
-    const seenGateway = new Set();
-    for (const b of rawGateway) {
-      if (!b?.url || b.type !== "gateway") continue;
-      const cleanUrl = sanitizeInlineDlUrl(b.url);
-      if (!cleanUrl || seenGateway.has(cleanUrl)) continue;
-      seenGateway.add(cleanUrl);
-      const label =
-        stripExternalBrandLabel(b.label || `Download ${b.quality || "HD"}`)
-          .replace(/^(?:MovieStreamBD\s*[-:|]\s*)+/i, "")
-          .trim() || `Download ${b.quality || "HD"}`;
-      const sizeText = formatInlineDlBytes(b.sizeText || b.size || "");
-      const provider = stripExternalBrandLabel(b.provider || "MovieStreamBD Mirror") || "MovieStreamBD Mirror";
-      gatewayLinks.push({ url: cleanUrl, label, sizeText, provider, quality: b.quality || "" });
-    }
-
-    // 3. Collect Subtitle download links (like "English Subtitle" button)
-    const rawSubs = [
-      ...(Array.isArray(currentSubtitles) ? currentSubtitles : []),
-      ...(Array.isArray(ep?.subtitles) ? ep.subtitles : []),
-      ...(episodes.length <= 1 && Array.isArray(watchDetail?.subtitles) ? watchDetail.subtitles : [])
-    ];
-    const subLinks = [];
-    const seenSub = new Set();
-    for (const sub of rawSubs) {
-      const cleanUrl = sanitizeInlineDlUrl(sub?.url || sub?.src || "");
-      if (!cleanUrl || seenSub.has(cleanUrl)) continue;
-      const label = String(sub?.label || sub?.language || sub?.lang || "").trim() || "Subtitle";
-      const labelKey = label.toLowerCase();
-      if (seenSub.has(`lbl:${labelKey}`)) continue;
-      seenSub.add(cleanUrl);
-      seenSub.add(`lbl:${labelKey}`);
-      subLinks.push({
-        url: cleanUrl,
-        label: /subtitle/i.test(label) ? label : `${label} Subtitle`
-      });
-      if (subLinks.length >= 2) break;
-    }
-
-    const totalCount = mp4Links.length + gatewayLinks.length + subLinks.length;
-    if (!totalCount && !loadingStream && isWatchUpcoming(watchDetail)) {
-      box.hidden = true;
-      return;
-    }
-
-    box.hidden = false;
-    const se = Number(ep?.seasonNumber ?? ep?.se ?? 0) || 0;
-    const epNum = Number(ep?.episodeNumber ?? ep?.number ?? epIdx + 1) || (epIdx + 1);
-    const epBadge = episodes.length > 1
-      ? `<span class="cv-watch-dl-ep-badge">${se > 0 ? `S${String(se).padStart(2, "0")} · ` : ""}EP ${String(epNum).padStart(2, "0")}</span>`
-      : "";
-
-    const cloudIcon = '<svg class="cv-dl-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 13v8"/><path d="m8 17 4 4 4-4"/><path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/></svg>';
-
-    const mp4Html = mp4Links
-      .map(s => {
-        const sub = [s.sizeText || "Direct MP4", s.langText, s.isTrailer ? "Trailer" : ""].filter(Boolean).join(" · ");
-        const extAttrs = s.isExternal ? ' referrerpolicy="no-referrer" rel="noopener noreferrer"' : "";
-        return `<a class="cv-watch-dl-btn is-direct" href="${esc(s.href)}" download="${esc(s.fname)}" data-inline-mp4="${esc(s.quality)}"${extAttrs}>
-          ${cloudIcon}
-          <span class="cv-watch-dl-btn-txt"><b>Download ${esc(s.quality)}</b><small>${esc(sub)}</small></span>
-          <i class="cv-watch-dl-arrow" aria-hidden="true">↓</i>
-        </a>`;
-      })
-      .join("");
-
-    const gatewayHtml = gatewayLinks
-      .map(b => {
-        const sub = [b.sizeText, b.provider].filter(Boolean).join(" · ");
-        return `<a class="cv-watch-dl-btn is-mirror" href="${esc(b.url)}" data-mlbd-gateway="1">
-          ${cloudIcon}
-          <span class="cv-watch-dl-btn-txt"><b>${esc(b.label)}</b><small>${esc(sub)}</small></span>
-          <i class="cv-watch-dl-arrow" aria-hidden="true">↗</i>
-        </a>`;
-      })
-      .join("");
-
-    const subHtml = subLinks
-      .map(s => `<a class="cv-watch-dl-btn is-sub" href="${esc(s.url)}" download rel="noopener noreferrer">
-          ${cloudIcon}
-          <span class="cv-watch-dl-btn-txt"><b>${esc(s.label)}</b><small>VTT / SRT Caption</small></span>
-          <i class="cv-watch-dl-arrow" aria-hidden="true">↓</i>
-        </a>`)
-      .join("");
-
-    const bodyHtml = totalCount
-      ? `<div class="cv-watch-dl-grid">${mp4Html}${gatewayHtml}${subHtml}</div>${loadingStream && !mp4Links.length ? `<div class="cv-watch-dl-hint">Checking direct MP4 server links…</div>` : ""}`
-      : loadingStream
-        ? `<div class="cv-watch-dl-loading">Loading download links…</div>`
-        : `<div class="cv-watch-dl-hint">এই ভিডিওর সরাসরি ডাউনলোড লিংক এখনো পাওয়া যায়নি। অন্য Audio Dub বা Episode চেষ্টা করুন।</div>`;
-
-    const primaryMp4 = mp4Links.find(x => !x.isTrailer) || mp4Links[0] || null;
-    const quickBarHtml = primaryMp4
-      ? `<div class="cv-watch-dl-quick">
-          <a class="cv-watch-dl-primary" href="${esc(primaryMp4.href)}" download="${esc(primaryMp4.fname)}" data-inline-mp4="${esc(primaryMp4.quality)}"${primaryMp4.isExternal ? ' referrerpolicy="no-referrer" rel="noopener noreferrer"' : ""}>
-            <span>⚡ ONE CLICK DOWNLOAD · ${esc(primaryMp4.quality)}<small>${esc([primaryMp4.sizeText || "Direct Server", primaryMp4.langText || "Direct MP4"].filter(Boolean).join(" · "))}</small></span>
-            <b aria-hidden="true">↓</b>
+(()=>{"use strict";const o=e=>document.querySelector(e),p=e=>String(e??"").replace(/[&<>"']/g,t=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[t]),Se=e=>typeof e=="string"?e:Array.isArray(e)?Se(e[0]):e&&typeof e=="object"?Se(e.url||e.src||e.imageUrl||e.image_url||e.original||e.large||e.medium||e.path):"",ce=e=>Se(e?.poster||e?.posterUrl||e?.poster_url||e?.cover||e?.coverUrl||e?.coverImage||e?.cover_image||e?.previewImage||e?.preview_image||e?.bannerImage||e?.banner_image||e?.image||e?.imageUrl||e?.image_url||e?.thumbnail||e?.thumbnailUrl||e?.thumbnail_url||e?.pic||e?.img||e?.stills?.[0]?.url||e?.rawPoster),ct=e=>{const t=Se(e?.rawPoster);return/^(?:https?:\/\/|\/\/|\/api\/)/i.test(String(t||""))?String(t):""},Q=e=>/^(?:https?:\/\/|\/\/|\/api\/)/i.test(String(e||""))?String(e):"",se=e=>{if(!e||typeof e!="object")return!1;const t=new Date(Date.now()+6*3600*1e3),a=Date.UTC(t.getUTCFullYear(),t.getUTCMonth(),t.getUTCDate(),23,59,59,999)-6*3600*1e3,i=t.getUTCFullYear(),n=String(e.releaseDate||e.appointmentDate||"").trim();if(n){const d=Date.parse(n);if(Number.isFinite(d)&&d>0){if(d>a+1728e5||d>a&&e.hasResource!==!0)return!0;if(d<=a)return!1}}const s=Number(String(e.year||"").match(/\b(19\d\d|20\d\d)\b/)?.[1]||0);return s>i?!0:s>0&&s<i&&e.isUpcoming!==!0?!1:e.isUpcoming===!0},je="cv_watchlist_v1",F=new URLSearchParams(location.search),dt=e=>{let t=String(e||"").trim();if(/^%2f/i.test(t))try{t=decodeURIComponent(t)}catch{}return t},Fe=String(F.get("subjectId")||F.get("id")||"").trim();let A=dt(F.get("path")||"");!A&&Fe&&(A=`/mb/title-${Fe.replace(/[^a-zA-Z0-9_-]/g,"")}`);const ut=A,de=F.get("offline")||"";let H=F.get("title")||"";const W=o("#movieWatchRoot"),ie=o("#movieWatchStatus");let m=null,E=[],ge=[],j=new Map,C=null,X=0,ue=0,Me=!1,re=0,Le=!1,he=[],oe=[];function ze(){if(C?.getPlaybackMode)return C.getPlaybackMode();if(window.CineVerseAccount?.getPlaybackMode)return window.CineVerseAccount.getPlaybackMode();try{const e=localStorage.getItem("cv_playback_quality_mode_v1");if(e==="data-saver"||e==="high-quality")return e}catch{}try{if(navigator.connection?.saveData)return"data-saver"}catch{}return"high-quality"}function xe(){if(!window.CineVerseOffline||!A)return"";const e=E[X],t=Number(e?.seasonNumber??e?.se??0)||0,a=e?.ep!=null?Number(e.ep):Number(e?.episodeNumber??e?.number??1);return window.CineVerseOffline.buildId(A,t,a)}function Qe(e){try{const t=new URL(String(e||""),location.origin);return t.origin===location.origin&&(t.pathname==="/api/cinepulse-media"||t.pathname==="/api/mlbd-stream.mp4")?(t.searchParams.set("download","1"),t.pathname+t.search):t.href}catch{return String(e||"")}}function pt(){const e=he.filter(n=>{const s=String(n?.url||""),d=String(n?.mime||"")+" "+String(n?.format||"");return s&&!/\.m3u8(?:$|[?#])/i.test(s)&&!/hls|m3u8|dash/i.test(d)&&!/\/api\/mlbd-hls\.m3u8/i.test(s)});if(!e.length)return null;const t=String(C?.getState?.()?.activeQuality||""),a=e.filter(n=>!n.isTrailer),i=a.length?a:e;return i.find(n=>t&&n.quality===t)||i[0]}async function ye(){const e=o("#cvUtilOfflineSave"),t=o("#cvOfflineBar"),a=o("#cvOfflineBarText"),i=o("#cvOfflineBarFill"),n=o("#cvOfflinePauseBtn"),s=o("#cvOfflinePlayLink"),d=o("#cvOfflineBarExportBtn"),v=o("#cvOfflineRemoveBtn");if(!e||!window.CineVerseOffline||de)return;const u=xe();if(!u)return;const w=await window.CineVerseOffline.getDownload(u),x=e.querySelector("span");if(!w){e.classList.remove("active"),x&&(x.textContent="Save Offline"),t&&(t.hidden=!0,t.style.display="none");return}const c=Number(w.totalBytes||0),y=Number(w.downloadedBytes||0),k=c>0?Math.min(100,Math.round(y/c*100)):0,L=window.CineVerseOffline.formatBytes;w.status==="complete"?(e.classList.add("active"),x&&(x.textContent="Saved Offline \u2713"),t&&(t.hidden=!1,t.style.display="flex"),a&&(a.textContent=`Offline Ready \xB7 ${w.quality||"HD"} \xB7 ${L(y||c)}`),i&&(i.style.width="100%"),n&&(n.hidden=!0),s&&(s.hidden=!1,s.href=`watch.html?offline=${encodeURIComponent(w.id)}`),d&&(d.hidden=!1),v&&(v.hidden=!1)):w.status==="downloading"||window.CineVerseOffline.isActive(u)?(e.classList.add("active"),x&&(x.textContent=c>0?`Saving ${k}%`:"Saving\u2026"),t&&(t.hidden=!1,t.style.display="flex"),a&&(a.textContent=`Downloading offline: ${L(y)} / ${c>0?L(c):"?"} (${k}%)`),i&&(i.style.width=`${k}%`),n&&(n.hidden=!1,n.textContent="Pause"),s&&(s.hidden=!0),d&&(d.hidden=!0),v&&(v.hidden=!1)):(e.classList.remove("active"),x&&(x.textContent=`Resume Offline (${k}%)`),t&&(t.hidden=!1,t.style.display="flex"),a&&(a.textContent=w.status==="error"?`Paused (${L(y)} saved) \xB7 ${w.error||"Tap Resume"}`:`Paused offline download (${L(y)} / ${c>0?L(c):"?"})`),i&&(i.style.width=`${k}%`),n&&(n.hidden=!1,n.textContent="Resume"),s&&(s.hidden=!0),d&&(d.hidden=!0),v&&(v.hidden=!1))}async function Ue(){if(!window.CineVerseOffline){T("Offline storage module unavailable");return}const e=xe();if(!e)return;const t=await window.CineVerseOffline.getDownload(e);if(t?.status==="complete"){const u=o("#cvOfflineBar");u&&(u.hidden=!1),T("Already saved offline! Tap Play Offline or visit My List.");return}if(t&&window.CineVerseOffline.isActive(e)){window.CineVerseOffline.pauseDownload(e),T("Offline download paused");return}if(t&&t.sourceUrl){T("Resuming offline download\u2026"),window.CineVerseOffline.resumeDownload(e).catch(u=>{u?.name!=="AbortError"&&T(u?.message||"Offline download paused")}),ye();return}const a=pt();if(!a){T("Direct MP4 offline source unavailable for this stream yet");return}const i=E[X],n=Number(i?.seasonNumber??i?.se??0)||0,s=i?.ep!=null?Number(i.ep):Number(i?.episodeNumber??i?.number??1),v=E.length>1||n>0?i?.label||`S${String(Math.max(1,n)).padStart(2,"0")} E${String(s).padStart(2,"0")}`:"";T("Saving video for offline playback\u2026"),window.CineVerseOffline.startDownload({id:e,path:A,title:m?.title||H||"MovieStream BD",episodeLabel:v,se:n,ep:s,quality:a.quality||"HD",totalBytes:Number(a.size||0)||0,url:Qe(a.url),fallbackUrl:a.proxyUrl&&a.proxyUrl!==a.url?Qe(a.proxyUrl):"",posterUrl:Q(m?.poster||""),posterFallbackUrl:Q(m?.rawPoster||""),subtitles:oe}).then(()=>{T("Saved offline! Watch anytime in Downloads.")}).catch(u=>{u?.name!=="AbortError"&&T(u?.message||"Offline download failed")}),ye()}function T(e){document.querySelector(".cv-toast")?.remove();const t=document.createElement("div");t.className="cv-toast",t.textContent=e,document.body.appendChild(t),setTimeout(()=>t.remove(),2600)}async function ee(e,t={}){let a=null;const i=Number(t.timeoutMs)>0?Number(t.timeoutMs):11e3;for(let n=0;n<2;n++){let s=null,d=0;try{const v={...t};delete v.timeoutMs,!v.signal&&typeof AbortController<"u"&&(s=new AbortController,v.signal=s.signal,d=setTimeout(()=>s.abort(),i));const u=await fetch(e,v);d&&clearTimeout(d);const w=await u.text(),x=String(w||"").trim(),c=x.startsWith("<")||/^<!doctype/i.test(x);if(c||u.status===502||u.status===503||u.status===504){if(n===0){await new Promise(k=>setTimeout(k,700));continue}throw new Error(c?`Server returned an unexpected page (HTTP ${u.status}). Please tap Retry.`:`Upstream server busy (HTTP ${u.status}). Please tap Retry.`)}let y;try{y=x?JSON.parse(x):{}}catch{if(n===0){await new Promise(k=>setTimeout(k,700));continue}throw new Error(`Invalid server response (HTTP ${u.status}). Please tap Retry.`)}return{res:u,data:y}}catch(v){if(d&&clearTimeout(d),a=v,n===0){await new Promise(u=>setTimeout(u,700));continue}}}throw a||new Error("Network error while connecting to server.")}function Ke(){try{const e=JSON.parse(localStorage.getItem(je)||"[]");return Array.isArray(e)?e:[]}catch{return[]}}function bt(){return Ke().some(e=>e.path===A)}function Ye(){const e=Ke(),t=e.some(n=>n.path===A),a={path:A,title:m?.title||H||"Saved Title",poster:m?.poster||"",rawPoster:m?.rawPoster||"",rating:m?.rating||"",year:m?.year||"",typeBadge:m?.typeBadge||(m?.isMovie?"Movie":"Series"),folder:"watchLater",addedAt:Date.now()},i=t?e.filter(n=>n.path!==A):[a,...e].slice(0,60);try{localStorage.setItem(je,JSON.stringify(i))}catch{}De(),T(t?"Removed from your list":"Added to your list")}function De(){const e=bt(),t=o("#cvWatchTopList"),a=o("#cvWatchActionList");t&&t.classList.toggle("active",e),a&&(a.classList.toggle("active",e),a.innerHTML=e?'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg><span>In my list</span>':'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></svg><span>Add to list</span>')}async function Ge(){const e=m?.title||H||"MovieStream BD",t=location.href;if(navigator.share)try{await navigator.share({title:e,url:t});return}catch{}try{await navigator.clipboard.writeText(t),T("Watch link copied to clipboard")}catch{T("Copy link from your browser address bar")}}function Be(e){const t=o("#cvEpisodeStrip");if(!t)return;const a=e.get(ue)||[...e.values()][0]||[];t.classList.toggle("expanded",Me);const i=a.length>1?`<button type="button" class="cv-ep-btn ${Me?"active":""}" id="cvToggleAllEps">All</button>`:"",n=a.map(({ep:s,idx:d})=>{const v=String(s.episodeNumber||s.number||d+1).padStart(2,"0");return`<button type="button" class="cv-ep-btn ${d===X?"active":""}" data-watch-ep="${d}" aria-label="Play episode ${v}">${v}</button>`}).join("");t.innerHTML=a.length<=1&&m?.isMovie?'<button type="button" class="cv-ep-btn active" data-watch-ep="0">Full Movie</button>':i+n}function Je(){const e=o("#movieWatchDownload"),t=o("#cvWatchDlCenterLink"),a=new URLSearchParams({path:String(A||""),title:String(m?.title||H||""),episode:String(X)}),i=String(C?.getState?.().activeQuality||"").trim();if(i&&!/^auto$/i.test(i)){const s=i.match(/\d{3,4}/)?.[0];a.set("quality",s?`${s}p`:i)}const n=`download.html?${a.toString()}`;e&&(e.href=n),t&&(t.href=n)}function Ze(e){return String(e||"").replace(/movielinkbd(?:\.[a-z0-9-]+)*/gi,"MovieStreamBD").replace(/movie\s*link\s*bd/gi,"MovieStreamBD").replace(/\s+/g," ").trim()}function Xe(e){if(typeof e=="string"&&/\b(?:mb|gb|kb|tb)\b/i.test(e))return e.trim();const t=Number(e||0);return!Number.isFinite(t)||t<=0?"":t>=1024*1024*1024?`${(t/(1024*1024*1024)).toFixed(2)} GB`:t>=1024*1024?`${Math.round(t/(1024*1024))} MB`:`${Math.max(1,Math.round(t/1024))} KB`}function Te(e){const t=String(e||"").trim();if(!t)return"";try{const a=new URL(t,location.origin);if(!/^https?:$/i.test(a.protocol))return"";if(a.pathname==="/api/mb-stream.mp4"){const i=a.searchParams.get("t")||"";return i?`/api/cinepulse-media?t=${encodeURIComponent(i)}`:""}for(const i of["api_key","apikey","x-api-key","x_api_key"])a.searchParams.delete(i);return a.origin===location.origin?a.pathname+a.search:a.href}catch{return""}}function vt(e,t){const a=Te(e);if(!a)return"";try{const i=new URL(a,location.origin);return i.origin===location.origin&&(i.pathname==="/api/cinepulse-media"||i.pathname==="/api/mlbd-stream.mp4"||i.pathname==="/api/movie-api/download-file")?(i.searchParams.set("download","1"),t&&i.searchParams.set("filename",t),i.pathname+i.search):i.origin===location.origin?i.pathname+i.search:i.href}catch{return a}}function ft(e,t){const a=String(m?.title||H||"MovieStreamBD").replace(/[\\/:*?"<>|\r\n]+/g," ").replace(/\s+/g," ").trim().slice(0,96)||"MovieStreamBD",i=Number(e?.seasonNumber??e?.se??0)||0,n=Number(e?.episodeNumber??e?.number??0)||0,d=E.length>1||!m?.isMovie&&(i>0||n>0)?i>0?` - S${String(i).padStart(2,"0")}E${String(n||1).padStart(2,"0")}`:` - EP${String(n||1).padStart(2,"0")}`:"",v=String(t||"HD").replace(/[\\/:*?"<>|\r\n]+/g,"").trim()||"HD";return`${a}${d} - ${v}.mp4`}function ke(e=X,t={}){const a=o("#cvWatchDownloadsBox");if(!a||de)return;const i=E[e]||E[0]||{},n=!!t.loadingStream,s=Array.isArray(t.extraDownloadButtons)?t.extraDownloadButtons:[],d=(h,N)=>{const D=String(N?.format||N?.type||N?.mime||N?.mimeType||"").toLowerCase(),U=String(h||"");return D==="embed"||D==="text/html"||D.includes("hls")||D.includes("mpegurl")||D.includes("dash")||/\.m3u8(?:$|[?#])/i.test(U)||/\/api\/(?:mlbd-hls|ios-hls|sports-hls)/i.test(U)||/(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(U)},v=[...Array.isArray(he)?he:[],...Array.isArray(i?.sources)?i.sources:[],...Array.isArray(i?.downloadButtons)?i.downloadButtons.filter(h=>h&&h.type==="mp4"):[],...s.filter(h=>h&&h.type==="mp4")],u=[],w=new Set;for(const h of v){const N=h?.downloadUrl||h?.url||h?.proxyUrl||"";if(!N||d(N,h))continue;const D=Te(N);if(!D)continue;const U=String(h?.quality||h?.resolution||"HD").trim(),Z=Number(U.match(/\d{3,4}/)?.[0]||0),pe=Z?`${Z}p`:/4k/i.test(U)?"4K":U||"HD",be=(()=>{try{const fe=new URL(D,location.origin);return`${fe.searchParams.get("mb")||fe.searchParams.get("mlbd")||fe.searchParams.get("t")||fe.pathname}:${pe}`.toLowerCase()}catch{return`${D}:${pe}`.toLowerCase()}})();if(w.has(be))continue;w.add(be);const $e=ft(i,pe),ve=vt(D,$e);if(!ve)continue;const we=Xe(h?.sizeText||h?.sizeBytes||h?.size||0),Ae=String(h?.language||m?.language||"").split("\xB7")[0].trim();u.push({quality:pe,qNum:Z,href:ve,fname:$e,sizeText:we,langText:Ae,isTrailer:!!h?.isTrailer,isExternal:/^https?:\/\//i.test(ve)})}u.sort((h,N)=>(h.isTrailer?1:0)-(N.isTrailer?1:0)||N.qNum-h.qNum);const x=[...Array.isArray(i?.downloadButtons)?i.downloadButtons:[],...s,...E.length<=1&&Array.isArray(m?.downloadButtons)?m.downloadButtons:[]],c=[],y=new Set;for(const h of x){if(!h?.url||h.type!=="gateway")continue;const N=Te(h.url);if(!N||y.has(N))continue;y.add(N);const D=Ze(h.label||`Download ${h.quality||"HD"}`).replace(/^(?:MovieStreamBD\s*[-:|]\s*)+/i,"").trim()||`Download ${h.quality||"HD"}`,U=Xe(h.sizeText||h.size||""),Z=Ze(h.provider||"MovieStreamBD Mirror")||"MovieStreamBD Mirror";c.push({url:N,label:D,sizeText:U,provider:Z,quality:h.quality||""})}const k=[...Array.isArray(oe)?oe:[],...Array.isArray(i?.subtitles)?i.subtitles:[],...E.length<=1&&Array.isArray(m?.subtitles)?m.subtitles:[]],L=[],g=new Set;for(const h of k){const N=Te(h?.url||h?.src||"");if(!N||g.has(N))continue;const D=String(h?.label||h?.language||h?.lang||"").trim()||"Subtitle",U=D.toLowerCase();if(!g.has(`lbl:${U}`)&&(g.add(N),g.add(`lbl:${U}`),L.push({url:N,label:/subtitle/i.test(D)?D:`${D} Subtitle`}),L.length>=2))break}const q=u.length+c.length+L.length;if(!q&&!n&&se(m)){a.hidden=!0;return}a.hidden=!1;const l=Number(i?.seasonNumber??i?.se??0)||0,f=Number(i?.episodeNumber??i?.number??e+1)||e+1,B=E.length>1?`<span class="cv-watch-dl-ep-badge">${l>0?`S${String(l).padStart(2,"0")} \xB7 `:""}EP ${String(f).padStart(2,"0")}</span>`:"",P='<svg class="cv-dl-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 13v8"/><path d="m8 17 4 4 4-4"/><path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/></svg>',S=u.map(h=>{const N=[h.sizeText||"Direct MP4",h.langText,h.isTrailer?"Trailer":""].filter(Boolean).join(" \xB7 "),D=h.isExternal?' referrerpolicy="no-referrer" rel="noopener noreferrer"':"";return`<a class="cv-watch-dl-btn is-direct" href="${p(h.href)}" download="${p(h.fname)}" data-inline-mp4="${p(h.quality)}"${D}>
+          ${P}
+          <span class="cv-watch-dl-btn-txt"><b>Download ${p(h.quality)}</b><small>${p(N)}</small></span>
+          <i class="cv-watch-dl-arrow" aria-hidden="true">\u2193</i>
+        </a>`}).join(""),K=c.map(h=>{const N=[h.sizeText,h.provider].filter(Boolean).join(" \xB7 ");return`<a class="cv-watch-dl-btn is-mirror" href="${p(h.url)}" data-mlbd-gateway="1">
+          ${P}
+          <span class="cv-watch-dl-btn-txt"><b>${p(h.label)}</b><small>${p(N)}</small></span>
+          <i class="cv-watch-dl-arrow" aria-hidden="true">\u2197</i>
+        </a>`}).join(""),V=L.map(h=>`<a class="cv-watch-dl-btn is-sub" href="${p(h.url)}" download rel="noopener noreferrer">
+          ${P}
+          <span class="cv-watch-dl-btn-txt"><b>${p(h.label)}</b><small>VTT / SRT Caption</small></span>
+          <i class="cv-watch-dl-arrow" aria-hidden="true">\u2193</i>
+        </a>`).join(""),ae=q?`<div class="cv-watch-dl-grid">${S}${K}${V}</div>${n&&!u.length?'<div class="cv-watch-dl-hint">Checking direct MP4 server links\u2026</div>':""}`:n?'<div class="cv-watch-dl-loading">Loading download links\u2026</div>':'<div class="cv-watch-dl-hint">\u098F\u0987 \u09AD\u09BF\u09A1\u09BF\u0993\u09B0 \u09B8\u09B0\u09BE\u09B8\u09B0\u09BF \u09A1\u09BE\u0989\u09A8\u09B2\u09CB\u09A1 \u09B2\u09BF\u0982\u0995 \u098F\u0996\u09A8\u09CB \u09AA\u09BE\u0993\u09DF\u09BE \u09AF\u09BE\u09DF\u09A8\u09BF\u0964 \u0985\u09A8\u09CD\u09AF Audio Dub \u09AC\u09BE Episode \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8\u0964</div>',Y=u.find(h=>!h.isTrailer)||u[0]||null,He=Y?`<div class="cv-watch-dl-quick">
+          <a class="cv-watch-dl-primary" href="${p(Y.href)}" download="${p(Y.fname)}" data-inline-mp4="${p(Y.quality)}"${Y.isExternal?' referrerpolicy="no-referrer" rel="noopener noreferrer"':""}>
+            <span>\u26A1 ONE CLICK DOWNLOAD \xB7 ${p(Y.quality)}<small>${p([Y.sizeText||"Direct Server",Y.langText||"Direct MP4"].filter(Boolean).join(" \xB7 "))}</small></span>
+            <b aria-hidden="true">\u2193</b>
           </a>
           <button type="button" class="cv-watch-dl-offline" data-inline-offline-save="1">
-            <span>📥 SAVE OFFLINE<small>Watch without internet</small></span>
-            <b aria-hidden="true">▶</b>
+            <span>\u{1F4E5} SAVE OFFLINE<small>Watch without internet</small></span>
+            <b aria-hidden="true">\u25B6</b>
           </button>
-        </div>`
-      : "";
-
-    const dlCenterQs = new URLSearchParams({
-      path: String(path || ""),
-      title: String(watchDetail?.title || requestedTitle || ""),
-      episode: String(epIdx)
-    });
-
-    box.innerHTML = `
+        </div>`:"",Pe=new URLSearchParams({path:String(A||""),title:String(m?.title||H||""),episode:String(e)});a.innerHTML=`
       <div class="cv-watch-vlc-tip">
-        <span>🔇 মুভি প্লে করলে সাউন্ড না আসলে <b>VLC Player</b> দিয়ে প্লে করুন — সমস্যা ঠিক হবে।</span>
-        <a href="https://www.videolan.org/vlc/" target="_blank" rel="noopener noreferrer" class="cv-vlc-chip">▶ VLC Player ডাউনলোড</a>
+        <span>\u{1F507} \u09AE\u09C1\u09AD\u09BF \u09AA\u09CD\u09B2\u09C7 \u0995\u09B0\u09B2\u09C7 \u09B8\u09BE\u0989\u09A8\u09CD\u09A1 \u09A8\u09BE \u0986\u09B8\u09B2\u09C7 <b>VLC Player</b> \u09A6\u09BF\u09DF\u09C7 \u09AA\u09CD\u09B2\u09C7 \u0995\u09B0\u09C1\u09A8 \u2014 \u09B8\u09AE\u09B8\u09CD\u09AF\u09BE \u09A0\u09BF\u0995 \u09B9\u09AC\u09C7\u0964</span>
+        <a href="https://www.videolan.org/vlc/" target="_blank" rel="noopener noreferrer" class="cv-vlc-chip">\u25B6 VLC Player \u09A1\u09BE\u0989\u09A8\u09B2\u09CB\u09A1</a>
       </div>
       <div class="cv-watch-dl-head">
         <div class="cv-watch-dl-title">
-          <span aria-hidden="true">👇</span>
+          <span aria-hidden="true">\u{1F447}</span>
           <h2>DOWNLOAD LINKS</h2>
-          <span aria-hidden="true">👇</span>
-          ${epBadge}
+          <span aria-hidden="true">\u{1F447}</span>
+          ${B}
         </div>
-        <a id="cvWatchDlCenterLink" class="cv-watch-dl-center" href="download.html?${esc(dlCenterQs.toString())}">More Options ↗</a>
+        <a id="cvWatchDlCenterLink" class="cv-watch-dl-center" href="download.html?${p(Pe.toString())}">More Options \u2197</a>
       </div>
-      ${quickBarHtml}
-      ${bodyHtml}
-      <div class="cv-watch-dl-foot">MovieStreamBD · Direct &amp; Verified Mirror Downloads</div>
-    `;
-  }
-
-  function syncPlayerUiState() {
-    updateDownloadLink();
-    if (!playerApi) return;
-    const st = playerApi.getState();
-
-    // Update utility strip buttons below player
-    const boostChip = $("#cvUtilBoost");
-    const subChip = $("#cvUtilSub");
-    const qualChip = $("#cvUtilQual");
-    const ambientChip = $("#cvUtilAmbient");
-    if (boostChip) {
-      boostChip.classList.toggle("boosted", st.soundBoost > 100);
-      boostChip.innerHTML = `<span aria-hidden="true">🔊</span> Sound Boost: ${st.soundBoost}%`;
-    }
-    if (subChip) {
-      const activeSub = st.activeSubtitleIdx >= 0 ? st.subtitles[st.activeSubtitleIdx] : null;
-      subChip.classList.toggle("active", Boolean(activeSub));
-      subChip.textContent = activeSub ? `CC: ${activeSub.label}` : "Subtitles (CC)";
-    }
-    if (qualChip) {
-      const qualText = st.preferredQuality === "auto" ? `Auto (${st.activeQuality})` : st.activeQuality;
-      qualChip.textContent = qualText;
-    }
-    if (ambientChip) {
-      ambientChip.classList.toggle("active", Boolean(st.ambientMode));
-      ambientChip.setAttribute("aria-pressed", st.ambientMode ? "true" : "false");
-      const labelEl = ambientChip.querySelector("span");
-      if (labelEl) labelEl.textContent = st.ambientMode ? "Ambient: ON" : "Ambient: OFF";
-    }
-
-    // Update Settings modal if open
-    const modal = $("#cvPlayerSettingsModal");
-    if (!modal || modal.hidden) return;
-
-    const isSaver = st.playbackMode === "data-saver";
-    const modeVal = $("#cvModalPlaybackModeVal");
-    const modeHint = $("#cvModalPlaybackModeHint");
-    if (modeVal) {
-      modeVal.textContent = isSaver ? "Data Saver ON" : "High Quality";
-      modeVal.style.color = isSaver ? "#34d399" : "#fda4af";
-    }
-    if (modeHint) {
-      modeHint.textContent = isSaver
-        ? "Caps bitrate (≤480p) and limits background buffering."
-        : "Streams highest available HD resolution & full bitrate.";
-    }
-    modal.querySelectorAll("[data-set-playback-mode]").forEach(btn => {
-      btn.classList.toggle("active", btn.dataset.setPlaybackMode === (st.playbackMode || "high-quality"));
-    });
-
-    const qualGrid = $("#cvModalQualGrid");
-    if (qualGrid) {
-      const autoLabel = `Auto (${st.activeQuality})`;
-      const pills = [
-        `<button type="button" class="cv-qs-btn ${st.preferredQuality === "auto" ? "active" : ""}" data-set-quality="auto">${esc(autoLabel)}${st.preferredQuality === "auto" ? " <span>✓</span>" : ""}</button>`,
-        ...st.qualities
-          .slice()
-          .sort((a, b) => Number.parseInt(b, 10) - Number.parseInt(a, 10))
-          .map(q => {
-            const active = st.preferredQuality === q;
-            return `<button type="button" class="cv-qs-btn ${active ? "active" : ""}" data-set-quality="${esc(q)}">${esc(q)} HD${active ? " <span>✓</span>" : ""}</button>`;
-          })
-      ];
-      qualGrid.innerHTML = pills.join("");
-    }
-
-    const boostVal = $("#cvModalBoostVal");
-    const boostRange = $("#cvModalBoostRange");
-    if (boostVal) boostVal.innerHTML = `${st.soundBoost}%${st.soundBoost > 100 ? " 🔥" : ""}`;
-    if (boostRange && Number(boostRange.value) !== st.soundBoost) boostRange.value = String(st.soundBoost);
-    modal.querySelectorAll("[data-boost-preset]").forEach(btn => {
-      btn.classList.toggle("active", Number(btn.dataset.boostPreset) === st.soundBoost);
-    });
-
-    const brightVal = $("#cvModalBrightVal");
-    const brightRange = $("#cvModalBrightRange");
-    if (brightVal) brightVal.textContent = `${st.brightness}%`;
-    if (brightRange && Number(brightRange.value) !== st.brightness) brightRange.value = String(st.brightness);
-
-    const ambientVal = $("#cvModalAmbientVal");
-    const ambientLevels = $("#cvModalAmbientLevels");
-    if (ambientVal) {
-      ambientVal.textContent = st.ambientMode ? "ON ✓" : "OFF";
-      ambientVal.classList.toggle("on", Boolean(st.ambientMode));
-    }
-    if (ambientLevels) {
-      ambientLevels.hidden = !st.ambientMode;
-      ambientLevels.querySelectorAll("[data-ambient-level]").forEach(btn => {
-        btn.classList.toggle("active", btn.dataset.ambientLevel === st.ambientLevel);
-      });
-    }
-
-    const bnToggleVal = $("#cvModalBnSubVal");
-    if (bnToggleVal) {
-      const activeSub = st.activeSubtitleIdx >= 0 ? st.subtitles[st.activeSubtitleIdx] : null;
-      bnToggleVal.textContent = activeSub ? `${activeSub.label} ✓` : st.subtitles.length ? "OFF" : "Unavailable";
-      bnToggleVal.classList.toggle("on", Boolean(activeSub));
-    }
-
-    const subPicker = $("#cvModalSubTracks");
-    if (subPicker) {
-      if (st.subtitles.length) {
-        subPicker.hidden = false;
-        subPicker.innerHTML = [
-          `<button type="button" class="cv-sub-pill ${st.activeSubtitleIdx < 0 ? "active" : ""}" data-set-sub="-1">OFF</button>`,
-          ...st.subtitles.map(
-            s => `<button type="button" class="cv-sub-pill ${st.activeSubtitleIdx === s.index ? "active" : ""}" data-set-sub="${s.index}">${esc(s.label)}</button>`
-          )
-        ].join("");
-      } else {
-        subPicker.hidden = true;
-      }
-    }
-
-    const speedVal = $("#cvModalSpeedVal");
-    if (speedVal) speedVal.textContent = `${st.speed}x`;
-    modal.querySelectorAll("[data-set-speed]").forEach(btn => {
-      btn.classList.toggle("active", Number(btn.dataset.setSpeed) === st.speed);
-    });
-
-    const audioSec = $("#cvModalAudioSection");
-    const audioPicker = $("#cvModalAudioTracks");
-    if (audioSec && audioPicker) {
-      if (Array.isArray(st.audioTracks) && st.audioTracks.length > 1) {
-        audioSec.hidden = false;
-        audioPicker.innerHTML = st.audioTracks
-          .map(a => `<button type="button" class="cv-sub-pill ${st.activeAudioIdx === a.index ? "active" : ""}" data-set-audio="${a.index}">${esc(a.label)}</button>`)
-          .join("");
-      } else {
-        audioSec.hidden = true;
-      }
-    }
-  }
-
-  function ensureSettingsModal() {
-    let modal = $("#cvPlayerSettingsModal");
-    if (modal) return modal;
-
-    modal = document.createElement("div");
-    modal.id = "cvPlayerSettingsModal";
-    modal.className = "cv-ps-backdrop";
-    modal.hidden = true;
-    modal.innerHTML = `
+      ${He}
+      ${ae}
+      <div class="cv-watch-dl-foot">MovieStreamBD \xB7 Direct &amp; Verified Mirror Downloads</div>
+    `}function I(){if(Je(),!C)return;const e=C.getState(),t=o("#cvUtilBoost"),a=o("#cvUtilSub"),i=o("#cvUtilQual"),n=o("#cvUtilAmbient");if(t&&(t.classList.toggle("boosted",e.soundBoost>100),t.innerHTML=`<span aria-hidden="true">\u{1F50A}</span> Sound Boost: ${e.soundBoost}%`),a){const S=e.activeSubtitleIdx>=0?e.subtitles[e.activeSubtitleIdx]:null;a.classList.toggle("active",!!S),a.textContent=S?`CC: ${S.label}`:"Subtitles (CC)"}if(i){const S=e.preferredQuality==="auto"?`Auto (${e.activeQuality})`:e.activeQuality;i.textContent=S}if(n){n.classList.toggle("active",!!e.ambientMode),n.setAttribute("aria-pressed",e.ambientMode?"true":"false");const S=n.querySelector("span");S&&(S.textContent=e.ambientMode?"Ambient: ON":"Ambient: OFF")}const s=o("#cvPlayerSettingsModal");if(!s||s.hidden)return;const d=e.playbackMode==="data-saver",v=o("#cvModalPlaybackModeVal"),u=o("#cvModalPlaybackModeHint");v&&(v.textContent=d?"Data Saver ON":"High Quality",v.style.color=d?"#34d399":"#fda4af"),u&&(u.textContent=d?"Caps bitrate (\u2264480p) and limits background buffering.":"Streams highest available HD resolution & full bitrate."),s.querySelectorAll("[data-set-playback-mode]").forEach(S=>{S.classList.toggle("active",S.dataset.setPlaybackMode===(e.playbackMode||"high-quality"))});const w=o("#cvModalQualGrid");if(w){const S=`Auto (${e.activeQuality})`,K=[`<button type="button" class="cv-qs-btn ${e.preferredQuality==="auto"?"active":""}" data-set-quality="auto">${p(S)}${e.preferredQuality==="auto"?" <span>\u2713</span>":""}</button>`,...e.qualities.slice().sort((V,ae)=>Number.parseInt(ae,10)-Number.parseInt(V,10)).map(V=>{const ae=e.preferredQuality===V;return`<button type="button" class="cv-qs-btn ${ae?"active":""}" data-set-quality="${p(V)}">${p(V)} HD${ae?" <span>\u2713</span>":""}</button>`})];w.innerHTML=K.join("")}const x=o("#cvModalBoostVal"),c=o("#cvModalBoostRange");x&&(x.innerHTML=`${e.soundBoost}%${e.soundBoost>100?" \u{1F525}":""}`),c&&Number(c.value)!==e.soundBoost&&(c.value=String(e.soundBoost)),s.querySelectorAll("[data-boost-preset]").forEach(S=>{S.classList.toggle("active",Number(S.dataset.boostPreset)===e.soundBoost)});const y=o("#cvModalBrightVal"),k=o("#cvModalBrightRange");y&&(y.textContent=`${e.brightness}%`),k&&Number(k.value)!==e.brightness&&(k.value=String(e.brightness));const L=o("#cvModalAmbientVal"),g=o("#cvModalAmbientLevels");L&&(L.textContent=e.ambientMode?"ON \u2713":"OFF",L.classList.toggle("on",!!e.ambientMode)),g&&(g.hidden=!e.ambientMode,g.querySelectorAll("[data-ambient-level]").forEach(S=>{S.classList.toggle("active",S.dataset.ambientLevel===e.ambientLevel)}));const q=o("#cvModalBnSubVal");if(q){const S=e.activeSubtitleIdx>=0?e.subtitles[e.activeSubtitleIdx]:null;q.textContent=S?`${S.label} \u2713`:e.subtitles.length?"OFF":"Unavailable",q.classList.toggle("on",!!S)}const l=o("#cvModalSubTracks");l&&(e.subtitles.length?(l.hidden=!1,l.innerHTML=[`<button type="button" class="cv-sub-pill ${e.activeSubtitleIdx<0?"active":""}" data-set-sub="-1">OFF</button>`,...e.subtitles.map(S=>`<button type="button" class="cv-sub-pill ${e.activeSubtitleIdx===S.index?"active":""}" data-set-sub="${S.index}">${p(S.label)}</button>`)].join("")):l.hidden=!0);const f=o("#cvModalSpeedVal");f&&(f.textContent=`${e.speed}x`),s.querySelectorAll("[data-set-speed]").forEach(S=>{S.classList.toggle("active",Number(S.dataset.setSpeed)===e.speed)});const B=o("#cvModalAudioSection"),P=o("#cvModalAudioTracks");B&&P&&(Array.isArray(e.audioTracks)&&e.audioTracks.length>1?(B.hidden=!1,P.innerHTML=e.audioTracks.map(S=>`<button type="button" class="cv-sub-pill ${e.activeAudioIdx===S.index?"active":""}" data-set-audio="${S.index}">${p(S.label)}</button>`).join("")):B.hidden=!0)}function mt(){let e=o("#cvPlayerSettingsModal");return e||(e=document.createElement("div"),e.id="cvPlayerSettingsModal",e.className="cv-ps-backdrop",e.hidden=!0,e.innerHTML=`
       <div class="cv-ps-card" role="dialog" aria-modal="true" aria-label="Player Settings">
         <div class="cv-ps-head">
-          <span class="cv-ps-head-title">PLAYBACK DATA MODE (ডেটা সেভার)</span>
-          <button type="button" class="cv-ps-close" aria-label="Close settings">×</button>
+          <span class="cv-ps-head-title">PLAYBACK DATA MODE (\u09A1\u09C7\u099F\u09BE \u09B8\u09C7\u09AD\u09BE\u09B0)</span>
+          <button type="button" class="cv-ps-close" aria-label="Close settings">\xD7</button>
         </div>
         <div class="cv-ps-row-head" style="margin-bottom:8px">
           <small id="cvModalPlaybackModeHint" style="color:#94a3b8;font-size:12px">Streams highest available HD resolution &amp; full bitrate.</small>
           <b id="cvModalPlaybackModeVal" style="font-size:12px">High Quality</b>
         </div>
         <div class="cv-qs-grid" style="margin-bottom:14px">
-          <button type="button" class="cv-qs-btn" data-set-playback-mode="data-saver">⚡ Data Saver</button>
-          <button type="button" class="cv-qs-btn" data-set-playback-mode="high-quality">✨ High Quality</button>
+          <button type="button" class="cv-qs-btn" data-set-playback-mode="data-saver">\u26A1 Data Saver</button>
+          <button type="button" class="cv-qs-btn" data-set-playback-mode="high-quality">\u2728 High Quality</button>
         </div>
 
         <div class="cv-ps-head" style="margin-top:4px">
-          <span class="cv-ps-head-title">VIDEO QUALITY (কোয়ালিটি সিলেক্ট করুন)</span>
+          <span class="cv-ps-head-title">VIDEO QUALITY (\u0995\u09CB\u09DF\u09BE\u09B2\u09BF\u099F\u09BF \u09B8\u09BF\u09B2\u09C7\u0995\u09CD\u099F \u0995\u09B0\u09C1\u09A8)</span>
         </div>
         <div id="cvModalQualGrid" class="cv-qs-grid"></div>
 
         <div class="cv-ps-section">
           <div class="cv-ps-row-head">
-            <span>🔊 Ultra Sound Boost (সাউন্ড বুস্ট)</span>
+            <span>\u{1F50A} Ultra Sound Boost (\u09B8\u09BE\u0989\u09A8\u09CD\u09A1 \u09AC\u09C1\u09B8\u09CD\u099F)</span>
             <b id="cvModalBoostVal" class="cv-ps-boost-val">100%</b>
           </div>
           <input id="cvModalBoostRange" class="cv-ps-slider cv-ps-slider-red" type="range" min="100" max="400" step="5" value="100" aria-label="Ultra Sound Boost percentage">
@@ -894,13 +67,13 @@
             <button type="button" data-boost-preset="150">150%</button>
             <button type="button" data-boost-preset="200">200%</button>
             <button type="button" data-boost-preset="300">300%</button>
-            <button type="button" data-boost-preset="400">400% 🔥</button>
+            <button type="button" data-boost-preset="400">400% \u{1F525}</button>
           </div>
         </div>
 
         <div class="cv-ps-section">
           <div class="cv-ps-row-head">
-            <span>☀ Brightness (ব্রাইটনেস)</span>
+            <span>\u2600 Brightness (\u09AC\u09CD\u09B0\u09BE\u0987\u099F\u09A8\u09C7\u09B8)</span>
             <b id="cvModalBrightVal" class="cv-ps-bright-val">100%</b>
           </div>
           <input id="cvModalBrightRange" class="cv-ps-slider cv-ps-slider-gold" type="range" min="30" max="180" step="5" value="100" aria-label="Screen brightness percentage">
@@ -925,8 +98,8 @@
         </div>
 
         <button type="button" id="cvModalAmbientBtn" class="cv-ps-action-row">
-          <span>Ambient Mode (সিনেমা গ্লো লাইট)</span>
-          <b id="cvModalAmbientVal" class="on">ON ✓</b>
+          <span>Ambient Mode (\u09B8\u09BF\u09A8\u09C7\u09AE\u09BE \u0997\u09CD\u09B2\u09CB \u09B2\u09BE\u0987\u099F)</span>
+          <b id="cvModalAmbientVal" class="on">ON \u2713</b>
         </button>
         <div id="cvModalAmbientLevels" class="cv-sub-pill-strip">
           <button type="button" class="cv-sub-pill" data-ambient-level="soft">Soft</button>
@@ -935,7 +108,7 @@
         </div>
 
         <button type="button" id="cvModalBnSubBtn" class="cv-ps-action-row">
-          <span>বাংলা Subtitle</span>
+          <span>\u09AC\u09BE\u0982\u09B2\u09BE Subtitle</span>
           <b id="cvModalBnSubVal">OFF</b>
         </button>
         <div id="cvModalSubTracks" class="cv-sub-pill-strip" hidden></div>
@@ -962,1123 +135,85 @@
           <button type="button" data-set-speed="2">2x</button>
         </div>
       </div>
-    `;
-    document.body.appendChild(modal);
-
-    modal.addEventListener("click", e => {
-      if (e.target === modal || e.target.closest(".cv-ps-close")) {
-        modal.hidden = true;
-        $("#cvWatchTopSettings")?.classList.remove("active");
-        return;
-      }
-      const modePick = e.target.closest("[data-set-playback-mode]");
-      if (modePick && playerApi) {
-        playerApi.setPlaybackMode?.(modePick.dataset.setPlaybackMode);
-        syncPlayerUiState();
-        return;
-      }
-      const qBtn = e.target.closest("[data-set-quality]");
-      if (qBtn && playerApi) {
-        playerApi.selectQuality(qBtn.dataset.setQuality);
-        syncPlayerUiState();
-        return;
-      }
-      const boostBtn = e.target.closest("[data-boost-preset]");
-      if (boostBtn && playerApi) {
-        playerApi.setSoundBoost(Number(boostBtn.dataset.boostPreset));
-        syncPlayerUiState();
-        return;
-      }
-      const modeBtn = e.target.closest("[data-screen-mode]");
-      if (modeBtn && playerApi) {
-        playerApi.setScreenMode(modeBtn.dataset.screenMode);
-        modal.hidden = true;
-        $("#cvWatchTopSettings")?.classList.remove("active");
-        return;
-      }
-      if (e.target.closest("#cvModalAmbientBtn") && playerApi) {
-        playerApi.toggleAmbientMode?.();
-        syncPlayerUiState();
-        return;
-      }
-      const ambLevelBtn = e.target.closest("[data-ambient-level]");
-      if (ambLevelBtn && playerApi) {
-        playerApi.setAmbientLevel?.(ambLevelBtn.dataset.ambientLevel);
-        syncPlayerUiState();
-        return;
-      }
-      if (e.target.closest("#cvModalBnSubBtn") && playerApi) {
-        const res = playerApi.toggleBanglaSubtitle();
-        if (res < 0 && !playerApi.getState().subtitles.length) {
-          showToast("No subtitle tracks available for this episode");
-        }
-        syncPlayerUiState();
-        return;
-      }
-      if (e.target.closest("#cvModalExtractSubBtn")) {
-        extractEmbeddedMkvSubtitles();
-        return;
-      }
-      const subBtn = e.target.closest("[data-set-sub]");
-      if (subBtn && playerApi) {
-        playerApi.setActiveSubtitle(Number(subBtn.dataset.setSub));
-        syncPlayerUiState();
-        return;
-      }
-      const audioBtn = e.target.closest("[data-set-audio]");
-      if (audioBtn && playerApi) {
-        playerApi.setAudioTrack?.(Number(audioBtn.dataset.setAudio));
-        syncPlayerUiState();
-        return;
-      }
-      const spdBtn = e.target.closest("[data-set-speed]");
-      if (spdBtn && playerApi) {
-        playerApi.setSpeed(Number(spdBtn.dataset.setSpeed));
-        syncPlayerUiState();
-      }
-    });
-
-    $("#cvModalBoostRange")?.addEventListener("input", e => {
-      playerApi?.setSoundBoost(Number(e.target.value));
-      syncPlayerUiState();
-    });
-    $("#cvModalBrightRange")?.addEventListener("input", e => {
-      playerApi?.setBrightness(Number(e.target.value));
-      syncPlayerUiState();
-    });
-
-    return modal;
-  }
-
-  let mkvSubExtracting = false;
-  async function extractEmbeddedMkvSubtitles() {
-    if (mkvSubExtracting) return;
-    const activeSrc = playerApi?.getActiveSource?.() || currentPlayableSources[0];
-    const targetUrl = String(activeSrc?.originalUrl || activeSrc?.directUrl || activeSrc?.url || "").trim();
-    if (!targetUrl) {
-      showToast("ভিডিও স্ট্রিম লোড হওয়ার পর আবার চেষ্টা করুন");
-      return;
-    }
-    const statusLabel = $("#cvModalExtractSubVal");
-    mkvSubExtracting = true;
-    if (statusLabel) statusLabel.textContent = "Extracting…";
-    try {
-      const video = $("#movieWatchVideo");
-      const curSec = Math.max(0, Math.floor(video?.currentTime || 0));
-      let resp = await fetch(`/api/subtitles/extract?url=${encodeURIComponent(targetUrl)}&mode=probe`);
-      let data = await resp.json().catch(() => ({}));
-      if ((!resp.ok || !data?.ok || !data?.vtt) && curSec >= 0) {
-        resp = await fetch(`/api/subtitles/extract?url=${encodeURIComponent(targetUrl)}&mode=window&start=${curSec}`);
-        data = await resp.json().catch(() => ({}));
-      }
-      if (!resp.ok || !data?.ok || !data?.vtt) {
-        throw new Error(data?.error || "No embedded MKV subtitle track found");
-      }
-      const blobUrl = URL.createObjectURL(new Blob([data.vtt], { type: "text/vtt" }));
-      const nextSub = { label: "Embedded (MKV)", language: "en", url: blobUrl };
-      currentSubtitles = [...currentSubtitles.filter(s => s?.label !== "Embedded (MKV)"), nextSub];
-      if (playerApi?.setSubtitles) {
-        await playerApi.setSubtitles(currentSubtitles);
-        const st = playerApi.getState();
-        const foundIdx = (st?.subtitles || []).findIndex(s => s.label === "Embedded (MKV)");
-        if (foundIdx >= 0) playerApi.setActiveSubtitle(foundIdx);
-      }
-      if (statusLabel) statusLabel.textContent = "Loaded ✓";
-      syncPlayerUiState();
-      showToast("MKV সাবটাইটেল যুক্ত হয়েছে!");
-    } catch (err) {
-      if (statusLabel) statusLabel.textContent = "Unavailable";
-      showToast(err?.message || "এমবেডেড সাবটাইটেল পাওয়া যায়নি");
-    } finally {
-      mkvSubExtracting = false;
-    }
-  }
-
-  function closeReportModal() {
-    const m = $("#cvBrokenReportModal");
-    if (!m) return;
-    m.remove();
-    document.body.classList.remove("cv-modal-open");
-  }
-
-  function openBrokenLinkReportModal() {
-    closeReportModal();
-    const ep = episodes[selectedEpIdx];
-    const epLabel = watchDetail?.isMovie
-      ? "Full Movie"
-      : `S${String(Number(ep?.seasonNumber ?? ep?.se ?? 1) || 1).padStart(2, "0")}E${String(Number(ep?.episodeNumber ?? ep?.number ?? selectedEpIdx + 1) || 1).padStart(2, "0")}`;
-    const title = watchDetail?.title || requestedTitle || "Untitled";
-
-    const modal = document.createElement("div");
-    modal.id = "cvBrokenReportModal";
-    modal.className = "cv-details-modal";
-    modal.setAttribute("role", "dialog");
-    modal.setAttribute("aria-modal", "true");
-    modal.setAttribute("aria-label", "Report Broken Video Link");
-    modal.innerHTML = `
+    `,document.body.appendChild(e),e.addEventListener("click",t=>{if(t.target===e||t.target.closest(".cv-ps-close")){e.hidden=!0,o("#cvWatchTopSettings")?.classList.remove("active");return}const a=t.target.closest("[data-set-playback-mode]");if(a&&C){C.setPlaybackMode?.(a.dataset.setPlaybackMode),I();return}const i=t.target.closest("[data-set-quality]");if(i&&C){C.selectQuality(i.dataset.setQuality),I();return}const n=t.target.closest("[data-boost-preset]");if(n&&C){C.setSoundBoost(Number(n.dataset.boostPreset)),I();return}const s=t.target.closest("[data-screen-mode]");if(s&&C){C.setScreenMode(s.dataset.screenMode),e.hidden=!0,o("#cvWatchTopSettings")?.classList.remove("active");return}if(t.target.closest("#cvModalAmbientBtn")&&C){C.toggleAmbientMode?.(),I();return}const d=t.target.closest("[data-ambient-level]");if(d&&C){C.setAmbientLevel?.(d.dataset.ambientLevel),I();return}if(t.target.closest("#cvModalBnSubBtn")&&C){C.toggleBanglaSubtitle()<0&&!C.getState().subtitles.length&&T("No subtitle tracks available for this episode"),I();return}if(t.target.closest("#cvModalExtractSubBtn")){gt();return}const v=t.target.closest("[data-set-sub]");if(v&&C){C.setActiveSubtitle(Number(v.dataset.setSub)),I();return}const u=t.target.closest("[data-set-audio]");if(u&&C){C.setAudioTrack?.(Number(u.dataset.setAudio)),I();return}const w=t.target.closest("[data-set-speed]");w&&C&&(C.setSpeed(Number(w.dataset.setSpeed)),I())}),o("#cvModalBoostRange")?.addEventListener("input",t=>{C?.setSoundBoost(Number(t.target.value)),I()}),o("#cvModalBrightRange")?.addEventListener("input",t=>{C?.setBrightness(Number(t.target.value)),I()}),e)}let Oe=!1;async function gt(){if(Oe)return;const e=C?.getActiveSource?.()||he[0],t=String(e?.originalUrl||e?.directUrl||e?.url||"").trim();if(!t){T("\u09AD\u09BF\u09A1\u09BF\u0993 \u09B8\u09CD\u099F\u09CD\u09B0\u09BF\u09AE \u09B2\u09CB\u09A1 \u09B9\u0993\u09DF\u09BE\u09B0 \u09AA\u09B0 \u0986\u09AC\u09BE\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8");return}const a=o("#cvModalExtractSubVal");Oe=!0,a&&(a.textContent="Extracting\u2026");try{const i=o("#movieWatchVideo"),n=Math.max(0,Math.floor(i?.currentTime||0));let s=await fetch(`/api/subtitles/extract?url=${encodeURIComponent(t)}&mode=probe`),d=await s.json().catch(()=>({}));if((!s.ok||!d?.ok||!d?.vtt)&&n>=0&&(s=await fetch(`/api/subtitles/extract?url=${encodeURIComponent(t)}&mode=window&start=${n}`),d=await s.json().catch(()=>({}))),!s.ok||!d?.ok||!d?.vtt)throw new Error(d?.error||"No embedded MKV subtitle track found");const u={label:"Embedded (MKV)",language:"en",url:URL.createObjectURL(new Blob([d.vtt],{type:"text/vtt"}))};if(oe=[...oe.filter(w=>w?.label!=="Embedded (MKV)"),u],C?.setSubtitles){await C.setSubtitles(oe);const x=(C.getState()?.subtitles||[]).findIndex(c=>c.label==="Embedded (MKV)");x>=0&&C.setActiveSubtitle(x)}a&&(a.textContent="Loaded \u2713"),I(),T("MKV \u09B8\u09BE\u09AC\u099F\u09BE\u0987\u099F\u09C7\u09B2 \u09AF\u09C1\u0995\u09CD\u09A4 \u09B9\u09DF\u09C7\u099B\u09C7!")}catch(i){a&&(a.textContent="Unavailable"),T(i?.message||"\u098F\u09AE\u09AC\u09C7\u09A1\u09C7\u09A1 \u09B8\u09BE\u09AC\u099F\u09BE\u0987\u099F\u09C7\u09B2 \u09AA\u09BE\u0993\u09DF\u09BE \u09AF\u09BE\u09DF\u09A8\u09BF")}finally{Oe=!1}}function Ie(){const e=o("#cvBrokenReportModal");e&&(e.remove(),document.body.classList.remove("cv-modal-open"))}function ht(){Ie();const e=E[X],t=m?.isMovie?"Full Movie":`S${String(Number(e?.seasonNumber??e?.se??1)||1).padStart(2,"0")}E${String(Number(e?.episodeNumber??e?.number??X+1)||1).padStart(2,"0")}`,a=m?.title||H||"Untitled",i=document.createElement("div");i.id="cvBrokenReportModal",i.className="cv-details-modal",i.setAttribute("role","dialog"),i.setAttribute("aria-modal","true"),i.setAttribute("aria-label","Report Broken Video Link"),i.innerHTML=`
       <div class="cv-details-backdrop" data-close-report></div>
       <div class="cv-req-sheet">
-        <button type="button" class="cv-details-close" data-close-report aria-label="Close report modal">×</button>
-        <h2 class="cv-req-title">⚠️ Report Broken Link (লিংক রিপোর্ট)</h2>
-        <p class="cv-req-sub">${esc(title)} · ${esc(epLabel)}</p>
+        <button type="button" class="cv-details-close" data-close-report aria-label="Close report modal">\xD7</button>
+        <h2 class="cv-req-title">\u26A0\uFE0F Report Broken Link (\u09B2\u09BF\u0982\u0995 \u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F)</h2>
+        <p class="cv-req-sub">${p(a)} \xB7 ${p(t)}</p>
         <form id="cvReportForm" class="cv-req-form">
           <div class="cv-req-field">
-            <label for="cvReportReason">সমস্যার ধরন (Issue Type)</label>
+            <label for="cvReportReason">\u09B8\u09AE\u09B8\u09CD\u09AF\u09BE\u09B0 \u09A7\u09B0\u09A8 (Issue Type)</label>
             <select id="cvReportReason" class="cv-req-select">
-              <option value="Video not playing / Server error">ভিডিও প্লে হচ্ছে না (Video not playing)</option>
-              <option value="Audio or Dub mismatch">অডিও বা ডাবিং সমস্যা (Audio issue)</option>
-              <option value="Subtitle missing or out of sync">সাবটাইটেল সমস্যা (Subtitle issue)</option>
-              <option value="Wrong episode or dead download link">ভুল এপিসোড / ডাউনলোড কাজ করছে না</option>
+              <option value="Video not playing / Server error">\u09AD\u09BF\u09A1\u09BF\u0993 \u09AA\u09CD\u09B2\u09C7 \u09B9\u099A\u09CD\u099B\u09C7 \u09A8\u09BE (Video not playing)</option>
+              <option value="Audio or Dub mismatch">\u0985\u09A1\u09BF\u0993 \u09AC\u09BE \u09A1\u09BE\u09AC\u09BF\u0982 \u09B8\u09AE\u09B8\u09CD\u09AF\u09BE (Audio issue)</option>
+              <option value="Subtitle missing or out of sync">\u09B8\u09BE\u09AC\u099F\u09BE\u0987\u099F\u09C7\u09B2 \u09B8\u09AE\u09B8\u09CD\u09AF\u09BE (Subtitle issue)</option>
+              <option value="Wrong episode or dead download link">\u09AD\u09C1\u09B2 \u098F\u09AA\u09BF\u09B8\u09CB\u09A1 / \u09A1\u09BE\u0989\u09A8\u09B2\u09CB\u09A1 \u0995\u09BE\u099C \u0995\u09B0\u099B\u09C7 \u09A8\u09BE</option>
             </select>
           </div>
           <div class="cv-req-field">
-            <label for="cvReportNotes">বিস্তারিত বিবরণ (ঐচ্ছিক)</label>
-            <textarea id="cvReportNotes" class="cv-req-textarea" maxlength="400" placeholder="কোন সার্ভারে সমস্যা হচ্ছে বা কী এরর দেখাচ্ছে লিখুন…"></textarea>
+            <label for="cvReportNotes">\u09AC\u09BF\u09B8\u09CD\u09A4\u09BE\u09B0\u09BF\u09A4 \u09AC\u09BF\u09AC\u09B0\u09A3 (\u0990\u099A\u09CD\u099B\u09BF\u0995)</label>
+            <textarea id="cvReportNotes" class="cv-req-textarea" maxlength="400" placeholder="\u0995\u09CB\u09A8 \u09B8\u09BE\u09B0\u09CD\u09AD\u09BE\u09B0\u09C7 \u09B8\u09AE\u09B8\u09CD\u09AF\u09BE \u09B9\u099A\u09CD\u099B\u09C7 \u09AC\u09BE \u0995\u09C0 \u098F\u09B0\u09B0 \u09A6\u09C7\u0996\u09BE\u099A\u09CD\u099B\u09C7 \u09B2\u09BF\u0996\u09C1\u09A8\u2026"></textarea>
           </div>
-          <button type="submit" id="cvReportSubmitBtn" class="cv-btn-blue-grad" style="width:100%">রিপোর্ট পাঠান</button>
+          <button type="submit" id="cvReportSubmitBtn" class="cv-btn-blue-grad" style="width:100%">\u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F \u09AA\u09BE\u09A0\u09BE\u09A8</button>
         </form>
       </div>
-    `;
-    document.body.appendChild(modal);
-    document.body.classList.add("cv-modal-open");
-
-    modal.addEventListener("click", e => {
-      if (e.target.closest("[data-close-report]")) closeReportModal();
-    });
-
-    $("#cvReportForm")?.addEventListener("submit", async e => {
-      e.preventDefault();
-      const reason = $("#cvReportReason")?.value || "Broken link";
-      const extra = $("#cvReportNotes")?.value?.trim() || "";
-      const notes = extra ? `${reason} — ${extra}` : reason;
-      const btn = $("#cvReportSubmitBtn");
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "পাঠানো হচ্ছে…";
-      }
-      try {
-        const r = await fetch("/api/requests", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            type: "BROKEN_LINK",
-            title,
-            path,
-            episode: epLabel,
-            language: watchDetail?.language || "",
-            notes
-          })
-        });
-        const d = await r.json();
-        if (!r.ok || !d?.ok) throw new Error(d?.error || "Report failed");
-        showToast("রিপোর্ট জমা হয়েছে! দ্রুত লিংক ঠিক করা হবে।");
-        closeReportModal();
-      } catch (err) {
-        showToast(err?.message || "রিপোর্ট পাঠানো যায়নি");
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = "রিপোর্ট পাঠান";
-        }
-      }
-    });
-  }
-
-  function openSettingsModal() {
-    const modal = ensureSettingsModal();
-    modal.hidden = false;
-    $("#cvWatchTopSettings")?.classList.add("active");
-    syncPlayerUiState();
-  }
-
-  async function playEpisode(idx, opts = {}) {
-    const ep = episodes[idx];
-    if (!ep) return;
-    selectedEpIdx = idx;
-    const reqId = ++streamReqId;
-    const video = $("#movieWatchVideo");
-    if (video && (opts.fromUserClick || opts.dubLock)) {
-      video.muted = false;
-      video.defaultMuted = false;
-    }
-    const streamMsg = $("#cvStreamStatusText");
-    if (streamMsg) streamMsg.textContent = "Loading video stream…";
-    const stageEl = root.querySelector(".cv-player-stage");
-    if (stageEl) {
-      stageEl.querySelector(".cv-stage-embed")?.remove();
-      stageEl.querySelector(".cv-stage-fallback")?.remove();
-      stageEl.querySelector(".cv-stage-loading")?.remove();
-      const loadBox = document.createElement("div");
-      loadBox.className = "cv-stage-loading";
-      const bgPoster = safeImg(posterOf(watchDetail));
-      loadBox.style.cssText =
-        `position:absolute;inset:0;z-index:18;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:18px;text-align:center;color:#f3f4f6;border-radius:10px;${bgPoster ? `background:linear-gradient(rgba(8,10,16,.72),rgba(8,10,16,.84)),url('${bgPoster.replace(/'/g, "%27")}') center/cover no-repeat;` : "background:rgba(8,10,16,.92);"}`;
-      loadBox.innerHTML = `<div style="width:36px;height:36px;border-radius:50%;border:3px solid rgba(255,255,255,.18);border-top-color:#f87171;animation:spin .8s linear infinite"></div>
-        <div style="font-size:13px;font-weight:600;letter-spacing:.01em">Loading video stream…</div>`;
-      stageEl.appendChild(loadBox);
-    }
-    if (video) {
-      video.controls = false;
-      video.style.opacity = "0";
-      video.style.visibility = "";
-    }
-
-    root.querySelectorAll("[data-watch-ep]").forEach(b => b.classList.toggle("active", Number(b.dataset.watchEp) === idx));
-    updateDownloadLink();
-    currentPlayableSources = [];
-    currentSubtitles = [];
-    refreshOfflineBar();
-    renderInlineWatchDownloads(idx, { loadingStream: true });
-
-    const se = Number(ep.seasonNumber ?? ep.se ?? 0) || 0;
-    const epNum = ep.ep != null ? Number(ep.ep) : Number(ep.episodeNumber ?? ep.number ?? 1);
-
-    const streamCache = (window.__cvEpStreamCache = window.__cvEpStreamCache || new Map());
-    const buildStreamQs = (targetEpIdx, optsObj = {}) => {
-      const targetEp = episodes[targetEpIdx];
-      const tSe = Number(targetEp?.seasonNumber ?? targetEp?.se ?? 0) || 0;
-      const tEpNum = targetEp?.ep != null ? Number(targetEp.ep) : Number(targetEp?.episodeNumber ?? targetEp?.number ?? 1);
-      return new URLSearchParams({
-        path: String(path || watchDetail?.path || ""),
-        subjectId: String(watchDetail?.subjectId || watchDetail?.id || ""),
-        detailPath: String(watchDetail?.detailPath || ""),
-        title: String(watchDetail?.title || ""),
-        se: String(tSe),
-        ep: String(tEpNum),
-        ...(manualDubSelected || optsObj.dubLock ? { dubLock: "1" } : {})
-      });
-    };
-
-    try {
-      const qs = buildStreamQs(idx, opts);
-      const cacheKey = qs.toString();
-      const bypassCache = Boolean(opts.bypassCache);
-      if (bypassCache) streamCache.delete(cacheKey);
-      let r, payload;
-      const cachedStream = !opts.retryCount && !bypassCache && streamCache.get(cacheKey);
-      const inlineEpSourcesReady =
-        !opts.retryCount &&
-        !bypassCache &&
-        !manualDubSelected &&
-        !opts.dubLock &&
-        Array.isArray(ep?.sources) &&
-        ep.sources.length > 0 &&
-        ep.sources.every(s => s && s.serverOk !== undefined);
-      if (cachedStream && Date.now() - cachedStream.at < 120000) {
-        r = { ok: true };
-        payload = cachedStream.payload;
-      } else if (inlineEpSourcesReady) {
-        r = { ok: true };
-        payload = {
-          ok: true,
-          sources: ep.sources,
-          subtitles: Array.isArray(ep.subtitles) ? ep.subtitles : [],
-          audioTracks: Array.isArray(ep.audioTracks) ? ep.audioTracks : []
-        };
-        streamCache.set(cacheKey, { payload, at: Date.now() });
-      } else {
-        try {
-          const preStream = window.__cvWatchStreamPreload;
-          if (
-            preStream &&
-            !opts.retryCount &&
-            !bypassCache &&
-            !manualDubSelected &&
-            !opts.dubLock &&
-            (preStream.path === String(path || watchDetail?.path || "") || preStream.path === initialWatchPath) &&
-            ((preStream.se === 0 && se === 0 && (epNum === 0 || epNum === 1)) ||
-              (preStream.se === se && preStream.ep === epNum)) &&
-            preStream.promise
-          ) {
-            window.__cvWatchStreamPreload = null;
-            const preRes = await preStream.promise.catch(() => null);
-            if (preRes?.ok && Array.isArray(preRes?.data?.sources) && preRes.data.sources.length) {
-              r = { ok: true };
-              payload = preRes.data;
-              if (!payload?.isTrailer) {
-                streamCache.set(cacheKey, { payload, at: Date.now() });
-              }
-            }
-          }
-          if (!payload) {
-            const streamFetchUrl = `/api/movie-api/stream?${cacheKey}${bypassCache ? "&fresh=1" : ""}`;
-            ({ res: r, data: payload } = await safeFetchJson(streamFetchUrl, { cache: bypassCache ? "no-store" : "default", timeoutMs: 14000 }));
-            if (r?.ok && Array.isArray(payload?.sources) && payload.sources.length && !payload?.isTrailer) {
-              streamCache.set(cacheKey, { payload, at: Date.now() });
-            }
-          }
-        } catch (fetchErr) {
-          if (Array.isArray(ep?.sources) && ep.sources.length) {
-            r = { ok: true };
-            payload = { ok: true, sources: ep.sources, subtitles: Array.isArray(ep.subtitles) ? ep.subtitles : [], audioTracks: Array.isArray(ep.audioTracks) ? ep.audioTracks : [] };
-          } else {
-            throw fetchErr;
-          }
-        }
-      }
-      if (reqId !== streamReqId) return;
-
-      const streamRoot = payload.stream || payload.data?.stream || payload.result?.stream || payload.data || payload.result || payload;
-      let explicitList = Array.isArray(streamRoot.sources)
-        ? streamRoot.sources
-        : Array.isArray(streamRoot.streams)
-          ? streamRoot.streams
-          : Array.isArray(payload.sources)
-            ? payload.sources
-            : null;
-      const sourceObjects = [];
-      const visited = new Set();
-      const skipWalkKeys = new Set(["subtitles", "subtitle", "captions", "caption", "tracks", "poster", "thumbnail", "images", "dubs"]);
-      const isPlayableStreamUrl = url => {
-        const s = String(url || "").trim();
-        if (!s || (!/^(https?:)?\/\//i.test(s) && !/^\/(?!\/)/.test(s))) return false;
-        if (/\/api\/moviebox-(?:subtitle|image)\//i.test(s) || /\/api\/poster\//i.test(s)) return false;
-        if (/\.(?:vtt|srt|ass|ssa|jpg|jpeg|png|webp|svg)(?:$|[?#])/i.test(s)) return false;
-        return true;
-      };
-      const sourceKeys = ["url", "playUrl", "play_url", "src", "file", "videoUrl", "video_url", "streamUrl", "stream_url", "downloadUrl", "download_url", "m3u8", "mp4", "proxyUrl", "proxy_url"];
-      const walkStream = (node, depth = 0) => {
-        if (!node || depth > 7 || typeof node !== "object" || visited.has(node)) return;
-        visited.add(node);
-        if (Array.isArray(node)) { node.forEach(item => walkStream(item, depth + 1)); return; }
-        const candidate = sourceKeys.map(key => node[key]).find(value => typeof value === "string" && isPlayableStreamUrl(value));
-        if (candidate) sourceObjects.push(node);
-        for (const [key, value] of Object.entries(node)) {
-          if (skipWalkKeys.has(key)) continue;
-          if (value && typeof value === "object") walkStream(value, depth + 1);
-          else if (typeof value === "string" && ["playUrl", "play_url", "videoUrl", "video_url", "streamUrl", "stream_url", "m3u8", "mp4"].includes(key) && isPlayableStreamUrl(value)) {
-            sourceObjects.push({ [key]: value, quality: node.quality || node.resolution || node.label, type: node.type || node.mime || node.mimeType });
-          }
-        }
-      };
-      if (!explicitList?.length && Array.isArray(ep?.sources) && ep.sources.length) {
-        explicitList = ep.sources;
-      }
-      if (explicitList && explicitList.length) {
-        explicitList.forEach(item => {
-          if (item && typeof item === "object") {
-            const fmt = String(item.format || item.type || item.mime || item.mimeType || "");
-            if (/\bdash\b|dash\+xml/i.test(fmt)) return;
-            const candidate = sourceKeys.map(key => item[key]).find(value => typeof value === "string" && isPlayableStreamUrl(value) && !/\.mpd(?:$|[?#])/i.test(value));
-            if (candidate) sourceObjects.push(item);
-          } else if (typeof item === "string" && isPlayableStreamUrl(item) && !/\.mpd(?:$|[?#])/i.test(item)) {
-            sourceObjects.push({ url: item, quality: "Auto", format: "MP4" });
-          }
-        });
-      } else {
-        walkStream(streamRoot);
-      }
-      const normQ = raw => {
-        const s = String(raw || "Auto").trim();
-        const m = /^(\d{3,4})\s*p?$/i.exec(s);
-        return m ? `${m[1]}p` : s || "Auto";
-      };
-      const isWatchMlbd = watchDetail?.source === "movielinkbd" || watchDetail?.source === "movielinkbd-cinepulse";
-      const isEmbedSourceLike = (url, item) => {
-        const fmt = String(item?.format || item?.type || item?.mime || item?.mimeType || "").toLowerCase();
-        return fmt === "embed" || fmt === "text/html" || /(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(String(url || ""));
-      };
-      const sanitizeMediaSourceUrl = raw => {
-        const s = String(raw || "").trim();
-        if (!s) return "";
-        try {
-          const u = new URL(s, location.origin);
-          if (!/^https?:$/i.test(u.protocol)) return "";
-          const isCpStream = u.pathname === "/api/mb-stream.mp4";
-          for (const k of ["api_key", "apikey", "x-api-key", "x_api_key", "key", "auth", "authorization"]) {
-            u.searchParams.delete(k);
-          }
-          if (isCpStream) {
-            const t = u.searchParams.get("t") || "";
-            return t ? `/api/cinepulse-media?t=${encodeURIComponent(t)}` : "";
-          }
-          return u.origin === location.origin ? u.pathname + u.search : u.href;
-        } catch {
-          return s;
-        }
-      };
-      const isUnsafeWatchDirectUrl = raw =>
-        /(?:hakunaymatata\.com|movielinkbd\.[a-z]+)|\/api\/mb-stream\.mp4|[?&](?:api_key|apikey|x-api-key)=/i.test(String(raw || ""));
-      let sources = [...new Map(sourceObjects.map(s => {
-        const url = sanitizeMediaSourceUrl(s.url || s.playUrl || s.play_url || s.src || s.file || s.videoUrl || s.video_url || s.streamUrl || s.stream_url || s.downloadUrl || s.download_url || s.m3u8 || s.mp4 || s.proxyUrl || s.proxy_url);
-        const safeProxy = sanitizeMediaSourceUrl(s.proxyUrl || s.proxy_url || "");
-        const safeDirect = sanitizeMediaSourceUrl(s.directUrl || "");
-        const mime = s.type || s.mime || s.mimeType || (/\.m3u8(?:$|[?#])/i.test(url) ? "application/vnd.apple.mpegurl" : "video/mp4");
-        const isEmb = isEmbedSourceLike(url, s);
-        const fallbackProvider = isEmb
-          ? (/2embed/i.test(String(url || "")) ? "Cloud Server 2" : "Cloud Server 1")
-          : (isWatchMlbd ? "MovieStreamBD Mirror" : "MovieBox Direct");
-        return [url, {
-          url,
-          quality: normQ(s.quality || s.resolution || s.label || s.name || "Auto"),
-          provider: s.provider || s.source || fallbackProvider,
-          format: String(s.format || ""),
-          mime,
-          audioLanguage: s.audioLanguage || s.audio_language || "",
-          ...(safeProxy ? { proxyUrl: safeProxy } : {}),
-          ...(safeDirect && !isUnsafeWatchDirectUrl(safeDirect) ? { directUrl: safeDirect } : {}),
-          ...(s.directPlayback !== undefined ? { directPlayback: Boolean(s.directPlayback && !isUnsafeWatchDirectUrl(url)) } : {}),
-          ...(s.directCors !== undefined ? { directCors: Boolean(s.directCors && !isUnsafeWatchDirectUrl(url)) } : {}),
-          ...(s.serverOk !== undefined ? { serverOk: s.serverOk } : {}),
-          ...(s.serverLatencyMs != null ? { serverLatencyMs: Number(s.serverLatencyMs) } : {}),
-          ...(s.serverBps != null ? { serverBps: Number(s.serverBps) } : {}),
-          ...(s.autoSelected ? { autoSelected: true } : {}),
-          ...(s.autoFast ? { autoFast: true } : {})
-        }];
-      }).values())].filter(s => isPlayableStreamUrl(s.url) && !/\.mpd(?:$|[?#])/i.test(s.url) && !/\bdash\b|dash\+xml/i.test(s.format + " " + s.mime));
-
-      if (!sources.length && Array.isArray(explicitList) && explicitList.length) {
-        sources = explicitList
-          .map(item => {
-            const rawCandidate = typeof item === "string" ? item : sourceKeys.map(k => item?.[k]).find(v => typeof v === "string" && v.trim());
-            const url = sanitizeMediaSourceUrl(rawCandidate);
-            const isEmb = isEmbedSourceLike(url, item);
-            const fallbackProvider = isEmb
-              ? (/2embed/i.test(String(url || "")) ? "Cloud Server 2" : "Cloud Server 1")
-              : (isWatchMlbd ? "MovieStreamBD Mirror" : "MovieBox Direct");
-            return url && !/\.mpd(?:$|[?#])/i.test(url)
-              ? {
-                  url: url.trim(),
-                  quality: String(item?.quality || item?.resolution || "Auto"),
-                  provider: item?.provider || item?.source || fallbackProvider,
-                  format: String(item?.format || (isEmb ? "embed" : "MP4")),
-                  mime: isEmb ? "text/html" : (/\.m3u8(?:$|[?#])/i.test(url) ? "application/vnd.apple.mpegurl" : "video/mp4"),
-                  audioLanguage: ""
-                }
-              : null;
-          })
-          .filter(Boolean);
-      }
-
-      const subtitles = Array.isArray(streamRoot.subtitles) ? streamRoot.subtitles
-        : Array.isArray(payload.subtitles) ? payload.subtitles
-        : Array.isArray(streamRoot.caption) ? streamRoot.caption : [];
-
-      const renderStageRetry = errText => {
-        if (streamMsg) streamMsg.textContent = errText;
-        const altDub = currentDubs.find(d => d?.path && d.path !== path);
-        const trailerId = String(streamRoot?.trailerYoutubeId || payload?.trailerYoutubeId || watchDetail?.trailerYoutubeId || "").trim();
-        const safeYtId = /^[A-Za-z0-9_-]{8,20}$/.test(trailerId) ? trailerId : "";
-        const upcomingTitle = isWatchUpcoming(watchDetail);
-        const stage = root.querySelector(".cv-player-stage");
-        if (video) {
-          video.controls = false;
-          video.style.opacity = "0";
-          video.style.visibility = "hidden";
-          if (!video.getAttribute("src") && !video.currentSrc) {
-            try { video.removeAttribute("src"); } catch {}
-          }
-        }
-        const displayMsg = safeYtId && /no direct video stream/i.test(String(errText || ""))
-          ? "Direct stream isn't available on this server right now — watch the official trailer below."
-          : errText;
-        if (streamMsg) streamMsg.textContent = displayMsg;
-        if (stage) {
-          stage.querySelector(".cv-stage-loading")?.remove();
-          stage.querySelector(".cv-stage-fallback")?.remove();
-          const bgPoster = safeImg(posterOf(watchDetail));
-          const box = document.createElement("div");
-          box.className = "cv-stage-fallback";
-          box.style.cssText =
-            `position:absolute;inset:0;z-index:20;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;text-align:center;color:#f3f4f6;border-radius:10px;${bgPoster ? `background:linear-gradient(rgba(10,12,18,.78),rgba(10,12,18,.9)),url('${bgPoster.replace(/'/g, "%27")}') center/cover no-repeat;` : "background:rgba(11,13,16,.94);"}`;
-          box.innerHTML = `<div style="max-width:460px;font-size:14px;line-height:1.5">${esc(displayMsg)}</div>
+    `,document.body.appendChild(i),document.body.classList.add("cv-modal-open"),i.addEventListener("click",n=>{n.target.closest("[data-close-report]")&&Ie()}),o("#cvReportForm")?.addEventListener("submit",async n=>{n.preventDefault();const s=o("#cvReportReason")?.value||"Broken link",d=o("#cvReportNotes")?.value?.trim()||"",v=d?`${s} \u2014 ${d}`:s,u=o("#cvReportSubmitBtn");u&&(u.disabled=!0,u.textContent="\u09AA\u09BE\u09A0\u09BE\u09A8\u09CB \u09B9\u099A\u09CD\u099B\u09C7\u2026");try{const w=await fetch("/api/requests",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type:"BROKEN_LINK",title:a,path:A,episode:t,language:m?.language||"",notes:v})}),x=await w.json();if(!w.ok||!x?.ok)throw new Error(x?.error||"Report failed");T("\u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F \u099C\u09AE\u09BE \u09B9\u09DF\u09C7\u099B\u09C7! \u09A6\u09CD\u09B0\u09C1\u09A4 \u09B2\u09BF\u0982\u0995 \u09A0\u09BF\u0995 \u0995\u09B0\u09BE \u09B9\u09AC\u09C7\u0964"),Ie()}catch(w){T(w?.message||"\u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F \u09AA\u09BE\u09A0\u09BE\u09A8\u09CB \u09AF\u09BE\u09DF\u09A8\u09BF")}finally{u&&(u.disabled=!1,u.textContent="\u09B0\u09BF\u09AA\u09CB\u09B0\u09CD\u099F \u09AA\u09BE\u09A0\u09BE\u09A8")}})}function te(){const e=mt();e.hidden=!1,o("#cvWatchTopSettings")?.classList.add("active"),I()}async function J(e,t={}){const a=E[e];if(!a)return;X=e;const i=++re,n=o("#movieWatchVideo");n&&(t.fromUserClick||t.dubLock)&&(n.muted=!1,n.defaultMuted=!1);const s=o("#cvStreamStatusText");s&&(s.textContent="Loading video stream\u2026");const d=W.querySelector(".cv-player-stage");if(d){d.querySelector(".cv-stage-embed")?.remove(),d.querySelector(".cv-stage-fallback")?.remove(),d.querySelector(".cv-stage-loading")?.remove();const c=document.createElement("div");c.className="cv-stage-loading";const y=Q(ce(m));c.style.cssText=`position:absolute;inset:0;z-index:18;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:18px;text-align:center;color:#f3f4f6;border-radius:10px;${y?`background:linear-gradient(rgba(8,10,16,.72),rgba(8,10,16,.84)),url('${y.replace(/'/g,"%27")}') center/cover no-repeat;`:"background:rgba(8,10,16,.92);"}`,c.innerHTML=`<div style="width:36px;height:36px;border-radius:50%;border:3px solid rgba(255,255,255,.18);border-top-color:#f87171;animation:spin .8s linear infinite"></div>
+        <div style="font-size:13px;font-weight:600;letter-spacing:.01em">Loading video stream\u2026</div>`,d.appendChild(c)}n&&(n.controls=!1,n.style.opacity="0",n.style.visibility=""),W.querySelectorAll("[data-watch-ep]").forEach(c=>c.classList.toggle("active",Number(c.dataset.watchEp)===e)),Je(),he=[],oe=[],ye(),ke(e,{loadingStream:!0});const v=Number(a.seasonNumber??a.se??0)||0,u=a.ep!=null?Number(a.ep):Number(a.episodeNumber??a.number??1),w=window.__cvEpStreamCache=window.__cvEpStreamCache||new Map,x=(c,y={})=>{const k=E[c],L=Number(k?.seasonNumber??k?.se??0)||0,g=k?.ep!=null?Number(k.ep):Number(k?.episodeNumber??k?.number??1);return new URLSearchParams({path:String(A||m?.path||""),subjectId:String(m?.subjectId||m?.id||""),detailPath:String(m?.detailPath||""),title:String(m?.title||""),se:String(L),ep:String(g),...Le||y.dubLock?{dubLock:"1"}:{}})};try{const y=x(e,t).toString(),k=!!t.bypassCache;k&&w.delete(y);let L,g;const q=!t.retryCount&&!k&&w.get(y),l=!t.retryCount&&!k&&!Le&&!t.dubLock&&Array.isArray(a?.sources)&&a.sources.length>0&&a.sources.every(r=>r&&r.serverOk!==void 0);if(q&&Date.now()-q.at<12e4)L={ok:!0},g=q.payload;else if(l)L={ok:!0},g={ok:!0,sources:a.sources,subtitles:Array.isArray(a.subtitles)?a.subtitles:[],audioTracks:Array.isArray(a.audioTracks)?a.audioTracks:[]},w.set(y,{payload:g,at:Date.now()});else try{const r=window.__cvWatchStreamPreload;if(r&&!t.retryCount&&!k&&!Le&&!t.dubLock&&(r.path===String(A||m?.path||"")||r.path===ut)&&(r.se===0&&v===0&&(u===0||u===1)||r.se===v&&r.ep===u)&&r.promise){window.__cvWatchStreamPreload=null;const b=await r.promise.catch(()=>null);b?.ok&&Array.isArray(b?.data?.sources)&&b.data.sources.length&&(L={ok:!0},g=b.data,g?.isTrailer||w.set(y,{payload:g,at:Date.now()}))}if(!g){const b=`/api/movie-api/stream?${y}${k?"&fresh=1":""}`;({res:L,data:g}=await ee(b,{cache:k?"no-store":"default",timeoutMs:14e3})),L?.ok&&Array.isArray(g?.sources)&&g.sources.length&&!g?.isTrailer&&w.set(y,{payload:g,at:Date.now()})}}catch(r){if(Array.isArray(a?.sources)&&a.sources.length)L={ok:!0},g={ok:!0,sources:a.sources,subtitles:Array.isArray(a.subtitles)?a.subtitles:[],audioTracks:Array.isArray(a.audioTracks)?a.audioTracks:[]};else throw r}if(i!==re)return;const f=g.stream||g.data?.stream||g.result?.stream||g.data||g.result||g;let B=Array.isArray(f.sources)?f.sources:Array.isArray(f.streams)?f.streams:Array.isArray(g.sources)?g.sources:null;const P=[],S=new Set,K=new Set(["subtitles","subtitle","captions","caption","tracks","poster","thumbnail","images","dubs"]),V=r=>{const b=String(r||"").trim();return!(!b||!/^(https?:)?\/\//i.test(b)&&!/^\/(?!\/)/.test(b)||/\/api\/moviebox-(?:subtitle|image)\//i.test(b)||/\/api\/poster\//i.test(b)||/\.(?:vtt|srt|ass|ssa|jpg|jpeg|png|webp|svg)(?:$|[?#])/i.test(b))},ae=["url","playUrl","play_url","src","file","videoUrl","video_url","streamUrl","stream_url","downloadUrl","download_url","m3u8","mp4","proxyUrl","proxy_url"],Y=(r,b=0)=>{if(!r||b>7||typeof r!="object"||S.has(r))return;if(S.add(r),Array.isArray(r)){r.forEach($=>Y($,b+1));return}ae.map($=>r[$]).find($=>typeof $=="string"&&V($))&&P.push(r);for(const[$,O]of Object.entries(r))K.has($)||(O&&typeof O=="object"?Y(O,b+1):typeof O=="string"&&["playUrl","play_url","videoUrl","video_url","streamUrl","stream_url","m3u8","mp4"].includes($)&&V(O)&&P.push({[$]:O,quality:r.quality||r.resolution||r.label,type:r.type||r.mime||r.mimeType}))};!B?.length&&Array.isArray(a?.sources)&&a.sources.length&&(B=a.sources),B&&B.length?B.forEach(r=>{if(r&&typeof r=="object"){const b=String(r.format||r.type||r.mime||r.mimeType||"");if(/\bdash\b|dash\+xml/i.test(b))return;ae.map($=>r[$]).find($=>typeof $=="string"&&V($)&&!/\.mpd(?:$|[?#])/i.test($))&&P.push(r)}else typeof r=="string"&&V(r)&&!/\.mpd(?:$|[?#])/i.test(r)&&P.push({url:r,quality:"Auto",format:"MP4"})}):Y(f);const He=r=>{const b=String(r||"Auto").trim(),M=/^(\d{3,4})\s*p?$/i.exec(b);return M?`${M[1]}p`:b||"Auto"},Pe=m?.source==="movielinkbd"||m?.source==="movielinkbd-cinepulse",h=(r,b)=>{const M=String(b?.format||b?.type||b?.mime||b?.mimeType||"").toLowerCase();return M==="embed"||M==="text/html"||/(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(String(r||""))},N=r=>{const b=String(r||"").trim();if(!b)return"";try{const M=new URL(b,location.origin);if(!/^https?:$/i.test(M.protocol))return"";const $=M.pathname==="/api/mb-stream.mp4";for(const O of["api_key","apikey","x-api-key","x_api_key","key","auth","authorization"])M.searchParams.delete(O);if($){const O=M.searchParams.get("t")||"";return O?`/api/cinepulse-media?t=${encodeURIComponent(O)}`:""}return M.origin===location.origin?M.pathname+M.search:M.href}catch{return b}},D=r=>/(?:hakunaymatata\.com|movielinkbd\.[a-z]+)|\/api\/mb-stream\.mp4|[?&](?:api_key|apikey|x-api-key)=/i.test(String(r||""));let U=[...new Map(P.map(r=>{const b=N(r.url||r.playUrl||r.play_url||r.src||r.file||r.videoUrl||r.video_url||r.streamUrl||r.stream_url||r.downloadUrl||r.download_url||r.m3u8||r.mp4||r.proxyUrl||r.proxy_url),M=N(r.proxyUrl||r.proxy_url||""),$=N(r.directUrl||""),O=r.type||r.mime||r.mimeType||(/\.m3u8(?:$|[?#])/i.test(b)?"application/vnd.apple.mpegurl":"video/mp4"),me=h(b,r)?/2embed/i.test(String(b||""))?"Cloud Server 2":"Cloud Server 1":Pe?"MovieStreamBD Mirror":"MovieBox Direct";return[b,{url:b,quality:He(r.quality||r.resolution||r.label||r.name||"Auto"),provider:r.provider||r.source||me,format:String(r.format||""),mime:O,audioLanguage:r.audioLanguage||r.audio_language||"",...M?{proxyUrl:M}:{},...$&&!D($)?{directUrl:$}:{},...r.directPlayback!==void 0?{directPlayback:!!(r.directPlayback&&!D(b))}:{},...r.directCors!==void 0?{directCors:!!(r.directCors&&!D(b))}:{},...r.serverOk!==void 0?{serverOk:r.serverOk}:{},...r.serverLatencyMs!=null?{serverLatencyMs:Number(r.serverLatencyMs)}:{},...r.serverBps!=null?{serverBps:Number(r.serverBps)}:{},...r.autoSelected?{autoSelected:!0}:{},...r.autoFast?{autoFast:!0}:{}}]}).values())].filter(r=>V(r.url)&&!/\.mpd(?:$|[?#])/i.test(r.url)&&!/\bdash\b|dash\+xml/i.test(r.format+" "+r.mime));!U.length&&Array.isArray(B)&&B.length&&(U=B.map(r=>{const b=typeof r=="string"?r:ae.map(R=>r?.[R]).find(R=>typeof R=="string"&&R.trim()),M=N(b),$=h(M,r),O=$?/2embed/i.test(String(M||""))?"Cloud Server 2":"Cloud Server 1":Pe?"MovieStreamBD Mirror":"MovieBox Direct";return M&&!/\.mpd(?:$|[?#])/i.test(M)?{url:M.trim(),quality:String(r?.quality||r?.resolution||"Auto"),provider:r?.provider||r?.source||O,format:String(r?.format||($?"embed":"MP4")),mime:$?"text/html":/\.m3u8(?:$|[?#])/i.test(M)?"application/vnd.apple.mpegurl":"video/mp4",audioLanguage:""}:null}).filter(Boolean));const Z=Array.isArray(f.subtitles)?f.subtitles:Array.isArray(g.subtitles)?g.subtitles:Array.isArray(f.caption)?f.caption:[],pe=r=>{s&&(s.textContent=r);const b=ge.find(z=>z?.path&&z.path!==A),M=String(f?.trailerYoutubeId||g?.trailerYoutubeId||m?.trailerYoutubeId||"").trim(),$=/^[A-Za-z0-9_-]{8,20}$/.test(M)?M:"",O=se(m),R=W.querySelector(".cv-player-stage");if(n&&(n.controls=!1,n.style.opacity="0",n.style.visibility="hidden",!n.getAttribute("src")&&!n.currentSrc))try{n.removeAttribute("src")}catch{}const me=$&&/no direct video stream/i.test(String(r||""))?"Direct stream isn't available on this server right now \u2014 watch the official trailer below.":r;if(s&&(s.textContent=me),R){R.querySelector(".cv-stage-loading")?.remove(),R.querySelector(".cv-stage-fallback")?.remove();const z=Q(ce(m)),_=document.createElement("div");_.className="cv-stage-fallback",_.style.cssText=`position:absolute;inset:0;z-index:20;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;text-align:center;color:#f3f4f6;border-radius:10px;${z?`background:linear-gradient(rgba(10,12,18,.78),rgba(10,12,18,.9)),url('${z.replace(/'/g,"%27")}') center/cover no-repeat;`:"background:rgba(11,13,16,.94);"}`,_.innerHTML=`<div style="max-width:460px;font-size:14px;line-height:1.5">${p(me)}</div>
             <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:center">
-              ${safeYtId ? `<button type="button" data-play-trailer class="cv-action-btn cv-action-btn-trailer" style="cursor:pointer">▶ Watch Official Trailer</button>` : ""}
-              <button type="button" data-retry-stream class="cv-action-btn cv-action-btn-retry" style="cursor:pointer">↻ Retry Stream</button>
-              ${altDub ? `<button type="button" data-switch-alt-dub class="cv-action-btn" style="cursor:pointer">Switch to ${esc(altDub.language || altDub.lanName || "Original Audio")}</button>` : ""}
-            </div>`;
-          box.querySelector("[data-play-trailer]")?.addEventListener("click", () => {
-            if (!safeYtId) return;
-            box.style.padding = "0";
-            box.style.background = "#000";
-            box.innerHTML = `<iframe title="Official Trailer" src="https://www.youtube.com/embed/${encodeURIComponent(safeYtId)}?autoplay=1&rel=0" style="width:100%;height:100%;border:0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>`;
-            if (streamMsg) {
-              streamMsg.textContent = upcomingTitle
-                ? "Playing Official Trailer · Full stream releases soon"
-                : "Playing Official Trailer";
-            }
-          });
-          box.querySelector("[data-retry-stream]")?.addEventListener("click", () => {
-            box.remove();
-            playEpisode(idx, { ...opts, retryCount: 0, bypassCache: true });
-          });
-          box.querySelector("[data-switch-alt-dub]")?.addEventListener("click", () => {
-            box.remove();
-            if (altDub) switchDubInPlace(altDub.path, altDub.language || altDub.lanName || "Original Audio");
-          });
-          stage.appendChild(box);
-        }
-      };
-
-      const retryCount = Number(opts.retryCount || 0);
-      if (!sources.length) {
-        const isUpcomingItem = isWatchUpcoming(watchDetail);
-        if (!isUpcomingItem && retryCount < 2 && (!r.ok || payload?.retryable !== false || /busy|rate|429|timeout|unavailable/i.test(String(payload?.message || payload?.error || "")))) {
-          if (streamMsg) streamMsg.textContent = retryCount === 0 ? "Connecting to backup video server…" : "Retrying fresh video link…";
-          setTimeout(() => {
-            if (reqId === streamReqId) {
-              playEpisode(idx, { ...opts, retryCount: retryCount + 1, bypassCache: true });
-            }
-          }, retryCount === 0 ? 900 : 1800);
-          return;
-        }
-        const upcomingTitle = isWatchUpcoming(watchDetail);
-        const rawSrvMsg = String(payload?.message || payload?.error || "").trim();
-        const errText =
-          (upcomingTitle ? rawSrvMsg : rawSrvMsg.replace(/Upcoming \/ Unreleased/gi, "currently unavailable")) ||
-          (upcomingTitle
-            ? "This title is Upcoming / Coming Soon and does not have a playable video yet."
-            : "No direct video stream is available on this server right now. Tap Watch Official Trailer or Retry Stream.");
-        renderInlineWatchDownloads(idx, {
-          loadingStream: false,
-          extraDownloadButtons: Array.isArray(payload?.downloadButtons) ? payload.downloadButtons : []
-        });
-        renderStageRetry(errText);
-        return;
-      }
-
-      root.querySelector(".cv-stage-loading")?.remove();
-      root.querySelector(".cv-stage-fallback")?.remove();
-      root.querySelector(".cv-stage-embed")?.remove();
-
-      const isEmbedSrc = s => {
-        const fmt = String(s?.format || s?.type || s?.mime || "").toLowerCase();
-        const url = String(s?.url || "");
-        return fmt === "embed" || fmt === "text/html" || /(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(url);
-      };
-      const directSources = sources.filter(s => !isEmbedSrc(s));
-      const embedSources = sources.filter(isEmbedSrc);
-
-      currentPlayableSources = directSources;
-      currentSubtitles = subtitles;
-      refreshOfflineBar();
-      renderInlineWatchDownloads(idx, {
-        loadingStream: false,
-        extraDownloadButtons: Array.isArray(payload?.downloadButtons) ? payload.downloadButtons : []
-      });
-
-      const mountEmbedFallbackStage = embedList => {
-        if (!Array.isArray(embedList) || !embedList.length) return false;
-        if (video) {
-          try { video.pause(); } catch {}
-          video.controls = false;
-          video.style.opacity = "0";
-          video.style.visibility = "hidden";
-        }
-        const stage = root.querySelector(".cv-player-stage");
-        if (!stage) return false;
-        stage.querySelector(".cv-stage-loading")?.remove();
-        stage.querySelector(".cv-stage-fallback")?.remove();
-        stage.querySelector(".cv-stage-embed")?.remove();
-        const usedLabels = new Map();
-        const labeledEmbeds = embedList.map((srv, si) => {
-          const urlStr = String(srv?.url || "");
-          let baseLabel = String(srv?.provider || "").trim();
-          if (!baseLabel || /^moviebox direct$/i.test(baseLabel)) {
-            baseLabel = /2embed/i.test(urlStr) ? "Cloud Server 2" : `Cloud Server ${si + 1}`;
-          }
-          const count = (usedLabels.get(baseLabel.toLowerCase()) || 0) + 1;
-          usedLabels.set(baseLabel.toLowerCase(), count);
-          const displayLabel = count > 1 ? `${baseLabel} #${count}` : baseLabel;
-          return { ...srv, displayLabel };
-        });
-        const trailerId = String(streamRoot?.trailerYoutubeId || payload?.trailerYoutubeId || watchDetail?.trailerYoutubeId || "").trim();
-        const safeYtId = /^[A-Za-z0-9_-]{8,20}$/.test(trailerId) ? trailerId : "";
-        let activeSrvIdx = -1;
-        const wrap = document.createElement("div");
-        wrap.className = "cv-stage-embed";
-        wrap.style.cssText = "position:absolute;inset:0;z-index:19;background:#000;border-radius:10px;overflow:hidden;";
-        const mountFrame = idxSrv => {
-          if (idxSrv === activeSrvIdx) return;
-          activeSrvIdx = idxSrv;
-          const chosenSrv = labeledEmbeds[idxSrv] || labeledEmbeds[0];
-          const safeUrl = String(chosenSrv?.url || "").trim();
-          const btnsHtml = labeledEmbeds.length > 1
-            ? `<div style="position:absolute;top:10px;right:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
-                ${labeledEmbeds.map((srv, si) => `<button type="button" data-embed-srv="${si}" style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:${si === idxSrv ? "#ef4444" : "transparent"};color:#fff">${esc(srv.displayLabel)}</button>`).join("")}
-              </div>`
-            : "";
-          const toolsHtml = `<div style="position:absolute;top:10px;left:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
-              <button type="button" data-embed-retry style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#e2e8f0">↻ Retry</button>
-              ${safeYtId ? `<button type="button" data-embed-trailer style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#fda4af">▶ Trailer</button>` : ""}
-            </div>`;
-          wrap.innerHTML = `${toolsHtml}${btnsHtml}<iframe title="${esc(watchDetail?.title || "Cloud Player")}" src="${esc(safeUrl)}" style="width:100%;height:100%;border:0" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin"></iframe>`;
-          if (streamMsg) {
-            streamMsg.textContent = `${chosenSrv?.displayLabel || "Cloud Server"} · ${chosenSrv?.quality || "HD"} Backup Stream`;
-          }
-        };
-        wrap.addEventListener("click", e => {
-          const btn = e.target.closest("[data-embed-srv]");
-          if (btn) {
-            mountFrame(Number(btn.dataset.embedSrv) || 0);
-            return;
-          }
-          if (e.target.closest("[data-embed-retry]")) {
-            wrap.remove();
-            playEpisode(idx, { ...opts, retryCount: 0, bypassCache: true });
-            return;
-          }
-          if (e.target.closest("[data-embed-trailer]") && safeYtId) {
-            wrap.innerHTML = `<iframe title="Official Trailer" src="https://www.youtube.com/embed/${encodeURIComponent(safeYtId)}?autoplay=1&rel=0" style="width:100%;height:100%;border:0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>`;
-            if (streamMsg) streamMsg.textContent = "Playing Official Trailer";
-          }
-        });
-        mountFrame(0);
-        stage.appendChild(wrap);
-        return true;
-      };
-
-      if (!directSources.length && embedSources.length) {
-        mountEmbedFallbackStage(embedSources);
-        return;
-      }
-
-      const handleAllDirectSourcesFailed = async failCtx => {
-        if (reqId !== streamReqId) return true;
-        if (!opts.freshStreamRetried && !isWatchUpcoming(watchDetail)) {
-          if (streamMsg) streamMsg.textContent = "Refreshing video server link automatically…";
-          const resumeSec = Math.max(0, Number(failCtx?.resumeAt || video?.currentTime || 0));
-          setTimeout(() => {
-            if (reqId === streamReqId) {
-              playEpisode(idx, {
-                ...opts,
-                retryCount: 0,
-                bypassCache: true,
-                freshStreamRetried: true,
-                seekTo: resumeSec,
-                autoplay: true
-              });
-            }
-          }, 600);
-          return true;
-        }
-        if (embedSources.length) {
-          return mountEmbedFallbackStage(embedSources);
-        }
-        const upcomingTitle = isWatchUpcoming(watchDetail);
-        if (!upcomingTitle && watchDetail?.title) {
-          try {
-            if (streamMsg) streamMsg.textContent = "Direct server blocked or offline — checking cloud backup servers…";
-            const fbQs = new URLSearchParams({
-              title: String(watchDetail.title || ""),
-              year: String(watchDetail.year || ""),
-              isSeries: !watchDetail.isMovie || se > 0 ? "1" : "0",
-              se: String(se || 1),
-              ep: String(epNum || 1),
-              language: String(watchDetail.language || "")
-            });
-            const { res: fbRes, data: fbData } = await safeFetchJson(`/api/movie-api/embed-fallback?${fbQs.toString()}`, { cache: "no-store" });
-            if (reqId !== streamReqId) return true;
-            if (fbRes?.ok && Array.isArray(fbData?.sources) && fbData.sources.length) {
-              return mountEmbedFallbackStage(fbData.sources);
-            }
-          } catch {}
-        }
-        const trailerId = String(streamRoot?.trailerYoutubeId || payload?.trailerYoutubeId || watchDetail?.trailerYoutubeId || "").trim();
-        if (/^[A-Za-z0-9_-]{8,20}$/.test(trailerId) || currentDubs.some(d => d?.path && d.path !== path)) {
-          renderStageRetry("Direct video stream failed in your browser — tap Watch Official Trailer, Switch Audio, or Retry Stream.");
-          return true;
-        }
-        return false;
-      };
-
-      sources = directSources;
-      if (streamMsg) {
-        const uniqueQ = [...new Set(sources.map(s => s.quality))];
-        const upcomingTitle = isWatchUpcoming(watchDetail);
-        const fastLabel = sources.some(s => s.autoFast) ? "⚡ Auto Fast Server · " : sources.length > 1 ? "Auto Server · " : "";
-        streamMsg.textContent = streamRoot?.isTrailer
-          ? (upcomingTitle ? "Upcoming title · Playing Official Trailer" : "Full video unavailable on server · Playing Official Trailer")
-          : `${fastLabel}${uniqueQ.join(" · ")}${subtitles.length ? ` · ${subtitles.length} subtitles` : ""}`;
-      }
-
-      const historyMeta = {
-        path,
-        title: watchDetail?.title || "Untitled",
-        poster: watchDetail?.poster || "",
-        isSeries: !watchDetail?.isMovie,
-        se,
-        ep: epNum
-      };
-      const storageKey = `cv-mb-${watchDetail?.subjectId || path}-${se}-${epNum}`;
-
-      if (video) {
-        video.style.opacity = "";
-        video.style.visibility = "";
-      }
-      if (playerApi) {
-        playerApi.setSources(sources, {
-          seekTo: opts.seekTo || 0,
-          autoplay: opts.autoplay !== false,
-          storageKey,
-          title: watchDetail?.title || "Now Playing",
-          historyMeta,
-          onAllFailed: handleAllDirectSourcesFailed
-        });
-        playerApi.setSubtitles(subtitles).catch(() => {});
-        syncPlayerUiState();
-      } else if (video && window.CineVersePlayer) {
-        video.hidden = false;
-        playerApi = window.CineVersePlayer.mount({
-          video,
-          sources,
-          subtitles,
-          storageKey,
-          title: watchDetail?.title || "Now Playing",
-          backUrl: "./",
-          historyMeta,
-          onOpenSettings: openSettingsModal,
-          onStateChange: syncPlayerUiState,
-          onRetryStream: () => playEpisode(selectedEpIdx, { seekTo: video.currentTime || 0, autoplay: true, retryCount: 0, bypassCache: true }),
-          onAllFailed: handleAllDirectSourcesFailed
-        });
-        syncPlayerUiState();
-      } else if (video) {
-        video.controls = true;
-      }
-
-      try {
-        if (episodes[idx + 1] && getPlaybackMode() !== "data-saver") {
-          const nextKey = buildStreamQs(idx + 1, opts).toString();
-          if (!streamCache.has(nextKey)) {
-            setTimeout(() => {
-              try {
-                if (reqId !== streamReqId || streamCache.has(nextKey) || getPlaybackMode() === "data-saver") return;
-                safeFetchJson(`/api/movie-api/stream?${nextKey}`, { cache: "no-store", priority: "low" })
-                  .then(({ res: nr, data: np }) => {
-                    if (nr?.ok && Array.isArray(np?.sources) && np.sources.length) {
-                      streamCache.set(nextKey, { payload: np, at: Date.now() });
-                    }
-                  })
-                  .catch(() => {});
-              } catch {}
-            }, 3500);
-          }
-        }
-      } catch {}
-    } catch (err) {
-      if (reqId === streamReqId) {
-        const retryCount = Number(opts.retryCount || 0);
-        if (retryCount < 2) {
-          if (streamMsg) streamMsg.textContent = retryCount === 0 ? "Reconnecting to video stream…" : "Fetching fresh stream link…";
-          setTimeout(() => {
-            if (reqId === streamReqId) playEpisode(idx, { ...opts, retryCount: retryCount + 1, bypassCache: true });
-          }, retryCount === 0 ? 1000 : 1800);
-          return;
-        }
-        const msg = `Stream connection failed (${err?.message || "Network error"}). Tap Retry or try another audio dub.`;
-        if (streamMsg) streamMsg.textContent = msg;
-        renderInlineWatchDownloads(idx, { loadingStream: false });
-        const stage = root.querySelector(".cv-player-stage");
-        if (stage) {
-          stage.querySelector(".cv-stage-loading")?.remove();
-          stage.querySelector(".cv-stage-fallback")?.remove();
-          const box = document.createElement("div");
-          box.className = "cv-stage-fallback";
-          box.style.cssText =
-            "position:absolute;inset:0;z-index:20;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;text-align:center;background:rgba(11,13,16,.88);color:#f3f4f6;border-radius:10px;";
-          box.innerHTML = `<div style="max-width:460px;font-size:14px;line-height:1.5">${esc(msg)}</div>
-            <button type="button" data-retry-stream class="cv-action-btn" style="background:var(--cv-red,#f87171);border-color:var(--cv-red,#f87171);color:#fff;cursor:pointer">↻ Retry Stream</button>`;
-          box.querySelector("[data-retry-stream]")?.addEventListener("click", () => {
-            box.remove();
-            playEpisode(idx, { ...opts, retryCount: 0, bypassCache: true });
-          });
-          stage.appendChild(box);
-        }
-      }
-    }
-  }
-
-  async function switchDubInPlace(targetPath, selectedLabel) {
-    if (!targetPath || targetPath === path) return;
-    manualDubSelected = true;
-    const video = $("#movieWatchVideo");
-    if (video) {
-      video.muted = false;
-      video.defaultMuted = false;
-    }
-    const currentEp = episodes[selectedEpIdx];
-    const targetSe = Number(currentEp?.seasonNumber ?? currentEp?.se ?? 0) || 0;
-    const targetEpNum = Number(currentEp?.episodeNumber ?? currentEp?.number ?? 1) || 1;
-    const resumeTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
-
-    // Trigger immediate play unlock inside user change gesture when supported
-    if (video && video.paused && video.src) {
-      video.play().catch(() => {});
-    }
-
-    const streamMsg = $("#cvStreamStatusText");
-    if (streamMsg) streamMsg.textContent = `Switching audio to ${selectedLabel || "selected dub"}…`;
-
-    try {
-      const { res: r, data } = await safeFetchJson(
-        `/api/movie-api/details?path=${encodeURIComponent(targetPath)}&title=${encodeURIComponent(watchDetail?.title || requestedTitle)}&dubLock=1`,
-        { cache: "no-store" }
-      );
-      if (!r.ok || !data?.detail) throw new Error(data?.error || "Dub version unavailable");
-
-      path = targetPath;
-      const d = data.detail;
-      // Normalize common image fields returned by different source adapters.
-      d.poster = posterOf(d);
-      if (video && safeImg(d.poster)) video.poster = safeImg(d.poster);
-      root.querySelector(".cv-stage-fallback")?.remove();
-      watchDetail = d;
-      requestedTitle = d.title || requestedTitle;
-      episodes =
-        Array.isArray(d.episodes) && d.episodes.length
-          ? d.episodes
-          : [{ label: d.title || "Play", number: 1, seasonNumber: 0, episodeNumber: 1, se: 0, ep: 0 }];
-      currentDubs = Array.isArray(d.dubs) ? d.dubs : currentDubs;
-
-      try {
-        history.replaceState(
-          null,
-          "",
-          `watch.html?path=${encodeURIComponent(path)}&title=${encodeURIComponent(d.title || "")}`
-        );
-      } catch {}
-      document.title = `${d.title || "Watch"} — MovieStream BD`;
-
-      const titleHeading = root.querySelector(".cv-watch-title");
-      if (titleHeading) titleHeading.textContent = d.title || "Untitled";
-
-      seasonGroups = new Map();
-      episodes.forEach((ep, idx) => {
-        const sNum = Number(ep.seasonNumber ?? ep.se ?? 0) || 0;
-        if (!seasonGroups.has(sNum)) seasonGroups.set(sNum, []);
-        seasonGroups.get(sNum).push({ ep, idx });
-      });
-
-      const matchIdx = Math.max(
-        0,
-        episodes.findIndex(
-          ep =>
-            (Number(ep.seasonNumber ?? ep.se ?? 0) || 0) === targetSe &&
-            (Number(ep.episodeNumber ?? ep.number ?? 1) || 1) === targetEpNum
-        )
-      );
-      selectedSeasonNum = Number(episodes[matchIdx]?.seasonNumber ?? episodes[matchIdx]?.se ?? 0) || 0;
-      const seasonSel = $("#cvSeasonSelect");
-      if (seasonSel) seasonSel.value = String(selectedSeasonNum);
-
-      renderEpisodeButtons(seasonGroups);
-      syncWatchlistButtons();
-      await playEpisode(matchIdx, { seekTo: resumeTime, autoplay: true, dubLock: true });
-      showToast(`Audio switched: ${selectedLabel || d.language || "Updated"}`);
-    } catch (err) {
-      showToast(err?.message || "Could not switch dub version");
-    }
-  }
-
-  function extractHomePool(hd) {
-    if (!hd || typeof hd !== "object") return [];
-    const curated = hd.curated && typeof hd.curated === "object" ? hd.curated : {};
-    const mb = hd.moviebox && typeof hd.moviebox === "object" ? hd.moviebox : {};
-    const ml = hd.movielinkbd && typeof hd.movielinkbd === "object" ? hd.movielinkbd : {};
-    const fromSections = list => (Array.isArray(list) ? list : []).flatMap(s => (Array.isArray(s?.items) ? s.items : []));
-    return [
-      ...(Array.isArray(hd.recentlyUploaded) ? hd.recentlyUploaded : []),
-      ...(Array.isArray(hd.mlbdTrending) ? hd.mlbdTrending : []),
-      ...(Array.isArray(hd.mlbdLatest) ? hd.mlbdLatest : []),
-      ...(Array.isArray(hd.mlbdBangla) ? hd.mlbdBangla : []),
-      ...(Array.isArray(curated.hindiMovies) ? curated.hindiMovies : []),
-      ...(Array.isArray(curated.hindiSeries) ? curated.hindiSeries : []),
-      ...(Array.isArray(curated.indiaBangladeshTrending) ? curated.indiaBangladeshTrending : []),
-      ...(Array.isArray(curated.bengali) ? curated.bengali : []),
-      ...(Array.isArray(curated.top10) ? curated.top10 : []),
-      ...(Array.isArray(curated.latestMovies) ? curated.latestMovies : []),
-      ...(Array.isArray(curated.southIndian) ? curated.southIndian : []),
-      ...(Array.isArray(curated.kDramas) ? curated.kDramas : []),
-      ...(Array.isArray(curated.anime) ? curated.anime : []),
-      ...(Array.isArray(curated.hollywood) ? curated.hollywood : []),
-      ...(Array.isArray(hd.trending) ? hd.trending : []),
-      ...(Array.isArray(hd.banners) ? hd.banners : []),
-      ...fromSections(hd.sections),
-      ...fromSections(hd.mlbdSections),
-      ...(Array.isArray(mb.items) ? mb.items : []),
-      ...(Array.isArray(mb.trending) ? mb.trending : []),
-      ...fromSections(mb.sections),
-      ...fromSections(mb.shelves),
-      ...(Array.isArray(ml.items) ? ml.items : []),
-      ...(Array.isArray(ml.latestUploads) ? ml.latestUploads : []),
-      ...(Array.isArray(ml.bangla) ? ml.bangla : []),
-      ...(Array.isArray(ml.bollywood) ? ml.bollywood : []),
-      ...(Array.isArray(ml.south) ? ml.south : []),
-      ...fromSections(ml.sections)
-    ];
-  }
-
-  async function loadRelated(detail) {
-    const grid = $("#cvForYouGrid");
-    if (!grid) return;
-    const currentSubj = String(detail?.subjectId || "").trim();
-    const collected = [];
-    const seenKeys = new Set();
-    const pushCandidates = list => {
-      for (const x of Array.isArray(list) ? list : []) {
-        if (!x || typeof x !== "object" || !x.path) continue;
-        if (x.path === path) continue;
-        if (currentSubj && String(x.subjectId || "") === currentSubj) continue;
-        const key = String(x.path || x.subjectId || x.title || "").trim().toLowerCase();
-        if (!key || seenKeys.has(key)) continue;
-        seenKeys.add(key);
-        collected.push(x);
-      }
-    };
-
-    try {
-      const relQs = new URLSearchParams({
-        subjectId: currentSubj,
-        title: detail?.title || "",
-        path: path || detail?.path || ""
-      });
-      const { data: d } = await safeFetchJson(`/api/movie-api/related?${relQs.toString()}`);
-      pushCandidates(d?.items);
-    } catch {}
-
-    const countPostered = () => collected.filter(x => safeImg(posterOf(x))).length;
-
-    if (countPostered() < 12) {
-      for (const cacheKey of ["cv_home_cache_v5", "cv_home_cache_v4", "cv_home_cache_v2"]) {
-        try {
-          const cachedHome = JSON.parse(localStorage.getItem(cacheKey) || "null")?.data;
-          if (cachedHome) {
-            pushCandidates(extractHomePool(cachedHome));
-          }
-        } catch {}
-        if (countPostered() >= 12) break;
-      }
-    }
-
-    if (countPostered() < 12) {
-      try {
-        const { data: hd } = await safeFetchJson("/api/movie-api/home");
-        pushCandidates(extractHomePool(hd));
-      } catch {}
-    }
-
-    const parseTs = x => {
-      const raw = x?.releaseDate || (x?.year && /^\d{4}$/.test(String(x.year)) ? `${x.year}-01-01` : "");
-      const t = Date.parse(String(raw || ""));
-      return Number.isFinite(t) && t > 0 ? t : 0;
-    };
-    const posteredPool = collected.filter(x => safeImg(posterOf(x)));
-    const sourcePool = posteredPool.length ? posteredPool : collected;
-    const usable = sourcePool
-      .sort((a, b) => parseTs(b) - parseTs(a) || (Number(b.views) || 0) - (Number(a.views) || 0))
-      .slice(0, 12);
-    if (!usable.length) {
-      grid.innerHTML = `<div class="cv-status-banner">No recommendations available.</div>`;
-      return;
-    }
-
-    grid.innerHTML = usable
-      .map((x, idx) => {
-        const poster = safeImg(posterOf(x));
-        const fbCandidates = [
-          rawPosterOf(x),
-          safeImg(imageValue(x?.previewImage || x?.bannerImage || x?.cover || x?.coverUrl || x?.poster))
-        ];
-        const rawFb = fbCandidates.find(u => u && u !== poster) || "";
-        const fbAttr = rawFb ? ` data-fallback-src="${esc(rawFb)}"` : "";
-        const loadAttr = idx < 6 ? `loading="eager"` : `loading="lazy"`;
-        const prioAttr = idx < 4 ? ` fetchpriority="high"` : "";
-        const lang = x._hindiCatalog || x.isHindiDubbed ? "Hindi Dubbed" : String(x.language || x.typeBadge || "").split("·")[0].trim();
-        const rate = x.rating && Number(x.rating) > 0 ? `★ ${esc(x.rating)}` : "";
-        return `
-          <a class="cv-card" href="watch.html?path=${encodeURIComponent(x.path)}&title=${encodeURIComponent(x.title || "")}">
+              ${$?'<button type="button" data-play-trailer class="cv-action-btn cv-action-btn-trailer" style="cursor:pointer">\u25B6 Watch Official Trailer</button>':""}
+              <button type="button" data-retry-stream class="cv-action-btn cv-action-btn-retry" style="cursor:pointer">\u21BB Retry Stream</button>
+              ${b?`<button type="button" data-switch-alt-dub class="cv-action-btn" style="cursor:pointer">Switch to ${p(b.language||b.lanName||"Original Audio")}</button>`:""}
+            </div>`,_.querySelector("[data-play-trailer]")?.addEventListener("click",()=>{$&&(_.style.padding="0",_.style.background="#000",_.innerHTML=`<iframe title="Official Trailer" src="https://www.youtube.com/embed/${encodeURIComponent($)}?autoplay=1&rel=0" style="width:100%;height:100%;border:0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>`,s&&(s.textContent=O?"Playing Official Trailer \xB7 Full stream releases soon":"Playing Official Trailer"))}),_.querySelector("[data-retry-stream]")?.addEventListener("click",()=>{_.remove(),J(e,{...t,retryCount:0,bypassCache:!0})}),_.querySelector("[data-switch-alt-dub]")?.addEventListener("click",()=>{_.remove(),b&&et(b.path,b.language||b.lanName||"Original Audio")}),R.appendChild(_)}},be=Number(t.retryCount||0);if(!U.length){if(!se(m)&&be<2&&(!L.ok||g?.retryable!==!1||/busy|rate|429|timeout|unavailable/i.test(String(g?.message||g?.error||"")))){s&&(s.textContent=be===0?"Connecting to backup video server\u2026":"Retrying fresh video link\u2026"),setTimeout(()=>{i===re&&J(e,{...t,retryCount:be+1,bypassCache:!0})},be===0?900:1800);return}const b=se(m),M=String(g?.message||g?.error||"").trim(),$=(b?M:M.replace(/Upcoming \/ Unreleased/gi,"currently unavailable"))||(b?"This title is Upcoming / Coming Soon and does not have a playable video yet.":"No direct video stream is available on this server right now. Tap Watch Official Trailer or Retry Stream.");ke(e,{loadingStream:!1,extraDownloadButtons:Array.isArray(g?.downloadButtons)?g.downloadButtons:[]}),pe($);return}W.querySelector(".cv-stage-loading")?.remove(),W.querySelector(".cv-stage-fallback")?.remove(),W.querySelector(".cv-stage-embed")?.remove();const $e=r=>{const b=String(r?.format||r?.type||r?.mime||"").toLowerCase(),M=String(r?.url||"");return b==="embed"||b==="text/html"||/(?:vidsrc\.|2embed\.|\/embed(?:tv)?\/)/i.test(M)},ve=U.filter(r=>!$e(r)),we=U.filter($e);he=ve,oe=Z,ye(),ke(e,{loadingStream:!1,extraDownloadButtons:Array.isArray(g?.downloadButtons)?g.downloadButtons:[]});const Ae=r=>{if(!Array.isArray(r)||!r.length)return!1;if(n){try{n.pause()}catch{}n.controls=!1,n.style.opacity="0",n.style.visibility="hidden"}const b=W.querySelector(".cv-player-stage");if(!b)return!1;b.querySelector(".cv-stage-loading")?.remove(),b.querySelector(".cv-stage-fallback")?.remove(),b.querySelector(".cv-stage-embed")?.remove();const M=new Map,$=r.map((G,le)=>{const _e=String(G?.url||"");let ne=String(G?.provider||"").trim();(!ne||/^moviebox direct$/i.test(ne))&&(ne=/2embed/i.test(_e)?"Cloud Server 2":`Cloud Server ${le+1}`);const Ce=(M.get(ne.toLowerCase())||0)+1;M.set(ne.toLowerCase(),Ce);const We=Ce>1?`${ne} #${Ce}`:ne;return{...G,displayLabel:We}}),O=String(f?.trailerYoutubeId||g?.trailerYoutubeId||m?.trailerYoutubeId||"").trim(),R=/^[A-Za-z0-9_-]{8,20}$/.test(O)?O:"";let me=-1;const z=document.createElement("div");z.className="cv-stage-embed",z.style.cssText="position:absolute;inset:0;z-index:19;background:#000;border-radius:10px;overflow:hidden;";const _=G=>{if(G===me)return;me=G;const le=$[G]||$[0],_e=String(le?.url||"").trim(),ne=$.length>1?`<div style="position:absolute;top:10px;right:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
+                ${$.map((We,lt)=>`<button type="button" data-embed-srv="${lt}" style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:${lt===G?"#ef4444":"transparent"};color:#fff">${p(We.displayLabel)}</button>`).join("")}
+              </div>`:"",Ce=`<div style="position:absolute;top:10px;left:10px;z-index:5;display:flex;gap:6px;background:rgba(6,9,19,.82);padding:4px;border-radius:999px;border:1px solid rgba(255,255,255,.16);backdrop-filter:blur(8px)">
+              <button type="button" data-embed-retry style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#e2e8f0">\u21BB Retry</button>
+              ${R?'<button type="button" data-embed-trailer style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#fda4af">\u25B6 Trailer</button>':""}
+            </div>`;z.innerHTML=`${Ce}${ne}<iframe title="${p(m?.title||"Cloud Player")}" src="${p(_e)}" style="width:100%;height:100%;border:0" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin"></iframe>`,s&&(s.textContent=`${le?.displayLabel||"Cloud Server"} \xB7 ${le?.quality||"HD"} Backup Stream`)};return z.addEventListener("click",G=>{const le=G.target.closest("[data-embed-srv]");if(le){_(Number(le.dataset.embedSrv)||0);return}if(G.target.closest("[data-embed-retry]")){z.remove(),J(e,{...t,retryCount:0,bypassCache:!0});return}G.target.closest("[data-embed-trailer]")&&R&&(z.innerHTML=`<iframe title="Official Trailer" src="https://www.youtube.com/embed/${encodeURIComponent(R)}?autoplay=1&rel=0" style="width:100%;height:100%;border:0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>`,s&&(s.textContent="Playing Official Trailer"))}),_(0),b.appendChild(z),!0};if(!ve.length&&we.length){Ae(we);return}const fe=async r=>{if(i!==re)return!0;if(!t.freshStreamRetried&&!se(m)){s&&(s.textContent="Refreshing video server link automatically\u2026");const $=Math.max(0,Number(r?.resumeAt||n?.currentTime||0));return setTimeout(()=>{i===re&&J(e,{...t,retryCount:0,bypassCache:!0,freshStreamRetried:!0,seekTo:$,autoplay:!0})},600),!0}if(we.length)return Ae(we);if(!se(m)&&m?.title)try{s&&(s.textContent="Direct server blocked or offline \u2014 checking cloud backup servers\u2026");const $=new URLSearchParams({title:String(m.title||""),year:String(m.year||""),isSeries:!m.isMovie||v>0?"1":"0",se:String(v||1),ep:String(u||1),language:String(m.language||"")}),{res:O,data:R}=await ee(`/api/movie-api/embed-fallback?${$.toString()}`,{cache:"no-store"});if(i!==re)return!0;if(O?.ok&&Array.isArray(R?.sources)&&R.sources.length)return Ae(R.sources)}catch{}const M=String(f?.trailerYoutubeId||g?.trailerYoutubeId||m?.trailerYoutubeId||"").trim();return/^[A-Za-z0-9_-]{8,20}$/.test(M)||ge.some($=>$?.path&&$.path!==A)?(pe("Direct video stream failed in your browser \u2014 tap Watch Official Trailer, Switch Audio, or Retry Stream."),!0):!1};if(U=ve,s){const r=[...new Set(U.map($=>$.quality))],b=se(m),M=U.some($=>$.autoFast)?"\u26A1 Auto Fast Server \xB7 ":U.length>1?"Auto Server \xB7 ":"";s.textContent=f?.isTrailer?b?"Upcoming title \xB7 Playing Official Trailer":"Full video unavailable on server \xB7 Playing Official Trailer":`${M}${r.join(" \xB7 ")}${Z.length?` \xB7 ${Z.length} subtitles`:""}`}const Ve={path:A,title:m?.title||"Untitled",poster:m?.poster||"",isSeries:!m?.isMovie,se:v,ep:u},ot=`cv-mb-${m?.subjectId||A}-${v}-${u}`;n&&(n.style.opacity="",n.style.visibility=""),C?(C.setSources(U,{seekTo:t.seekTo||0,autoplay:t.autoplay!==!1,storageKey:ot,title:m?.title||"Now Playing",historyMeta:Ve,onAllFailed:fe}),C.setSubtitles(Z).catch(()=>{}),I()):n&&window.CineVersePlayer?(n.hidden=!1,C=window.CineVersePlayer.mount({video:n,sources:U,subtitles:Z,storageKey:ot,title:m?.title||"Now Playing",backUrl:"./",historyMeta:Ve,onOpenSettings:te,onStateChange:I,onRetryStream:()=>J(X,{seekTo:n.currentTime||0,autoplay:!0,retryCount:0,bypassCache:!0}),onAllFailed:fe}),I()):n&&(n.controls=!0);try{if(E[e+1]&&ze()!=="data-saver"){const r=x(e+1,t).toString();w.has(r)||setTimeout(()=>{try{if(i!==re||w.has(r)||ze()==="data-saver")return;ee(`/api/movie-api/stream?${r}`,{cache:"no-store",priority:"low"}).then(({res:b,data:M})=>{b?.ok&&Array.isArray(M?.sources)&&M.sources.length&&w.set(r,{payload:M,at:Date.now()})}).catch(()=>{})}catch{}},3500)}}catch{}}catch(c){if(i===re){const y=Number(t.retryCount||0);if(y<2){s&&(s.textContent=y===0?"Reconnecting to video stream\u2026":"Fetching fresh stream link\u2026"),setTimeout(()=>{i===re&&J(e,{...t,retryCount:y+1,bypassCache:!0})},y===0?1e3:1800);return}const k=`Stream connection failed (${c?.message||"Network error"}). Tap Retry or try another audio dub.`;s&&(s.textContent=k),ke(e,{loadingStream:!1});const L=W.querySelector(".cv-player-stage");if(L){L.querySelector(".cv-stage-loading")?.remove(),L.querySelector(".cv-stage-fallback")?.remove();const g=document.createElement("div");g.className="cv-stage-fallback",g.style.cssText="position:absolute;inset:0;z-index:20;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;text-align:center;background:rgba(11,13,16,.88);color:#f3f4f6;border-radius:10px;",g.innerHTML=`<div style="max-width:460px;font-size:14px;line-height:1.5">${p(k)}</div>
+            <button type="button" data-retry-stream class="cv-action-btn" style="background:var(--cv-red,#f87171);border-color:var(--cv-red,#f87171);color:#fff;cursor:pointer">\u21BB Retry Stream</button>`,g.querySelector("[data-retry-stream]")?.addEventListener("click",()=>{g.remove(),J(e,{...t,retryCount:0,bypassCache:!0})}),L.appendChild(g)}}}}async function et(e,t){if(!e||e===A)return;Le=!0;const a=o("#movieWatchVideo");a&&(a.muted=!1,a.defaultMuted=!1);const i=E[X],n=Number(i?.seasonNumber??i?.se??0)||0,s=Number(i?.episodeNumber??i?.number??1)||1,d=a&&Number.isFinite(a.currentTime)?a.currentTime:0;a&&a.paused&&a.src&&a.play().catch(()=>{});const v=o("#cvStreamStatusText");v&&(v.textContent=`Switching audio to ${t||"selected dub"}\u2026`);try{const{res:u,data:w}=await ee(`/api/movie-api/details?path=${encodeURIComponent(e)}&title=${encodeURIComponent(m?.title||H)}&dubLock=1`,{cache:"no-store"});if(!u.ok||!w?.detail)throw new Error(w?.error||"Dub version unavailable");A=e;const x=w.detail;x.poster=ce(x),a&&Q(x.poster)&&(a.poster=Q(x.poster)),W.querySelector(".cv-stage-fallback")?.remove(),m=x,H=x.title||H,E=Array.isArray(x.episodes)&&x.episodes.length?x.episodes:[{label:x.title||"Play",number:1,seasonNumber:0,episodeNumber:1,se:0,ep:0}],ge=Array.isArray(x.dubs)?x.dubs:ge;try{history.replaceState(null,"",`watch.html?path=${encodeURIComponent(A)}&title=${encodeURIComponent(x.title||"")}`)}catch{}document.title=`${x.title||"Watch"} \u2014 MovieStream BD`;const c=W.querySelector(".cv-watch-title");c&&(c.textContent=x.title||"Untitled"),j=new Map,E.forEach((L,g)=>{const q=Number(L.seasonNumber??L.se??0)||0;j.has(q)||j.set(q,[]),j.get(q).push({ep:L,idx:g})});const y=Math.max(0,E.findIndex(L=>(Number(L.seasonNumber??L.se??0)||0)===n&&(Number(L.episodeNumber??L.number??1)||1)===s));ue=Number(E[y]?.seasonNumber??E[y]?.se??0)||0;const k=o("#cvSeasonSelect");k&&(k.value=String(ue)),Be(j),De(),await J(y,{seekTo:d,autoplay:!0,dubLock:!0}),T(`Audio switched: ${t||x.language||"Updated"}`)}catch(u){T(u?.message||"Could not switch dub version")}}function tt(e){if(!e||typeof e!="object")return[];const t=e.curated&&typeof e.curated=="object"?e.curated:{},a=e.moviebox&&typeof e.moviebox=="object"?e.moviebox:{},i=e.movielinkbd&&typeof e.movielinkbd=="object"?e.movielinkbd:{},n=s=>(Array.isArray(s)?s:[]).flatMap(d=>Array.isArray(d?.items)?d.items:[]);return[...Array.isArray(e.recentlyUploaded)?e.recentlyUploaded:[],...Array.isArray(e.mlbdTrending)?e.mlbdTrending:[],...Array.isArray(e.mlbdLatest)?e.mlbdLatest:[],...Array.isArray(e.mlbdBangla)?e.mlbdBangla:[],...Array.isArray(t.hindiMovies)?t.hindiMovies:[],...Array.isArray(t.hindiSeries)?t.hindiSeries:[],...Array.isArray(t.indiaBangladeshTrending)?t.indiaBangladeshTrending:[],...Array.isArray(t.bengali)?t.bengali:[],...Array.isArray(t.top10)?t.top10:[],...Array.isArray(t.latestMovies)?t.latestMovies:[],...Array.isArray(t.southIndian)?t.southIndian:[],...Array.isArray(t.kDramas)?t.kDramas:[],...Array.isArray(t.anime)?t.anime:[],...Array.isArray(t.hollywood)?t.hollywood:[],...Array.isArray(e.trending)?e.trending:[],...Array.isArray(e.banners)?e.banners:[],...n(e.sections),...n(e.mlbdSections),...Array.isArray(a.items)?a.items:[],...Array.isArray(a.trending)?a.trending:[],...n(a.sections),...n(a.shelves),...Array.isArray(i.items)?i.items:[],...Array.isArray(i.latestUploads)?i.latestUploads:[],...Array.isArray(i.bangla)?i.bangla:[],...Array.isArray(i.bollywood)?i.bollywood:[],...Array.isArray(i.south)?i.south:[],...n(i.sections)]}async function yt(e){const t=o("#cvForYouGrid");if(!t)return;const a=String(e?.subjectId||"").trim(),i=[],n=new Set,s=c=>{for(const y of Array.isArray(c)?c:[]){if(!y||typeof y!="object"||!y.path||y.path===A||a&&String(y.subjectId||"")===a)continue;const k=String(y.path||y.subjectId||y.title||"").trim().toLowerCase();!k||n.has(k)||(n.add(k),i.push(y))}};try{const c=new URLSearchParams({subjectId:a,title:e?.title||"",path:A||e?.path||""}),{data:y}=await ee(`/api/movie-api/related?${c.toString()}`);s(y?.items)}catch{}const d=()=>i.filter(c=>Q(ce(c))).length;if(d()<12)for(const c of["cv_home_cache_v5","cv_home_cache_v4","cv_home_cache_v2"]){try{const y=JSON.parse(localStorage.getItem(c)||"null")?.data;y&&s(tt(y))}catch{}if(d()>=12)break}if(d()<12)try{const{data:c}=await ee("/api/movie-api/home");s(tt(c))}catch{}const v=c=>{const y=c?.releaseDate||(c?.year&&/^\d{4}$/.test(String(c.year))?`${c.year}-01-01`:""),k=Date.parse(String(y||""));return Number.isFinite(k)&&k>0?k:0},u=i.filter(c=>Q(ce(c))),x=(u.length?u:i).sort((c,y)=>v(y)-v(c)||(Number(y.views)||0)-(Number(c.views)||0)).slice(0,12);if(!x.length){t.innerHTML='<div class="cv-status-banner">No recommendations available.</div>';return}t.innerHTML=x.map((c,y)=>{const k=Q(ce(c)),g=[ct(c),Q(Se(c?.previewImage||c?.bannerImage||c?.cover||c?.coverUrl||c?.poster))].find(S=>S&&S!==k)||"",q=g?` data-fallback-src="${p(g)}"`:"",l=y<6?'loading="eager"':'loading="lazy"',f=y<4?' fetchpriority="high"':"",B=c._hindiCatalog||c.isHindiDubbed?"Hindi Dubbed":String(c.language||c.typeBadge||"").split("\xB7")[0].trim(),P=c.rating&&Number(c.rating)>0?`\u2605 ${p(c.rating)}`:"";return`
+          <a class="cv-card" href="watch.html?path=${encodeURIComponent(c.path)}&title=${encodeURIComponent(c.title||"")}">
             <div class="cv-card-thumb">
-              ${poster
-                ? `<img ${loadAttr}${prioAttr} decoding="async" referrerpolicy="no-referrer" src="${esc(poster)}"${fbAttr} data-poster-img="1" alt="${esc(x.title || "")}"><div class="cv-card-fallback" hidden>${esc(x.title || "")}</div>`
-                : `<div class="cv-card-fallback">${esc(x.title || "")}</div>`}
+              ${k?`<img ${l}${f} decoding="async" referrerpolicy="no-referrer" src="${p(k)}"${q} data-poster-img="1" alt="${p(c.title||"")}"><div class="cv-card-fallback" hidden>${p(c.title||"")}</div>`:`<div class="cv-card-fallback">${p(c.title||"")}</div>`}
               <div class="cv-card-top">
-                ${lang ? `<span class="cv-card-lang">${esc(lang)}</span>` : ""}
-                ${rate ? `<span class="cv-card-rate">${rate}</span>` : ""}
+                ${B?`<span class="cv-card-lang">${p(B)}</span>`:""}
+                ${P?`<span class="cv-card-rate">${P}</span>`:""}
               </div>
             </div>
-            <h3 class="cv-card-title">${esc(x.title || "Untitled")}</h3>
+            <h3 class="cv-card-title">${p(c.title||"Untitled")}</h3>
           </a>
-        `;
-      })
-      .join("");
-  }
-
-  async function loadComments(detail) {
-    const box = $("#cvReviewsPanel");
-    if (!box || !detail?.subjectId) return;
-    try {
-      const { data: d } = await safeFetchJson(`/api/movie-api/comments?subjectId=${encodeURIComponent(detail.subjectId)}&page=1`);
-      const rows = Array.isArray(d?.comments) ? d.comments : [];
-      box.innerHTML = rows.length
-        ? rows
-            .slice(0, 20)
-            .map(
-              c => `<article class="cv-comment-item">
-                <b>${esc(c.userName || "Viewer")}</b>
-                <p>${esc(c.content || "")}</p>
-                ${c.createdAt ? `<small>${esc(c.createdAt)}</small>` : ""}
-              </article>`
-            )
-            .join("")
-        : `<div class="cv-status-banner">No viewer reviews posted yet for this title.</div>`;
-    } catch {
-      box.innerHTML = `<div class="cv-status-banner">Reviews are currently unavailable.</div>`;
-    }
-  }
-
-  async function loadOfflinePlayback() {
-    if (!window.CineVerseOffline) {
-      statusEl.textContent = "Offline storage is unavailable in this browser.";
-      return;
-    }
-    try {
-      const media = await window.CineVerseOffline.getPlayableMedia(offlineId);
-      const meta = media.meta || {};
-      path = meta.path || path;
-      watchDetail = {
-        title: meta.title || "Offline Video",
-        poster: media.posterUrl || "",
-        isMovie: !meta.episodeLabel,
-        path: meta.path || "",
-        language: "Offline"
-      };
-      document.title = `${watchDetail.title} (Offline) — MovieStream BD`;
-      const sizeText = window.CineVerseOffline.formatBytes(meta.downloadedBytes || meta.totalBytes || 0);
-      const onlineHref = meta.path
-        ? `watch.html?path=${encodeURIComponent(meta.path)}&title=${encodeURIComponent(meta.title || "")}`
-        : "";
-
-      statusEl.hidden = true;
-      root.innerHTML = `
+        `}).join("")}async function at(e){const t=o("#cvReviewsPanel");if(!(!t||!e?.subjectId))try{const{data:a}=await ee(`/api/movie-api/comments?subjectId=${encodeURIComponent(e.subjectId)}&page=1`),i=Array.isArray(a?.comments)?a.comments:[];t.innerHTML=i.length?i.slice(0,20).map(n=>`<article class="cv-comment-item">
+                <b>${p(n.userName||"Viewer")}</b>
+                <p>${p(n.content||"")}</p>
+                ${n.createdAt?`<small>${p(n.createdAt)}</small>`:""}
+              </article>`).join(""):'<div class="cv-status-banner">No viewer reviews posted yet for this title.</div>'}catch{t.innerHTML='<div class="cv-status-banner">Reviews are currently unavailable.</div>'}}async function wt(){if(!window.CineVerseOffline){ie.textContent="Offline storage is unavailable in this browser.";return}try{const e=await window.CineVerseOffline.getPlayableMedia(de),t=e.meta||{};A=t.path||A,m={title:t.title||"Offline Video",poster:e.posterUrl||"",isMovie:!t.episodeLabel,path:t.path||"",language:"Offline"},document.title=`${m.title} (Offline) \u2014 MovieStream BD`;const a=window.CineVerseOffline.formatBytes(t.downloadedBytes||t.totalBytes||0),i=t.path?`watch.html?path=${encodeURIComponent(t.path)}&title=${encodeURIComponent(t.title||"")}`:"";ie.hidden=!0,W.innerHTML=`
         <div class="cv-watch-grid">
           <div class="cv-watch-primary-col">
             <div class="cv-player-stage ms-watch-player">
-              <video id="movieWatchVideo" class="movie-player" playsinline webkit-playsinline="true" x5-playsinline="true" x5-video-player-type="h5" preload="auto" ${media.posterUrl ? `poster="${esc(media.posterUrl)}"` : ""}></video>
+              <video id="movieWatchVideo" class="movie-player" playsinline webkit-playsinline="true" x5-playsinline="true" x5-video-player-type="h5" preload="auto" ${e.posterUrl?`poster="${p(e.posterUrl)}"`:""}></video>
             </div>
             <div class="cv-watch-info-pad">
               <div class="cv-watch-title-row">
-                <h1 class="cv-watch-title">${esc(meta.title || "Offline Video")}</h1>
-                <span class="cv-util-pill active" style="border-color:rgba(74,222,128,.45);color:#86efac">📥 Offline Mode</span>
+                <h1 class="cv-watch-title">${p(t.title||"Offline Video")}</h1>
+                <span class="cv-util-pill active" style="border-color:rgba(74,222,128,.45);color:#86efac">\u{1F4E5} Offline Mode</span>
               </div>
               <div class="cv-watch-meta-line">
-                <span>${esc(meta.episodeLabel || "Feature Film")}</span>
+                <span>${p(t.episodeLabel||"Feature Film")}</span>
                 <span aria-hidden="true">|</span>
-                <span>${esc(meta.quality || "HD")}</span>
+                <span>${p(t.quality||"HD")}</span>
                 <span aria-hidden="true">|</span>
-                <span>${esc(sizeText)}</span>
+                <span>${p(a)}</span>
               </div>
               <div class="cv-utility-strip" aria-label="Offline player controls">
-                <button type="button" id="cvUtilBoost" class="cv-util-pill"><span aria-hidden="true">🔊</span> Sound Boost: 100%</button>
+                <button type="button" id="cvUtilBoost" class="cv-util-pill"><span aria-hidden="true">\u{1F50A}</span> Sound Boost: 100%</button>
                 <button type="button" id="cvUtilAmbient" class="cv-util-pill active" aria-pressed="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="6" width="16" height="12" rx="2.5"/><path d="M8 2v2M16 2v2M8 20v2M16 20v2M1 12h1.5M21.5 12H23"/></svg><span>Ambient: ON</span></button>
                 <button type="button" id="cvUtilSub" class="cv-util-pill">Subtitles (CC)</button>
-                <button type="button" id="cvUtilQual" class="cv-util-pill">${esc(meta.quality || "Offline")}</button>
-                <button type="button" id="cvOfflineExportBtn" class="cv-util-pill">⬇ Save MP4 to Device</button>
-                <button type="button" id="cvOfflineDeleteBtn" class="cv-util-pill" style="border-color:rgba(248,113,113,.45);color:#fca5a5">🗑 Delete Offline</button>
-                <a class="cv-util-pill" href="saved.html?tab=offline">← Offline Library</a>
-                ${onlineHref ? `<a class="cv-util-pill" href="${esc(onlineHref)}">Online Page</a>` : ""}
+                <button type="button" id="cvUtilQual" class="cv-util-pill">${p(t.quality||"Offline")}</button>
+                <button type="button" id="cvOfflineExportBtn" class="cv-util-pill">\u2B07 Save MP4 to Device</button>
+                <button type="button" id="cvOfflineDeleteBtn" class="cv-util-pill" style="border-color:rgba(248,113,113,.45);color:#fca5a5">\u{1F5D1} Delete Offline</button>
+                <a class="cv-util-pill" href="saved.html?tab=offline">\u2190 Offline Library</a>
+                ${i?`<a class="cv-util-pill" href="${p(i)}">Online Page</a>`:""}
               </div>
-              <div id="cvStreamStatusText" style="margin-top:8px;font-size:12px;color:#86efac" aria-live="polite">Playing from in-app offline storage · Works without internet</div>
+              <div id="cvStreamStatusText" style="margin-top:8px;font-size:12px;color:#86efac" aria-live="polite">Playing from in-app offline storage \xB7 Works without internet</div>
             </div>
           </div>
           <aside class="cv-resources-panel">
@@ -2086,377 +221,54 @@
               <h2>Offline Playback</h2>
               <span>Saved on this device</span>
             </div>
-            <p style="margin:8px 0 14px;font-size:13px;color:#cbd5e1;line-height:1.55">এই ভিডিওটি অ্যাপের নিজস্ব অফলাইন স্টোরেজে সংরক্ষিত আছে। ইন্টারনেট না থাকলেও স্বাচ্ছন্দ্যে দেখতে পারবেন।</p>
-            <a class="cv-util-pill" href="saved.html?tab=offline" style="display:inline-flex">Manage Offline Downloads →</a>
+            <p style="margin:8px 0 14px;font-size:13px;color:#cbd5e1;line-height:1.55">\u098F\u0987 \u09AD\u09BF\u09A1\u09BF\u0993\u099F\u09BF \u0985\u09CD\u09AF\u09BE\u09AA\u09C7\u09B0 \u09A8\u09BF\u099C\u09B8\u09CD\u09AC \u0985\u09AB\u09B2\u09BE\u0987\u09A8 \u09B8\u09CD\u099F\u09CB\u09B0\u09C7\u099C\u09C7 \u09B8\u0982\u09B0\u0995\u09CD\u09B7\u09BF\u09A4 \u0986\u099B\u09C7\u0964 \u0987\u09A8\u09CD\u099F\u09BE\u09B0\u09A8\u09C7\u099F \u09A8\u09BE \u09A5\u09BE\u0995\u09B2\u09C7\u0993 \u09B8\u09CD\u09AC\u09BE\u099A\u09CD\u099B\u09A8\u09CD\u09A6\u09CD\u09AF\u09C7 \u09A6\u09C7\u0996\u09A4\u09C7 \u09AA\u09BE\u09B0\u09AC\u09C7\u09A8\u0964</p>
+            <a class="cv-util-pill" href="saved.html?tab=offline" style="display:inline-flex">Manage Offline Downloads \u2192</a>
           </aside>
         </div>
-      `;
-
-      const video = $("#movieWatchVideo");
-      const statusLine = $("#cvStreamStatusText");
-      const mountOfflineSource = sourceUrl => {
-        if (!video) return;
-        video.hidden = false;
-        video.muted = false;
-        video.defaultMuted = false;
-        if (window.CineVersePlayer) {
-          if (playerApi?.destroy) {
-            try { playerApi.destroy(); } catch {}
-          }
-          playerApi = window.CineVersePlayer.mount({
-            video,
-            sources: [{ url: sourceUrl, quality: meta.quality || "HD", mime: meta.mimeType || "video/mp4" }],
-            subtitles: media.subtitles || [],
-            storageKey: `cv-off-${meta.id || offlineId}`,
-            title: meta.title || "Offline Video",
-            backUrl: "saved.html?tab=offline",
-            onOpenSettings: openSettingsModal,
-            onStateChange: syncPlayerUiState
-          });
-          syncPlayerUiState();
-        } else {
-          video.controls = true;
-          video.src = sourceUrl;
-          for (const sub of media.subtitles || []) {
-            const tr = document.createElement("track");
-            tr.kind = "subtitles";
-            tr.label = sub.label || "Subtitle";
-            tr.srclang = sub.language || "und";
-            tr.src = sub.url;
-            video.appendChild(tr);
-          }
-          video.load();
-        }
-      };
-
-      if (video) {
-        let switchedToBlobFallback = false;
-        video.addEventListener("error", async () => {
-          if (switchedToBlobFallback || media.mode !== "sw-stream" || typeof media.createBlobFallback !== "function") {
-            return;
-          }
-          switchedToBlobFallback = true;
-          if (statusLine) statusLine.textContent = "Switching offline playback engine…";
-          try {
-            const fallbackUrl = await media.createBlobFallback();
-            if (!fallbackUrl) return;
-            const resumeTime = Number(video.currentTime || 0);
-            mountOfflineSource(fallbackUrl);
-            if (resumeTime > 1) {
-              video.addEventListener("loadedmetadata", () => {
-                try { video.currentTime = resumeTime; } catch {}
-              }, { once: true });
-            }
-            if (statusLine) statusLine.textContent = "Playing from in-app offline storage · Works without internet";
-          } catch (fbErr) {
-            if (statusLine) {
-              statusLine.style.color = "#fca5a5";
-              statusLine.textContent = fbErr?.message || "Offline playback failed — try Save MP4 to Device.";
-            }
-          }
-        });
-        mountOfflineSource(media.videoUrl);
-      }
-
-      $("#cvWatchTopSettings")?.addEventListener("click", openSettingsModal);
-      $("#cvUtilBoost")?.addEventListener("click", openSettingsModal);
-      $("#cvUtilSub")?.addEventListener("click", openSettingsModal);
-      $("#cvUtilQual")?.addEventListener("click", openSettingsModal);
-      $("#cvUtilAmbient")?.addEventListener("click", () => {
-        if (!playerApi?.toggleAmbientMode) return;
-        const next = playerApi.toggleAmbientMode();
-        syncPlayerUiState();
-        showToast(next ? "Ambient Mode ON" : "Ambient Mode OFF");
-      });
-      $("#cvWatchTopPip")?.addEventListener("click", async () => {
-        const v = $("#movieWatchVideo");
-        if (!v) return;
-        try {
-          if (document.pictureInPictureElement) await document.exitPictureInPicture();
-          else await v.requestPictureInPicture();
-        } catch {
-          showToast("Picture-in-Picture is unavailable until video starts");
-        }
-      });
-      $("#cvOfflineExportBtn")?.addEventListener("click", async () => {
-        try {
-          showToast("Preparing MP4 file…");
-          const fname = await window.CineVerseOffline.exportToDevice(offlineId);
-          showToast(`Saved: ${fname}`);
-        } catch (e) {
-          showToast(e?.message || "Export failed");
-        }
-      });
-      $("#cvOfflineDeleteBtn")?.addEventListener("click", async () => {
-        await window.CineVerseOffline.deleteDownload(offlineId);
-        media.revoke();
-        location.href = "saved.html?tab=offline";
-      });
-
-      window.addEventListener("pagehide", () => media.revoke(), { once: true });
-    } catch (err) {
-      statusEl.hidden = false;
-      statusEl.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;padding:8px 0">
-        <span>${esc(err?.message || "Could not load offline video.")}</span>
+      `;const n=o("#movieWatchVideo"),s=o("#cvStreamStatusText"),d=v=>{if(n)if(n.hidden=!1,n.muted=!1,n.defaultMuted=!1,window.CineVersePlayer){if(C?.destroy)try{C.destroy()}catch{}C=window.CineVersePlayer.mount({video:n,sources:[{url:v,quality:t.quality||"HD",mime:t.mimeType||"video/mp4"}],subtitles:e.subtitles||[],storageKey:`cv-off-${t.id||de}`,title:t.title||"Offline Video",backUrl:"saved.html?tab=offline",onOpenSettings:te,onStateChange:I}),I()}else{n.controls=!0,n.src=v;for(const u of e.subtitles||[]){const w=document.createElement("track");w.kind="subtitles",w.label=u.label||"Subtitle",w.srclang=u.language||"und",w.src=u.url,n.appendChild(w)}n.load()}};if(n){let v=!1;n.addEventListener("error",async()=>{if(!(v||e.mode!=="sw-stream"||typeof e.createBlobFallback!="function")){v=!0,s&&(s.textContent="Switching offline playback engine\u2026");try{const u=await e.createBlobFallback();if(!u)return;const w=Number(n.currentTime||0);d(u),w>1&&n.addEventListener("loadedmetadata",()=>{try{n.currentTime=w}catch{}},{once:!0}),s&&(s.textContent="Playing from in-app offline storage \xB7 Works without internet")}catch(u){s&&(s.style.color="#fca5a5",s.textContent=u?.message||"Offline playback failed \u2014 try Save MP4 to Device.")}}}),d(e.videoUrl)}o("#cvWatchTopSettings")?.addEventListener("click",te),o("#cvUtilBoost")?.addEventListener("click",te),o("#cvUtilSub")?.addEventListener("click",te),o("#cvUtilQual")?.addEventListener("click",te),o("#cvUtilAmbient")?.addEventListener("click",()=>{if(!C?.toggleAmbientMode)return;const v=C.toggleAmbientMode();I(),T(v?"Ambient Mode ON":"Ambient Mode OFF")}),o("#cvWatchTopPip")?.addEventListener("click",async()=>{const v=o("#movieWatchVideo");if(v)try{document.pictureInPictureElement?await document.exitPictureInPicture():await v.requestPictureInPicture()}catch{T("Picture-in-Picture is unavailable until video starts")}}),o("#cvOfflineExportBtn")?.addEventListener("click",async()=>{try{T("Preparing MP4 file\u2026");const v=await window.CineVerseOffline.exportToDevice(de);T(`Saved: ${v}`)}catch(v){T(v?.message||"Export failed")}}),o("#cvOfflineDeleteBtn")?.addEventListener("click",async()=>{await window.CineVerseOffline.deleteDownload(de),e.revoke(),location.href="saved.html?tab=offline"}),window.addEventListener("pagehide",()=>e.revoke(),{once:!0})}catch(e){ie.hidden=!1,ie.innerHTML=`<div style="display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;padding:8px 0">
+        <span>${p(e?.message||"Could not load offline video.")}</span>
         <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:center">
-          <a class="cv-util-pill" href="saved.html?tab=offline">← Back to Offline Downloads</a>
+          <a class="cv-util-pill" href="saved.html?tab=offline">\u2190 Back to Offline Downloads</a>
           <a class="cv-util-pill" href="./">Home</a>
         </div>
-      </div>`;
-    }
-  }
-
-  const WATCH_DETAIL_CACHE_KEY = "cv_watch_detail_v1";
-  const WATCH_DETAIL_TTL_MS = 3 * 60 * 1000;
-  function readCachedWatchDetail(targetPath) {
-    try {
-      const m = JSON.parse(sessionStorage.getItem(WATCH_DETAIL_CACHE_KEY) || "{}");
-      const hit = m[targetPath];
-      if (hit && hit.ts && Date.now() - hit.ts < WATCH_DETAIL_TTL_MS && hit.detail && hit.detail.hasResource !== false && Array.isArray(hit.detail.episodes) && hit.detail.episodes.length > 0) {
-        return hit.detail;
-      }
-    } catch {}
-    return null;
-  }
-  function writeCachedWatchDetail(targetPath, d) {
-    if (!targetPath || !d || d.hasResource === false || !Array.isArray(d.episodes) || !d.episodes.length) return;
-    try {
-      const m = JSON.parse(sessionStorage.getItem(WATCH_DETAIL_CACHE_KEY) || "{}");
-      delete m[targetPath];
-      m[targetPath] = { ts: Date.now(), detail: d };
-      const ks = Object.keys(m);
-      while (ks.length > 8) delete m[ks.shift()];
-      sessionStorage.setItem(WATCH_DETAIL_CACHE_KEY, JSON.stringify(m));
-    } catch {}
-  }
-
-  let commentsLoaded = false;
-
-  function isValidWatchPath(p) {
-    return /^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(String(p || ""));
-  }
-
-  const WATCH_STOP_WORDS = new Set(["the", "a", "an", "and", "or", "of", "in", "on", "at", "to", "for", "with", "by", "from", "movie", "film", "series", "drama", "full", "hd", "hindi", "dubbed", "bangla", "bengali", "sub", "subtitle", "dual", "audio", "season", "episode"]);
-  function normWatchTitleTokens(raw) {
-    return String(raw || "")
-      .toLowerCase()
-      .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
-      .replace(/\b(?:19|20)\d{2}\b|\b(?:480|720|1080|2160)p\b/g, " ")
-      .replace(/[^a-z0-9\s]+/g, " ")
-      .split(/\s+/)
-      .filter(t => t && !WATCH_STOP_WORDS.has(t));
-  }
-  function extractWatchInstallments(raw) {
-    const out = new Set();
-    const roman = { ii: "2", iii: "3", iv: "4", v: "5", vi: "6", vii: "7", viii: "8", ix: "9", x: "10" };
-    const words = { one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8", nine: "9", ten: "10" };
-    const lower = String(raw || "").toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\b(?:19|20)\d{2}\b/g, " ");
-    for (const m of lower.matchAll(/\b(?:part|pt|season|se|chapter|vol|volume)\s*[:.-]?\s*(\d+|ii|iii|iv|v|vi|one|two|three|four|five|six)\b/gi)) {
-      out.add(roman[m[1]] || words[m[1]] || String(Number(m[1]) || m[1]));
-    }
-    for (const m of lower.matchAll(/(?:^|\s)(\d+|ii|iii|iv|v)(?=$|\s|:|-)/gi)) {
-      const k = roman[m[1]] || String(Number(m[1]) || m[1]);
-      if (Number(k) >= 2 && Number(k) <= 15) out.add(k);
-    }
-    return [...out].sort().join(",");
-  }
-  function watchTitleScore(a, b) {
-    if (extractWatchInstallments(a) !== extractWatchInstallments(b)) return 0;
-    const ta = normWatchTitleTokens(a);
-    const tb = normWatchTitleTokens(b);
-    if (!ta.length || !tb.length) return 0;
-    const sa = new Set(ta);
-    const sb = new Set(tb);
-    let hit = 0;
-    for (const t of sa) if (sb.has(t)) hit++;
-    return hit / Math.max(sa.size, sb.size);
-  }
-  async function resolveWatchPathBySearch(queryTitle) {
-    const clean = String(queryTitle || "").trim();
-    if (!clean) return "";
-    try {
-      const { res, data } = await safeFetchJson(`/api/movie-api/search?q=${encodeURIComponent(clean)}`, { cache: "no-store" });
-      if (!res?.ok) return "";
-      const list = (Array.isArray(data?.items) ? data.items : [])
-        .filter(x => x?.path && isValidWatchPath(x.path))
-        .map(x => ({ x, score: watchTitleScore(clean, x.title || "") }))
-        .filter(e => e.score >= 0.78)
-        .sort((a, b) => b.score - a.score);
-      return list[0]?.x?.path || "";
-    } catch {
-      return "";
-    }
-  }
-
-  async function load() {
-    if (offlineId) {
-      await loadOfflinePlayback();
-      return;
-    }
-
-    if (!isValidWatchPath(path) && requestedTitle) {
-      const recovered = await resolveWatchPathBySearch(requestedTitle);
-      if (recovered) path = recovered;
-    }
-
-    if (!isValidWatchPath(path)) {
-      statusEl.innerHTML = 'Invalid title URL. <a href="catalog.html" style="color:#fda4af;text-decoration:underline;font-weight:700">Browse Movies &amp; Series →</a>';
-      return;
-    }
-
-    try {
-      let d = readCachedWatchDetail(path);
-      const fetchDetailsFresh = async targetPath => {
-        const reqUrl = `/api/movie-api/details?path=${encodeURIComponent(targetPath)}&title=${encodeURIComponent(requestedTitle)}`;
-        const pre = window.__cvWatchDetailPreload;
-        if (pre && pre.url === reqUrl && pre.promise) {
-          window.__cvWatchDetailPreload = null;
-          const payload = await pre.promise;
-          return { res: { ok: Boolean(payload?.detail) }, data: payload };
-        }
-        return await safeFetchJson(reqUrl, { cache: "default" });
-      };
-
-      if (!d) {
-        let { res: r, data } = await fetchDetailsFresh(path);
-        if ((!r.ok || !data?.detail) && requestedTitle) {
-          const recovered = await resolveWatchPathBySearch(requestedTitle);
-          if (recovered && recovered !== path) {
-            path = recovered;
-            ({ res: r, data } = await fetchDetailsFresh(path));
-          }
-        }
-        if (!r.ok || !data?.detail) throw new Error(data?.error || "Title details unavailable.");
-        d = data.detail;
-        writeCachedWatchDetail(path, d);
-        if (d.path && d.path !== path) writeCachedWatchDetail(d.path, d);
-      } else {
-        // Revalidate in background in case new episodes were added; do not block playback start
-        fetchDetailsFresh(path).then(({ res: rr, data: fresh }) => {
-          if (rr?.ok && fresh?.detail) {
-            writeCachedWatchDetail(path, fresh.detail);
-            if (fresh.detail.path && fresh.detail.path !== path) writeCachedWatchDetail(fresh.detail.path, fresh.detail);
-          }
-        }).catch(() => {});
-      }
-
-      if (d.path && d.path !== path) {
-        path = d.path;
-        const nextUrl = `watch.html?path=${encodeURIComponent(path)}&title=${encodeURIComponent(d.title || requestedTitle || "")}${params.get("episode") ? `&episode=${encodeURIComponent(params.get("episode"))}` : ""}`;
-        try { history.replaceState(null, "", nextUrl); } catch {}
-      }
-      d.poster = posterOf(d);
-      watchDetail = d;
-      episodes = Array.isArray(d.episodes) && d.episodes.length ? d.episodes : [{ label: d.title || "Play", number: 1, seasonNumber: 0, episodeNumber: 1, se: 0, ep: 0 }];
-      currentDubs = Array.isArray(d.dubs) ? d.dubs : [];
-      document.title = `${d.title || "Watch"} — MovieStream BD`;
-
-      seasonGroups = new Map();
-      episodes.forEach((ep, idx) => {
-        const sNum = Number(ep.seasonNumber ?? ep.se ?? 0) || 0;
-        if (!seasonGroups.has(sNum)) seasonGroups.set(sNum, []);
-        seasonGroups.get(sNum).push({ ep, idx });
-      });
-      const seasonKeys = [...seasonGroups.keys()].sort((a, b) => a - b);
-      const hasExplicitEpisodeParam = params.has("episode") && params.get("episode") !== "";
-      const initialEpIdx = hasExplicitEpisodeParam
-        ? (Number.isInteger(Number(params.get("episode"))) && Number(params.get("episode")) >= 0 && Number(params.get("episode")) < episodes.length
-          ? Number(params.get("episode"))
-          : 0)
-        : (Number.isInteger(Number(d.startEpisodeIndex)) && Number(d.startEpisodeIndex) >= 0 && Number(d.startEpisodeIndex) < episodes.length
-          ? Number(d.startEpisodeIndex)
-          : 0);
-      selectedSeasonNum = Number(episodes[initialEpIdx]?.seasonNumber ?? episodes[initialEpIdx]?.se ?? seasonKeys[0] ?? 0) || 0;
-
-      const isSeries = Boolean(d.isSeries && !d.isMovie) || seasonKeys.some(k => k > 0) || episodes.length > 1;
-      const seasonsLabel = isSeries ? `${seasonKeys.filter(k => k > 0).length || 1} season${seasonKeys.length > 1 ? "s" : ""}` : "Feature Film";
-      const metaItems = [
-        isWatchUpcoming(d) ? `<span style="color:#00c882;font-weight:700">Upcoming</span>` : "",
-        d.rating ? `<span class="cv-star">★ ${esc(d.rating)}</span>` : "",
-        d.year ? `<span>${esc(d.year)}</span>` : "",
-        d.language ? `<span>${esc(String(d.language).split("·")[0].trim())}</span>` : "",
-        d.genre ? `<span>${esc(String(d.genre).split(",")[0].trim())}</span>` : "",
-        `<span>${esc(seasonsLabel)}</span>`
-      ].filter(Boolean);
-
-      const dubChoices = currentDubs.filter(x => x?.path);
-      const dubSelectHtml =
-        dubChoices.length > 1
-          ? `<select id="cvDubSelect" class="cv-select" aria-label="Select audio language">
-              ${dubChoices.map(x => `<option value="${esc(x.path)}" ${x.path === path ? "selected" : ""}>${esc(x.language || x.lanName || x.label || "Audio")}</option>`).join("")}
-            </select>`
-          : `<select id="cvDubSelect" class="cv-select" aria-label="Audio language">
-              <option value="${esc(path)}">${esc(d.language || "Original Audio")}</option>
-            </select>`;
-
-      const seenSeasonLabels = new Set();
-      const dedupedSeasons = (Array.isArray(d.relatedSeasons) ? d.relatedSeasons : []).filter(rs => {
-        if (!rs?.path || rs.path === path) return false;
-        const lblKey = String(rs.title || rs.language || "Edition").trim().toLowerCase().replace(/\s+/g, " ");
-        if (!lblKey || seenSeasonLabels.has(lblKey)) return false;
-        seenSeasonLabels.add(lblKey);
-        return true;
-      });
-      const relatedSeasonsHtml =
-        dedupedSeasons.length > 0
-          ? `<div class="cv-related-seasons" style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08)">
+      </div>`}}const Re="cv_watch_detail_v1",St=180*1e3;function xt(e){try{const a=JSON.parse(sessionStorage.getItem(Re)||"{}")[e];if(a&&a.ts&&Date.now()-a.ts<St&&a.detail&&a.detail.hasResource!==!1&&Array.isArray(a.detail.episodes)&&a.detail.episodes.length>0)return a.detail}catch{}return null}function Ne(e,t){if(!(!e||!t||t.hasResource===!1||!Array.isArray(t.episodes)||!t.episodes.length))try{const a=JSON.parse(sessionStorage.getItem(Re)||"{}");delete a[e],a[e]={ts:Date.now(),detail:t};const i=Object.keys(a);for(;i.length>8;)delete a[i.shift()];sessionStorage.setItem(Re,JSON.stringify(a))}catch{}}let Ee=!1;function qe(e){return/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(String(e||""))}const kt=new Set(["the","a","an","and","or","of","in","on","at","to","for","with","by","from","movie","film","series","drama","full","hd","hindi","dubbed","bangla","bengali","sub","subtitle","dual","audio","season","episode"]);function it(e){return String(e||"").toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g," ").replace(/\b(?:19|20)\d{2}\b|\b(?:480|720|1080|2160)p\b/g," ").replace(/[^a-z0-9\s]+/g," ").split(/\s+/).filter(t=>t&&!kt.has(t))}function rt(e){const t=new Set,a={ii:"2",iii:"3",iv:"4",v:"5",vi:"6",vii:"7",viii:"8",ix:"9",x:"10"},i={one:"1",two:"2",three:"3",four:"4",five:"5",six:"6",seven:"7",eight:"8",nine:"9",ten:"10"},n=String(e||"").toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g," ").replace(/\b(?:19|20)\d{2}\b/g," ");for(const s of n.matchAll(/\b(?:part|pt|season|se|chapter|vol|volume)\s*[:.-]?\s*(\d+|ii|iii|iv|v|vi|one|two|three|four|five|six)\b/gi))t.add(a[s[1]]||i[s[1]]||String(Number(s[1])||s[1]));for(const s of n.matchAll(/(?:^|\s)(\d+|ii|iii|iv|v)(?=$|\s|:|-)/gi)){const d=a[s[1]]||String(Number(s[1])||s[1]);Number(d)>=2&&Number(d)<=15&&t.add(d)}return[...t].sort().join(",")}function $t(e,t){if(rt(e)!==rt(t))return 0;const a=it(e),i=it(t);if(!a.length||!i.length)return 0;const n=new Set(a),s=new Set(i);let d=0;for(const v of n)s.has(v)&&d++;return d/Math.max(n.size,s.size)}async function nt(e){const t=String(e||"").trim();if(!t)return"";try{const{res:a,data:i}=await ee(`/api/movie-api/search?q=${encodeURIComponent(t)}`,{cache:"no-store"});return a?.ok&&(Array.isArray(i?.items)?i.items:[]).filter(s=>s?.path&&qe(s.path)).map(s=>({x:s,score:$t(t,s.title||"")})).filter(s=>s.score>=.78).sort((s,d)=>d.score-s.score)[0]?.x?.path||""}catch{return""}}async function st(){if(de){await wt();return}if(!qe(A)&&H){const e=await nt(H);e&&(A=e)}if(!qe(A)){ie.innerHTML='Invalid title URL. <a href="catalog.html" style="color:#fda4af;text-decoration:underline;font-weight:700">Browse Movies &amp; Series \u2192</a>';return}try{let e=xt(A);const t=async l=>{const f=`/api/movie-api/details?path=${encodeURIComponent(l)}&title=${encodeURIComponent(H)}`,B=window.__cvWatchDetailPreload;if(B&&B.url===f&&B.promise){window.__cvWatchDetailPreload=null;const P=await B.promise;return{res:{ok:!!P?.detail},data:P}}return await ee(f,{cache:"default"})};if(e)t(A).then(({res:l,data:f})=>{l?.ok&&f?.detail&&(Ne(A,f.detail),f.detail.path&&f.detail.path!==A&&Ne(f.detail.path,f.detail))}).catch(()=>{});else{let{res:l,data:f}=await t(A);if((!l.ok||!f?.detail)&&H){const B=await nt(H);B&&B!==A&&(A=B,{res:l,data:f}=await t(A))}if(!l.ok||!f?.detail)throw new Error(f?.error||"Title details unavailable.");e=f.detail,Ne(A,e),e.path&&e.path!==A&&Ne(e.path,e)}if(e.path&&e.path!==A){A=e.path;const l=`watch.html?path=${encodeURIComponent(A)}&title=${encodeURIComponent(e.title||H||"")}${F.get("episode")?`&episode=${encodeURIComponent(F.get("episode"))}`:""}`;try{history.replaceState(null,"",l)}catch{}}e.poster=ce(e),m=e,E=Array.isArray(e.episodes)&&e.episodes.length?e.episodes:[{label:e.title||"Play",number:1,seasonNumber:0,episodeNumber:1,se:0,ep:0}],ge=Array.isArray(e.dubs)?e.dubs:[],document.title=`${e.title||"Watch"} \u2014 MovieStream BD`,j=new Map,E.forEach((l,f)=>{const B=Number(l.seasonNumber??l.se??0)||0;j.has(B)||j.set(B,[]),j.get(B).push({ep:l,idx:f})});const a=[...j.keys()].sort((l,f)=>l-f),n=F.has("episode")&&F.get("episode")!==""?Number.isInteger(Number(F.get("episode")))&&Number(F.get("episode"))>=0&&Number(F.get("episode"))<E.length?Number(F.get("episode")):0:Number.isInteger(Number(e.startEpisodeIndex))&&Number(e.startEpisodeIndex)>=0&&Number(e.startEpisodeIndex)<E.length?Number(e.startEpisodeIndex):0;ue=Number(E[n]?.seasonNumber??E[n]?.se??a[0]??0)||0;const d=!!(e.isSeries&&!e.isMovie)||a.some(l=>l>0)||E.length>1?`${a.filter(l=>l>0).length||1} season${a.length>1?"s":""}`:"Feature Film",v=[se(e)?'<span style="color:#00c882;font-weight:700">Upcoming</span>':"",e.rating?`<span class="cv-star">\u2605 ${p(e.rating)}</span>`:"",e.year?`<span>${p(e.year)}</span>`:"",e.language?`<span>${p(String(e.language).split("\xB7")[0].trim())}</span>`:"",e.genre?`<span>${p(String(e.genre).split(",")[0].trim())}</span>`:"",`<span>${p(d)}</span>`].filter(Boolean),u=ge.filter(l=>l?.path),w=u.length>1?`<select id="cvDubSelect" class="cv-select" aria-label="Select audio language">
+              ${u.map(l=>`<option value="${p(l.path)}" ${l.path===A?"selected":""}>${p(l.language||l.lanName||l.label||"Audio")}</option>`).join("")}
+            </select>`:`<select id="cvDubSelect" class="cv-select" aria-label="Audio language">
+              <option value="${p(A)}">${p(e.language||"Original Audio")}</option>
+            </select>`,x=new Set,c=(Array.isArray(e.relatedSeasons)?e.relatedSeasons:[]).filter(l=>{if(!l?.path||l.path===A)return!1;const f=String(l.title||l.language||"Edition").trim().toLowerCase().replace(/\s+/g," ");return!f||x.has(f)?!1:(x.add(f),!0)}),y=c.length>0?`<div class="cv-related-seasons" style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08)">
               <div style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:8px">Seasons &amp; Editions</div>
               <div style="display:flex;flex-wrap:wrap;gap:6px">
-                ${dedupedSeasons
-                  .slice(0, 10)
-                  .map(rs => `<a class="cv-util-pill" style="padding:5px 10px;font-size:12px" href="watch.html?path=${encodeURIComponent(rs.path)}&title=${encodeURIComponent(rs.title || "")}">${esc(rs.title || rs.language || "Edition")}</a>`)
-                  .join("")}
+                ${c.slice(0,10).map(l=>`<a class="cv-util-pill" style="padding:5px 10px;font-size:12px" href="watch.html?path=${encodeURIComponent(l.path)}&title=${encodeURIComponent(l.title||"")}">${p(l.title||l.language||"Edition")}</a>`).join("")}
               </div>
-            </div>`
-          : "";
-
-      const seasonSelectHtml =
-        seasonKeys.length > 1 || (seasonKeys.length === 1 && seasonKeys[0] > 0)
-          ? `<select id="cvSeasonSelect" class="cv-select" aria-label="Select season">
-              ${seasonKeys.map(s => `<option value="${s}" ${s === selectedSeasonNum ? "selected" : ""}>Season ${String(s || 1).padStart(2, "0")}</option>`).join("")}
-            </select>`
-          : "";
-
-      const staffList = Array.isArray(d.staff) ? d.staff.slice(0, 12) : [];
-      const poster = safeImg(
-        d.poster || d.previewImage || d.bannerImage || d.cover || d.coverImage ||
-        d.image || d.thumbnail || d.thumbnailUrl || d.pic
-      );
-
-      statusEl.hidden = true;
-      root.innerHTML = `
+            </div>`:"",k=a.length>1||a.length===1&&a[0]>0?`<select id="cvSeasonSelect" class="cv-select" aria-label="Select season">
+              ${a.map(l=>`<option value="${l}" ${l===ue?"selected":""}>Season ${String(l||1).padStart(2,"0")}</option>`).join("")}
+            </select>`:"",L=Array.isArray(e.staff)?e.staff.slice(0,12):[],g=Q(e.poster||e.previewImage||e.bannerImage||e.cover||e.coverImage||e.image||e.thumbnail||e.thumbnailUrl||e.pic);ie.hidden=!0,W.innerHTML=`
         <div class="cv-watch-grid">
           <div class="cv-watch-primary-col">
             <div class="cv-player-stage ms-watch-player">
-              <video id="movieWatchVideo" class="movie-player" playsinline webkit-playsinline="true" x5-playsinline="true" x5-video-player-type="h5" preload="auto" ${poster ? `poster="${esc(poster)}"` : ""}></video>
+              <video id="movieWatchVideo" class="movie-player" playsinline webkit-playsinline="true" x5-playsinline="true" x5-video-player-type="h5" preload="auto" ${g?`poster="${p(g)}"`:""}></video>
             </div>
 
             <div class="cv-watch-info-pad">
               <div class="cv-watch-title-row">
-                <h1 class="cv-watch-title">${esc(d.title || "Untitled")}</h1>
-                <button type="button" id="cvToggleInfoBtn" class="cv-info-toggle" aria-expanded="false">Info ›</button>
+                <h1 class="cv-watch-title">${p(e.title||"Untitled")}</h1>
+                <button type="button" id="cvToggleInfoBtn" class="cv-info-toggle" aria-expanded="false">Info \u203A</button>
               </div>
 
               <div class="cv-watch-meta-line">
-                <span aria-hidden="true">📺</span>
-                ${metaItems.map(m => `<span aria-hidden="true">|</span>${m}`).join("")}
+                <span aria-hidden="true">\u{1F4FA}</span>
+                ${v.map(l=>`<span aria-hidden="true">|</span>${l}`).join("")}
               </div>
 
               <div id="cvSynopsisBox" class="cv-watch-synopsis" hidden>
-                <p style="margin:0 0 8px">${esc(d.storyline || d.description || "No synopsis available for this title.")}</p>
+                <p style="margin:0 0 8px">${p(e.storyline||e.description||"No synopsis available for this title.")}</p>
                 <div style="font-size:12px;color:#98a2b3">
-                  ${[
-                    d.country ? `Country: ${d.country}` : "",
-                    d.genre ? `Genre: ${d.genre}` : "",
-                    d.releaseDate ? `Released: ${d.releaseDate}` : "",
-                    d.qualityNote ? `Quality: ${d.qualityNote}` : "",
-                    d.communityScore ? `Score: ${d.communityScore}` : ""
-                  ].filter(Boolean).map(esc).join(" · ")}
+                  ${[e.country?`Country: ${e.country}`:"",e.genre?`Genre: ${e.genre}`:"",e.releaseDate?`Released: ${e.releaseDate}`:"",e.qualityNote?`Quality: ${e.qualityNote}`:"",e.communityScore?`Score: ${e.communityScore}`:""].filter(Boolean).map(p).join(" \xB7 ")}
                 </div>
               </div>
 
               <div class="cv-utility-strip" aria-label="Player sound boost, subtitles, ambient mode, quality and actions">
-                <button type="button" id="cvUtilBoost" class="cv-util-pill"><span aria-hidden="true">🔊</span> Sound Boost: 100%</button>
+                <button type="button" id="cvUtilBoost" class="cv-util-pill"><span aria-hidden="true">\u{1F50A}</span> Sound Boost: 100%</button>
                 <button type="button" id="cvUtilAmbient" class="cv-util-pill active" aria-pressed="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="6" width="16" height="12" rx="2.5"/><path d="M8 2v2M16 2v2M8 20v2M16 20v2M1 12h1.5M21.5 12H23"/></svg><span>Ambient: ON</span></button>
                 <button type="button" id="cvUtilSub" class="cv-util-pill">Subtitles (CC)</button>
                 <button type="button" id="cvUtilQual" class="cv-util-pill">Auto</button>
@@ -2469,25 +281,25 @@
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><rect x="4" y="18" width="16" height="3" rx="1"/></svg>
                   <span>Save Offline</span>
                 </button>
-                <a id="movieWatchDownload" class="cv-util-pill" href="download.html?path=${encodeURIComponent(path)}&title=${encodeURIComponent(d.title || "")}&episode=0">
+                <a id="movieWatchDownload" class="cv-util-pill" href="download.html?path=${encodeURIComponent(A)}&title=${encodeURIComponent(e.title||"")}&episode=0">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                   <span>Download</span>
                 </a>
                 <button type="button" id="cvWatchReportBtn" class="cv-util-pill" style="border-color:rgba(251,146,60,.4);color:#fdba74">
-                  <span aria-hidden="true">⚠️</span>
+                  <span aria-hidden="true">\u26A0\uFE0F</span>
                   <span>Report Link</span>
                 </button>
               </div>
-              <div id="cvStreamStatusText" style="margin-top:8px;font-size:12px;color:#98a2b3" aria-live="polite">Preparing stream…</div>
+              <div id="cvStreamStatusText" style="margin-top:8px;font-size:12px;color:#98a2b3" aria-live="polite">Preparing stream\u2026</div>
               <div id="cvOfflineBar" hidden style="margin-top:8px;padding:10px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.05);display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px">
                 <div style="flex:1;min-width:160px">
-                  <div id="cvOfflineBarText" style="color:#e2e8f0;margin-bottom:5px">Preparing offline download…</div>
+                  <div id="cvOfflineBarText" style="color:#e2e8f0;margin-bottom:5px">Preparing offline download\u2026</div>
                   <div style="height:6px;border-radius:999px;background:rgba(255,255,255,.12);overflow:hidden"><i id="cvOfflineBarFill" style="display:block;width:0%;height:100%;background:linear-gradient(90deg,#fb7185,#ef4444);transition:width .2s"></i></div>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                   <button type="button" id="cvOfflinePauseBtn" class="cv-util-pill" style="padding:6px 12px">Pause</button>
-                  <a id="cvOfflinePlayLink" class="cv-util-pill" href="saved.html?tab=offline" hidden style="padding:6px 12px;border-color:rgba(74,222,128,.45);color:#86efac">▶ Play Offline</a>
-                  <button type="button" id="cvOfflineBarExportBtn" class="cv-util-pill" style="padding:6px 12px" hidden>⬇ Save MP4</button>
+                  <a id="cvOfflinePlayLink" class="cv-util-pill" href="saved.html?tab=offline" hidden style="padding:6px 12px;border-color:rgba(74,222,128,.45);color:#86efac">\u25B6 Play Offline</a>
+                  <button type="button" id="cvOfflineBarExportBtn" class="cv-util-pill" style="padding:6px 12px" hidden>\u2B07 Save MP4</button>
                   <button type="button" id="cvOfflineRemoveBtn" class="cv-util-pill" style="padding:6px 12px" hidden>Delete</button>
                 </div>
               </div>
@@ -2499,233 +311,48 @@
           <aside class="cv-resources-panel">
             <div class="cv-resources-head">
               <h2>Resources</h2>
-              <span>${d.source === "movielinkbd" ? "Verified · MovieStreamBD Mirror" : "Verified · MovieBox Direct"}</span>
+              <span>${e.source==="movielinkbd"?"Verified \xB7 MovieStreamBD Mirror":"Verified \xB7 MovieBox Direct"}</span>
             </div>
             <div class="cv-resources-selects">
-              ${dubSelectHtml}
-              ${seasonSelectHtml}
+              ${w}
+              ${k}
             </div>
             <div id="cvEpisodeStrip" class="cv-ep-strip"></div>
-            ${relatedSeasonsHtml}
+            ${y}
           </aside>
         </div>
 
         <div class="cv-watch-tabs-bar" role="tablist" aria-label="Related titles, cast and reviews">
           <button type="button" class="cv-watch-tab-btn active" data-watch-tab="foryou" role="tab" aria-selected="true">For you</button>
           <button type="button" class="cv-watch-tab-btn" data-watch-tab="cast" role="tab" aria-selected="false">Info &amp; Cast</button>
-          <button type="button" class="cv-watch-tab-btn" data-watch-tab="reviews" role="tab" aria-selected="false">Reviews ${d.rating ? `<span class="cv-star">★ ${esc(d.rating)}</span>` : ""}</button>
+          <button type="button" class="cv-watch-tab-btn" data-watch-tab="reviews" role="tab" aria-selected="false">Reviews ${e.rating?`<span class="cv-star">\u2605 ${p(e.rating)}</span>`:""}</button>
         </div>
 
         <section id="cvForYouPanel" class="cv-watch-tab-panel">
-          <div id="cvForYouGrid" class="cv-poster-grid"><div class="cv-status-banner">Loading recommendations…</div></div>
+          <div id="cvForYouGrid" class="cv-poster-grid"><div class="cv-status-banner">Loading recommendations\u2026</div></div>
         </section>
 
         <section id="cvCastPanel" class="cv-watch-tab-panel" hidden>
           <div style="margin-bottom:18px;font-size:14px;line-height:1.65;color:#d5dce6">
-            ${esc(d.storyline || d.description || "Explore cast and production credits below.")}
+            ${p(e.storyline||e.description||"Explore cast and production credits below.")}
           </div>
-          ${
-            staffList.length
-              ? `<div class="cv-cast-grid-clean">
-                  ${staffList
-                    .map(
-                      st => `<button type="button" class="cv-cast-card" data-staff-id="${esc(st.staffId || "")}">
-                        ${safeImg(st.avatarUrl) ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(st.avatarUrl)}" alt="${esc(st.name || "")}">` : `<img alt="" src="favicon.svg">`}
-                        <div><b>${esc(st.name || "Cast Member")}</b><small>${esc(st.role || "Actor")}</small></div>
-                      </button>`
-                    )
-                    .join("")}
+          ${L.length?`<div class="cv-cast-grid-clean">
+                  ${L.map(l=>`<button type="button" class="cv-cast-card" data-staff-id="${p(l.staffId||"")}">
+                        ${Q(l.avatarUrl)?`<img loading="lazy" referrerpolicy="no-referrer" src="${p(l.avatarUrl)}" alt="${p(l.name||"")}">`:'<img alt="" src="favicon.svg">'}
+                        <div><b>${p(l.name||"Cast Member")}</b><small>${p(l.role||"Actor")}</small></div>
+                      </button>`).join("")}
                 </div>
-                <div id="cvStaffBioBox" class="cv-status-banner" hidden></div>`
-              : `<div class="cv-status-banner">Cast details were not supplied for this title.</div>`
-          }
+                <div id="cvStaffBioBox" class="cv-status-banner" hidden></div>`:'<div class="cv-status-banner">Cast details were not supplied for this title.</div>'}
         </section>
 
         <section id="cvReviewsPanel" class="cv-watch-tab-panel" hidden>
-          <div class="cv-status-banner">Loading viewer reviews…</div>
+          <div class="cv-status-banner">Loading viewer reviews\u2026</div>
         </section>
-      `;
-
-      syncWatchlistButtons();
-      renderEpisodeButtons(seasonGroups);
-      renderInlineWatchDownloads(initialEpIdx, { loadingStream: true });
-
-      $("#cvWatchDownloadsBox")?.addEventListener("click", e => {
-        const offTrigger = e.target.closest("[data-inline-offline-save]");
-        if (offTrigger) {
-          e.preventDefault();
-          triggerWatchOfflineAction();
-          return;
-        }
-        const mp4Link = e.target.closest("[data-inline-mp4]");
-        if (mp4Link) {
-          const q = mp4Link.dataset.inlineMp4 || "MP4";
-          showToast(`Direct Download শুরু হয়েছে (${q})…`);
-        }
-      });
-
-      // Wire controls
-      $("#cvToggleInfoBtn")?.addEventListener("click", e => {
-        const box = $("#cvSynopsisBox");
-        const open = !box.hidden;
-        box.hidden = open;
-        e.currentTarget.setAttribute("aria-expanded", String(!open));
-      });
-
-      $("#cvWatchActionList")?.addEventListener("click", toggleWatchlist);
-      $("#cvWatchTopList")?.addEventListener("click", toggleWatchlist);
-      $("#cvWatchActionShare")?.addEventListener("click", shareCurrentTitle);
-      $("#cvWatchTopShare")?.addEventListener("click", shareCurrentTitle);
-      $("#cvWatchTopSettings")?.addEventListener("click", openSettingsModal);
-      $("#cvUtilBoost")?.addEventListener("click", openSettingsModal);
-      $("#cvUtilAmbient")?.addEventListener("click", () => {
-        if (!playerApi?.toggleAmbientMode) return;
-        const next = playerApi.toggleAmbientMode();
-        syncPlayerUiState();
-        showToast(next ? "Ambient Mode ON" : "Ambient Mode OFF");
-      });
-      $("#cvUtilSub")?.addEventListener("click", openSettingsModal);
-      $("#cvUtilQual")?.addEventListener("click", openSettingsModal);
-      $("#cvWatchReportBtn")?.addEventListener("click", openBrokenLinkReportModal);
-      $("#cvUtilOfflineSave")?.addEventListener("click", triggerWatchOfflineAction);
-      $("#cvOfflinePauseBtn")?.addEventListener("click", triggerWatchOfflineAction);
-      $("#cvOfflineBarExportBtn")?.addEventListener("click", async () => {
-        const id = currentOfflineKey();
-        if (!id || !window.CineVerseOffline) return;
-        try {
-          showToast("Preparing MP4 file…");
-          const fname = await window.CineVerseOffline.exportToDevice(id);
-          showToast(`Saved: ${fname}`);
-        } catch (err) {
-          if (err?.name !== "AbortError") showToast(err?.message || "Export failed");
-        }
-      });
-      $("#cvOfflineRemoveBtn")?.addEventListener("click", async () => {
-        const id = currentOfflineKey();
-        if (!id || !window.CineVerseOffline) return;
-        await window.CineVerseOffline.deleteDownload(id);
-        refreshOfflineBar();
-        showToast("Removed from offline storage");
-      });
-      window.addEventListener("cv:offline-change", ev => {
-        if (!ev?.detail?.id || ev.detail.id === currentOfflineKey()) refreshOfflineBar();
-      });
-
-      $("#cvWatchTopPip")?.addEventListener("click", async () => {
-        const v = $("#movieWatchVideo");
-        if (!v) return;
-        try {
-          if (document.pictureInPictureElement) await document.exitPictureInPicture();
-          else await v.requestPictureInPicture();
-        } catch {
-          showToast("Picture-in-Picture is unavailable until video starts");
-        }
-      });
-
-      $("#cvDubSelect")?.addEventListener("change", e => {
-        const targetPath = e.target.value;
-        const optLabel = e.target.selectedOptions?.[0]?.textContent || "";
-        if (targetPath && targetPath !== path) {
-          switchDubInPlace(targetPath, optLabel);
-        }
-      });
-
-      $("#cvSeasonSelect")?.addEventListener("change", e => {
-        selectedSeasonNum = Number(e.target.value);
-        const firstInSeason = seasonGroups.get(selectedSeasonNum)?.[0];
-        renderEpisodeButtons(seasonGroups);
-        if (firstInSeason) playEpisode(firstInSeason.idx, { fromUserClick: true });
-      });
-
-      root.addEventListener("click", async e => {
-        if (e.target.closest("#cvToggleAllEps")) {
-          showAllEpisodes = !showAllEpisodes;
-          renderEpisodeButtons(seasonGroups);
-          return;
-        }
-        const epBtn = e.target.closest("[data-watch-ep]");
-        if (epBtn) {
-          playEpisode(Number(epBtn.dataset.watchEp), { fromUserClick: true });
-          return;
-        }
-        const tabBtn = e.target.closest("[data-watch-tab]");
-        if (tabBtn) {
-          const target = tabBtn.dataset.watchTab;
-          root.querySelectorAll("[data-watch-tab]").forEach(t => {
-            const active = t === tabBtn;
-            t.classList.toggle("active", active);
-            t.setAttribute("aria-selected", String(active));
-          });
-          $("#cvForYouPanel").hidden = target !== "foryou";
-          $("#cvCastPanel").hidden = target !== "cast";
-          $("#cvReviewsPanel").hidden = target !== "reviews";
-          if (target === "reviews" && !commentsLoaded) {
-            commentsLoaded = true;
-            loadComments(d);
-          }
-          return;
-        }
-        const castCard = e.target.closest("[data-staff-id]");
-        if (castCard && castCard.dataset.staffId) {
-          const bio = $("#cvStaffBioBox");
-          if (!bio) return;
-          bio.hidden = false;
-          bio.textContent = "Loading actor profile…";
-          try {
-            const { data: sd } = await safeFetchJson(`/api/movie-api/staff?staffId=${encodeURIComponent(castCard.dataset.staffId)}&page=1`);
-            bio.textContent = sd?.staff?.biography || `${sd?.staff?.name || "Actor"} — No additional details.`;
-          } catch {
-            bio.textContent = "Profile unavailable right now.";
-          }
-        }
-      });
-
-      const startEpIdx = initialEpIdx;
-      playEpisode(startEpIdx);
-      setTimeout(() => loadRelated(d), 300);
-      setTimeout(() => {
-        if (!commentsLoaded) {
-          commentsLoaded = true;
-          loadComments(d);
-        }
-      }, 1100);
-    } catch (err) {
-      statusEl.hidden = false;
-      statusEl.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;padding:8px 0">
-        <span>${esc(err?.message || "Could not load this title. Try selecting another movie or series.")}</span>
+      `,De(),Be(j),ke(n,{loadingStream:!0}),o("#cvWatchDownloadsBox")?.addEventListener("click",l=>{if(l.target.closest("[data-inline-offline-save]")){l.preventDefault(),Ue();return}const B=l.target.closest("[data-inline-mp4]");if(B){const P=B.dataset.inlineMp4||"MP4";T(`Direct Download \u09B6\u09C1\u09B0\u09C1 \u09B9\u09DF\u09C7\u099B\u09C7 (${P})\u2026`)}}),o("#cvToggleInfoBtn")?.addEventListener("click",l=>{const f=o("#cvSynopsisBox"),B=!f.hidden;f.hidden=B,l.currentTarget.setAttribute("aria-expanded",String(!B))}),o("#cvWatchActionList")?.addEventListener("click",Ye),o("#cvWatchTopList")?.addEventListener("click",Ye),o("#cvWatchActionShare")?.addEventListener("click",Ge),o("#cvWatchTopShare")?.addEventListener("click",Ge),o("#cvWatchTopSettings")?.addEventListener("click",te),o("#cvUtilBoost")?.addEventListener("click",te),o("#cvUtilAmbient")?.addEventListener("click",()=>{if(!C?.toggleAmbientMode)return;const l=C.toggleAmbientMode();I(),T(l?"Ambient Mode ON":"Ambient Mode OFF")}),o("#cvUtilSub")?.addEventListener("click",te),o("#cvUtilQual")?.addEventListener("click",te),o("#cvWatchReportBtn")?.addEventListener("click",ht),o("#cvUtilOfflineSave")?.addEventListener("click",Ue),o("#cvOfflinePauseBtn")?.addEventListener("click",Ue),o("#cvOfflineBarExportBtn")?.addEventListener("click",async()=>{const l=xe();if(!(!l||!window.CineVerseOffline))try{T("Preparing MP4 file\u2026");const f=await window.CineVerseOffline.exportToDevice(l);T(`Saved: ${f}`)}catch(f){f?.name!=="AbortError"&&T(f?.message||"Export failed")}}),o("#cvOfflineRemoveBtn")?.addEventListener("click",async()=>{const l=xe();!l||!window.CineVerseOffline||(await window.CineVerseOffline.deleteDownload(l),ye(),T("Removed from offline storage"))}),window.addEventListener("cv:offline-change",l=>{(!l?.detail?.id||l.detail.id===xe())&&ye()}),o("#cvWatchTopPip")?.addEventListener("click",async()=>{const l=o("#movieWatchVideo");if(l)try{document.pictureInPictureElement?await document.exitPictureInPicture():await l.requestPictureInPicture()}catch{T("Picture-in-Picture is unavailable until video starts")}}),o("#cvDubSelect")?.addEventListener("change",l=>{const f=l.target.value,B=l.target.selectedOptions?.[0]?.textContent||"";f&&f!==A&&et(f,B)}),o("#cvSeasonSelect")?.addEventListener("change",l=>{ue=Number(l.target.value);const f=j.get(ue)?.[0];Be(j),f&&J(f.idx,{fromUserClick:!0})}),W.addEventListener("click",async l=>{if(l.target.closest("#cvToggleAllEps")){Me=!Me,Be(j);return}const f=l.target.closest("[data-watch-ep]");if(f){J(Number(f.dataset.watchEp),{fromUserClick:!0});return}const B=l.target.closest("[data-watch-tab]");if(B){const S=B.dataset.watchTab;W.querySelectorAll("[data-watch-tab]").forEach(K=>{const V=K===B;K.classList.toggle("active",V),K.setAttribute("aria-selected",String(V))}),o("#cvForYouPanel").hidden=S!=="foryou",o("#cvCastPanel").hidden=S!=="cast",o("#cvReviewsPanel").hidden=S!=="reviews",S==="reviews"&&!Ee&&(Ee=!0,at(e));return}const P=l.target.closest("[data-staff-id]");if(P&&P.dataset.staffId){const S=o("#cvStaffBioBox");if(!S)return;S.hidden=!1,S.textContent="Loading actor profile\u2026";try{const{data:K}=await ee(`/api/movie-api/staff?staffId=${encodeURIComponent(P.dataset.staffId)}&page=1`);S.textContent=K?.staff?.biography||`${K?.staff?.name||"Actor"} \u2014 No additional details.`}catch{S.textContent="Profile unavailable right now."}}}),J(n),setTimeout(()=>yt(e),300),setTimeout(()=>{Ee||(Ee=!0,at(e))},1100)}catch(e){ie.hidden=!1,ie.innerHTML=`<div style="display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;padding:8px 0">
+        <span>${p(e?.message||"Could not load this title. Try selecting another movie or series.")}</span>
         <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:center">
-          <button type="button" id="cvWatchRetryBtn" class="cv-util-pill" style="cursor:pointer">↻ Retry</button>
+          <button type="button" id="cvWatchRetryBtn" class="cv-util-pill" style="cursor:pointer">\u21BB Retry</button>
           <a class="cv-util-pill" href="catalog.html">Browse Catalog</a>
           <a class="cv-util-pill" href="./">Home</a>
         </div>
-      </div>`;
-      $("#cvWatchRetryBtn")?.addEventListener("click", () => {
-        statusEl.textContent = "Retrying…";
-        load();
-      });
-    }
-  }
-
-  if (!window.__cvPosterRecoveryInstalled) {
-    window.__cvPosterRecoveryInstalled = true;
-    document.addEventListener("error", e => {
-      const img = e.target;
-      if (!(img instanceof HTMLImageElement) || !img.dataset.posterImg) return;
-      const fb = img.dataset.fallbackSrc || "";
-      if (fb && !img.dataset.triedFb) {
-        img.dataset.triedFb = "1";
-        img.src = fb;
-        return;
-      }
-      const sib = img.nextElementSibling;
-      if (sib && (sib.classList?.contains("cv-card-fallback") || sib.classList?.contains("cv-rank-thumb-fallback"))) {
-        img.style.display = "none";
-        sib.hidden = false;
-      } else {
-        img.style.visibility = "hidden";
-      }
-    }, true);
-  }
-
-  load();
-})();
+      </div>`,o("#cvWatchRetryBtn")?.addEventListener("click",()=>{ie.textContent="Retrying\u2026",st()})}}window.__cvPosterRecoveryInstalled||(window.__cvPosterRecoveryInstalled=!0,document.addEventListener("error",e=>{const t=e.target;if(!(t instanceof HTMLImageElement)||!t.dataset.posterImg)return;const a=t.dataset.fallbackSrc||"";if(a&&!t.dataset.triedFb){t.dataset.triedFb="1",t.src=a;return}const i=t.nextElementSibling;i&&(i.classList?.contains("cv-card-fallback")||i.classList?.contains("cv-rank-thumb-fallback"))?(t.style.display="none",i.hidden=!1):t.style.visibility="hidden"},!0)),st()})();

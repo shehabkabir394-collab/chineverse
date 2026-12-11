@@ -7,7 +7,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { gzip, gzipSync } from "node:zlib";
+import { brotliCompress, constants as zlibConstants, gzip, gzipSync } from "node:zlib";
 import {
   CHROME_SEC_HEADERS,
   combineAbortSignals,
@@ -159,6 +159,14 @@ process.on("uncaughtException", err => {
 
 const app = express();
 const gzipAsync = promisify(gzip);
+const brotliAsync = (buf, quality = 5) =>
+  new Promise((resolve, reject) => {
+    brotliCompress(
+      buf,
+      { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: quality } },
+      (err, out) => (err ? reject(err) : resolve(out))
+    );
+  });
 const RAW_PORT = process.env.PORT;
 const IS_PORT_NUMBER = !RAW_PORT || /^\d+$/.test(String(RAW_PORT).trim());
 const PORT = IS_PORT_NUMBER ? Number(RAW_PORT || 3000) : String(RAW_PORT).trim();
@@ -197,11 +205,13 @@ app.use((req, res, next) => {
   next();
 });
 
-// Fast gzip compression for API JSON & text assets (>= 1 KB)
+// Fast Brotli / gzip compression for API JSON (>= 1 KB)
 app.use((req, res, next) => {
   const acceptEnc = String(req.headers["accept-encoding"] || "");
+  const useBr = /\bbr\b/i.test(acceptEnc);
+  const useGz = /\bgzip\b/i.test(acceptEnc);
   if (
-    !/\bgzip\b/i.test(acceptEnc) ||
+    (!useBr && !useGz) ||
     req.path.includes("-stream") ||
     req.path.includes("cinepulse-media") ||
     req.path.startsWith("/api/v1/events") ||
@@ -216,14 +226,17 @@ app.use((req, res, next) => {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       return res.send(body);
     }
-    gzipAsync(Buffer.from(body, "utf8"), { level: 4 })
-      .then(gz => {
+    const rawBuf = Buffer.from(body, "utf8");
+    const compressPromise = useBr ? brotliAsync(rawBuf, 4) : gzipAsync(rawBuf, { level: 4 });
+    const encoding = useBr ? "br" : "gzip";
+    compressPromise
+      .then(compressed => {
         if (res.headersSent) return;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
-        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Content-Encoding", encoding);
         res.setHeader("Vary", "Accept-Encoding");
-        res.setHeader("Content-Length", String(gz.length));
-        res.end(gz);
+        res.setHeader("Content-Length", String(compressed.length));
+        res.end(compressed);
       })
       .catch(() => {
         if (!res.headersSent) origJson(data);
@@ -6945,8 +6958,11 @@ app.get(["/", "/index.html"], async (req, res, next) => {
         () => `<script>window.__CV_INITIAL_HOME__=${safeJson};</script>`
       );
       const outBuf = Buffer.from(hydrated, "utf8");
-      const gzBuf = await gzipAsync(outBuf, { level: 5 }).catch(() => null);
-      hydratedCache = { key: cacheKey, outBuf, gzBuf };
+      const [gzBuf, brBuf] = await Promise.all([
+        gzipAsync(outBuf, { level: 5 }).catch(() => null),
+        brotliAsync(outBuf, 5).catch(() => null)
+      ]);
+      hydratedCache = { key: cacheKey, outBuf, gzBuf, brBuf };
       mergedHomeCache._hydratedHtml = hydratedCache;
     }
     res.setHeader(
@@ -6958,6 +6974,11 @@ app.get(["/", "/index.html"], async (req, res, next) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Vary", "Accept-Encoding");
     const acceptEnc = String(req.headers["accept-encoding"] || "");
+    if (/\bbr\b/i.test(acceptEnc) && hydratedCache.brBuf) {
+      res.setHeader("Content-Encoding", "br");
+      res.setHeader("Content-Length", String(hydratedCache.brBuf.length));
+      return res.end(req.method === "HEAD" ? undefined : hydratedCache.brBuf);
+    }
     if (/\bgzip\b/i.test(acceptEnc) && hydratedCache.gzBuf) {
       res.setHeader("Content-Encoding", "gzip");
       res.setHeader("Content-Length", String(hydratedCache.gzBuf.length));
@@ -6973,7 +6994,9 @@ app.get(["/", "/index.html"], async (req, res, next) => {
 app.use(async (req, res, next) => {
   if (req.method !== "GET" && req.method !== "HEAD") return next();
   const acceptEnc = String(req.headers["accept-encoding"] || "");
-  if (!/\bgzip\b/i.test(acceptEnc)) return next();
+  const useBr = /\bbr\b/i.test(acceptEnc);
+  const useGz = /\bgzip\b/i.test(acceptEnc);
+  if (!useBr && !useGz) return next();
 
   let reqPath = req.path || "/";
   if (reqPath === "/") reqPath = "/index.html";
@@ -7002,9 +7025,12 @@ app.use(async (req, res, next) => {
     let entry = staticGzipCache.get(resolved);
     if (!entry || entry.sig !== cacheSig) {
       const rawBuf = await fs.promises.readFile(resolved);
-      const gzBuf = await gzipAsync(rawBuf, { level: 6 });
+      const [gzBuf, brBuf] = await Promise.all([
+        gzipAsync(rawBuf, { level: 6 }),
+        brotliAsync(rawBuf, 6).catch(() => null)
+      ]);
       const etag = `W/"${createHash("sha1").update(rawBuf).digest("hex").slice(0, 16)}"`;
-      entry = { sig: cacheSig, gzBuf, etag };
+      entry = { sig: cacheSig, gzBuf, brBuf, etag };
       if (staticGzipCache.size > 80) {
         const oldest = staticGzipCache.keys().next().value;
         if (oldest) staticGzipCache.delete(oldest);
@@ -7024,6 +7050,11 @@ app.use(async (req, res, next) => {
     res.setHeader("ETag", entry.etag);
     if (req.get("if-none-match") === entry.etag) {
       return res.status(304).end();
+    }
+    if (useBr && entry.brBuf) {
+      res.setHeader("Content-Encoding", "br");
+      res.setHeader("Content-Length", String(entry.brBuf.length));
+      return res.end(req.method === "HEAD" ? undefined : entry.brBuf);
     }
     res.setHeader("Content-Encoding", "gzip");
     res.setHeader("Content-Length", String(entry.gzBuf.length));
