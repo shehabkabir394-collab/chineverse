@@ -391,7 +391,8 @@ app.use((req, res, next) => {
     p === "/package.json" ||
     p === "/package-lock.json" ||
     p === "/metadata.json" ||
-    p === "/dockerfile"
+    p === "/dockerfile" ||
+    p === "/render.yaml"
   ) {
     return res.status(404).send("Not found");
   }
