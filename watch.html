@@ -34,18 +34,18 @@
         if(!p.get("offline")&&/^\/(?:mb|mlbd|movie|series|drama|anime|download18plus)\/[^\s?#]{1,500}$/i.test(path)){
           var url="/api/movie-api/details?path="+encodeURIComponent(path)+"&title="+encodeURIComponent(title);
           var detAc=typeof AbortController!=="undefined"?new AbortController():null;
-          var detTimer=detAc?setTimeout(function(){detAc.abort();},12000):0;
+          var detTimer=detAc?setTimeout(function(){detAc.abort();},15000):0;
           window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"default",priority:"high",signal:detAc?detAc.signal:undefined}).then(function(r){clearTimeout(detTimer);return r.json();}).catch(function(){clearTimeout(detTimer);return null;})};
           if(!p.get("episode")){
             var isMbPath=/^\/mb\//i.test(path);
-            var isSeriesPath=/^\/(?:series|drama|anime)\//i.test(path);
+            var isSeriesPath=/^\/(?:series|drama|anime)\//i.test(path)||(isMbPath&&/\b(?:S\d{1,2}|Season\s*\d+|Ep(?:isode)?s?\s*\d+)\b/i.test(title));
             if(isMbPath||/^\/movie\//i.test(path)||isSeriesPath){
               var mSid=isMbPath?(/(?:^|\/)title-([^/?#]+)/i.exec(path)||/^\/mb\/(\d+)(?:\/|$)/i.exec(path)):null;
               var preSe=isSeriesPath?1:0;
               var preEp=isSeriesPath?1:(isMbPath?0:1);
               var sUrl="/api/movie-api/stream?path="+encodeURIComponent(path)+(mSid&&mSid[1]?"&subjectId="+encodeURIComponent(mSid[1]):"")+"&title="+encodeURIComponent(title)+"&se="+preSe+"&ep="+preEp;
               var stAc=typeof AbortController!=="undefined"?new AbortController():null;
-              var stTimer=stAc?setTimeout(function(){stAc.abort();},14000):0;
+              var stTimer=stAc?setTimeout(function(){stAc.abort();},18000):0;
               window.__cvWatchStreamPreload={path:path,se:preSe,ep:preEp,promise:fetch(sUrl,{cache:"default",priority:"high",signal:stAc?stAc.signal:undefined}).then(function(r){clearTimeout(stTimer);return r.json().then(function(d){return{ok:r.ok,data:d};});}).catch(function(){clearTimeout(stTimer);return null;})};
             }
           }

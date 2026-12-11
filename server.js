@@ -43,6 +43,7 @@ import {
 } from "./moviebox-api.js";
 import {
   buildImdbEmbedBackupSources,
+  discoverLiveMirrorOrigin,
   findExactTitleMlbdBackup,
   getActiveMlbdReferer,
   getMlbdCatalog,
@@ -57,6 +58,7 @@ import {
   isMlbdDirectPlaybackAvailable,
   isMlbdPath,
   matchesMlbdCategoryItem,
+  mlbdFetchPage,
   resolveMlbdUnhealthyStreamBackup,
   resolveSafeMlbdToken,
   rewriteMlbdHlsPlaylist,
@@ -3465,6 +3467,7 @@ async function probeSingleSourceSpeed(probe) {
       }
       const result = {
         ok: prepared.isTimeout ? true : false,
+        timedOut: Boolean(prepared.isTimeout),
         status: prepared.status || (prepared.isTimeout ? 0 : 502),
         latencyMs: totalMs,
         totalMs,
@@ -3489,7 +3492,7 @@ async function probeSingleSourceSpeed(probe) {
   }
 
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 1500);
+  const timer = setTimeout(() => ac.abort(), 1800);
   const t0 = performance.now();
   const canTryDirectNoReferer = !probe.isPlaylist && !isKnownProtectedMediaHost(probe.targetUrl);
   try {
@@ -3614,6 +3617,7 @@ async function probeSingleSourceSpeed(probe) {
     const softRes = {
       // Do not mark a working CDN hard-dead just because a quick probe timed out
       ok: isTimeout ? true : false,
+      timedOut: Boolean(isTimeout),
       status: 0,
       latencyMs: isTimeout ? Math.max(1200, Math.min(2200, Number(hostHint?.latencyMs || 1800))) : 2400,
       totalMs: 2400,
@@ -3673,15 +3677,17 @@ async function probeAndRankStreamPayload(payload) {
         if (earlyTimer) clearTimeout(earlyTimer);
         resolve();
       };
-      const hardTimer = setTimeout(finish, 1650);
+      const hardTimer = setTimeout(finish, 2100);
       for (const [pk, p] of uniqueProbeKeys.entries()) {
         probeSingleSourceSpeed(p)
           .then(res => {
             if (res) {
               probeResults.set(pk, res);
-              if (res.ok && !hasHealthyHit) {
+              if (res.ok && !res.timedOut && !hasHealthyHit) {
                 hasHealthyHit = true;
-                earlyTimer = setTimeout(finish, 750);
+                if (uniqueProbeKeys.size > 1) {
+                  earlyTimer = setTimeout(finish, 1250);
+                }
               }
             }
           })
@@ -3724,8 +3730,9 @@ async function probeAndRankStreamPayload(payload) {
         }
       : null;
     const deliveredSrc = applyDirectSourceMetadata(src, probe?.targetUrl || src?.directUrl || "", directStats);
+    const verifiedOk = Boolean(stats && stats.ok && !stats.timedOut);
     const serverOk = stats ? Boolean(stats.ok) : true;
-    const latencyMs = stats ? stats.latencyMs : 500;
+    const latencyMs = stats ? stats.latencyMs : 1200;
     const bps = stats ? stats.bps : 0;
     const isHls = /\.m3u8(?:$|[?#])/i.test(String(deliveredSrc?.url || "")) || /hls/i.test(String(deliveredSrc?.format || ""));
     const probeBytes = Number(stats?.bytes || 0);
@@ -3742,6 +3749,7 @@ async function probeAndRankStreamPayload(payload) {
       (probeBytes >= 32768 && bps < 180000) ||
       (probeTransferMs >= 650 && bps < 60000)
     );
+    const verifiedBonus = verifiedOk && !severelyThrottledMp4 ? 25000 : 0;
     const fastBonus = serverOk ? Math.max(0, 2000 - latencyMs) + Math.min(800, Math.round(bps / 15000)) : -100000;
     const directBonus = deliveredSrc?.directPlayback && serverOk && !severelyThrottledMp4 ? 250 : 0;
     const qualScore = qualityRank(deliveredSrc?.quality) || (isHls ? 720 : 480);
@@ -3758,7 +3766,7 @@ async function probeAndRankStreamPayload(payload) {
               ? 1240
               : qualScore;
     const speedTier = (!serverOk || severelyThrottledMp4) ? 0 : latencyMs <= 220 ? 4 : latencyMs <= 450 ? 3 : latencyMs <= 900 ? 2 : 1;
-    const totalScore = speedTier * 10000 + fastBonus + directBonus + (serverOk ? autoQualScore * 2 : 0);
+    const totalScore = verifiedBonus + speedTier * 10000 + fastBonus + directBonus + (serverOk ? autoQualScore * 2 : 0);
     return {
       idx,
       totalScore,
@@ -3917,18 +3925,23 @@ app.all("/api/movie-api/*", async (req, res) => {
               backupFrom: backup.backupFrom
             });
           };
-          const backup = await resolveMlbdUnhealthyStreamBackup(backupArgs).catch(() => null);
+          const withBackupCap = (p, ms = 6000) =>
+            Promise.race([Promise.resolve(p).catch(() => null), new Promise(r => setTimeout(() => r(null), ms))]);
+          const backup = await withBackupCap(resolveMlbdUnhealthyStreamBackup(backupArgs), 6000);
           if (backup) {
             payload = await mergeAndRankBackup(payload, backup);
           }
           const hasHealthyAfterFirstBackup = (Array.isArray(payload?.sources) ? payload.sources : []).some(
             s => !s?.isTrailer && s?.serverOk !== false
           );
-          if (!hasHealthyAfterFirstBackup && (!backup || backup.backupFrom === "moviestreambd-alt")) {
-            const externalBackup = await resolveMlbdUnhealthyStreamBackup({
-              ...backupArgs,
-              skipMlbdAlt: true
-            }).catch(() => null);
+          if (!hasHealthyAfterFirstBackup && backup?.backupFrom === "moviestreambd-alt") {
+            const externalBackup = await withBackupCap(
+              resolveMlbdUnhealthyStreamBackup({
+                ...backupArgs,
+                skipMlbdAlt: true
+              }),
+              5000
+            );
             if (externalBackup) {
               payload = await mergeAndRankBackup(payload, externalBackup);
             }
@@ -7139,6 +7152,13 @@ const warmStartupCaches = () => {
     }
   }
   setImmediate(() => {
+    discoverLiveMirrorOrigin(3200, false)
+      .then(origins => {
+        if (Array.isArray(origins) && origins.length) {
+          return mlbdFetchPage("/", { ttlMs: 120000, timeoutMs: 3500, budgetMs: 4500 }).catch(() => {});
+        }
+      })
+      .catch(() => {});
     const homeWarmPromise = getMergedHomePayloadCached().catch(() => {});
     getSwrJsonCached(
       "api:sports",

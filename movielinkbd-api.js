@@ -1031,19 +1031,36 @@ function extractMirrorOriginsFromPortal(html) {
   return [...deOrigins, ...altOrigins];
 }
 
-async function discoverLiveMirrorOrigin(timeoutMs = 8000, forceRefresh = false) {
+let portalDiscoveryInFlight = null;
+
+export async function discoverLiveMirrorOrigin(timeoutMs = 3200, forceRefresh = false) {
   if (!forceRefresh) {
     const cached = getCached("portal:mirrors");
-    if (cached) return cached;
+    if (cached && cached.length) return cached;
   }
+  if (portalDiscoveryInFlight) {
+    return await portalDiscoveryInFlight;
+  }
+  portalDiscoveryInFlight = (async () => {
+    try {
+      const portal = await fetchMirrorOnce("https://movielinkbd.com", "/", {}, Math.max(2500, timeoutMs));
+      if (portal.res.ok && portal.text) {
+        const origins = extractMirrorOriginsFromPortal(portal.text);
+        if (origins.length) {
+          if (!hasConfirmedLiveMirror) {
+            activeResolvedOrigin = origins[0];
+          }
+          return setCached("portal:mirrors", origins, 180000);
+        }
+      }
+    } catch {}
+    return getCached("portal:mirrors") || [];
+  })();
   try {
-    const portal = await fetchMirrorOnce("https://movielinkbd.com", "/", {}, timeoutMs);
-    if (portal.res.ok && portal.text) {
-      const origins = extractMirrorOriginsFromPortal(portal.text);
-      if (origins.length) return setCached("portal:mirrors", origins, 180000);
-    }
-  } catch {}
-  return [];
+    return await portalDiscoveryInFlight;
+  } finally {
+    portalDiscoveryInFlight = null;
+  }
 }
 
 export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
@@ -1070,15 +1087,15 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let cachedOrigins = getCached("portal:mirrors") || [];
     let portalChecked = cachedOrigins.length > 0;
     if (!hasConfirmedLiveMirror && !cachedOrigins.length) {
-      const discoveredUpfront = await discoverLiveMirrorOrigin(1200, true).catch(() => []);
+      const discoveredUpfront = await discoverLiveMirrorOrigin(2800, false).catch(() => []);
       if (discoveredUpfront.length) {
         cachedOrigins = discoveredUpfront;
         portalChecked = true;
       }
     }
     const rawCandidates = [...new Set([
-      ...cachedOrigins,
       ...(hasConfirmedLiveMirror ? [activeResolvedOrigin] : []),
+      ...cachedOrigins,
       ...MLBD_MIRRORS.map(m => m.baseUrl)
     ])].filter(b => {
       try { return !isTrapMirrorHost(new URL(b).hostname); } catch { return false; }
@@ -1098,14 +1115,15 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let lastErr = null;
     let sawDeTemporary = false;
     let sawLiveMirrorHostResponse = false;
+    let redirectedToRootOnLiveMirror = false;
     let deForbiddenCount = 0;
     const baseTimeout = Number(options.timeoutMs) > 0
       ? Number(options.timeoutMs)
-      : (cleanPath === "/" ? 4500 : 5200);
-    const perMirrorTimeoutMs = hasConfirmedLiveMirror ? baseTimeout : Math.min(baseTimeout, 2400);
+      : (cleanPath === "/" ? 3800 : 4200);
+    const perMirrorTimeoutMs = hasConfirmedLiveMirror ? baseTimeout : Math.min(baseTimeout, 1800);
     const budgetMs = Number(options.budgetMs) > 0
       ? Number(options.budgetMs)
-      : (cleanPath === "/" ? 7000 : 9000);
+      : (cleanPath === "/" ? 5500 : 6200);
     const startedAt = Date.now();
 
     for (let i = 0; i < candidateBases.length; i++) {
@@ -1113,6 +1131,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
         const budgetErr = lastErr || new Error(`Mirror sweep exceeded ${budgetMs}ms budget for ${cleanPath}`);
         budgetErr.isTemporary = true;
         budgetErr.budgetExceeded = true;
+        budgetErr.sawLiveMirrorHost = sawLiveMirrorHostResponse;
         lastErr = budgetErr;
         break;
       }
@@ -1124,7 +1143,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       if (/^https?:\/\/(?:www\.)?movielinkbd\.com$/i.test(base)) {
         if (!portalChecked) {
           portalChecked = true;
-          const discovered = await discoverLiveMirrorOrigin(4500, true);
+          const discovered = await discoverLiveMirrorOrigin(3200, true);
           for (const d of discovered) {
             if (!tried.has(d) && !failedFinalOrigins.has(d) && !candidateBases.includes(d)) {
               candidateBases.splice(i + 1, 0, d);
@@ -1139,8 +1158,9 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       for (const reqVariant of pathVariants) {
         try {
           const extra = options.headers || {};
+          const remainingBudget = budgetMs > 0 ? budgetMs - (Date.now() - startedAt) : perMirrorTimeoutMs;
           const attemptTimeoutMs = budgetMs > 0
-            ? Math.max(3500, Math.min(perMirrorTimeoutMs, budgetMs - (Date.now() - startedAt) + 1500))
+            ? Math.max(800, Math.min(perMirrorTimeoutMs, remainingBudget))
             : perMirrorTimeoutMs;
           const out = await fetchMirrorOnce(base, reqVariant, extra, attemptTimeoutMs);
           if (out.blockedRedirect) {
@@ -1151,7 +1171,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
           const isCfChallenge = isCloudflareBlockedResponse(out.res.status, out.res.headers, out.text);
           if (isCfChallenge || out.res.status === 403 || out.res.status === 401) {
             if (/\.movielinkbd\.de$/i.test(new URL(base).hostname)) deForbiddenCount++;
-            markMirrorDead(base, isKnownLiveBase ? 15000 : 120000);
+            markMirrorDead(base, isKnownLiveBase ? 15000 : 180000);
             if (out.finalOrigin && out.finalOrigin !== base) {
               failedFinalOrigins.add(out.finalOrigin);
               tried.add(out.finalOrigin);
@@ -1193,6 +1213,8 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
             }
             sawLiveMirrorHostResponse = true;
             deadMirrorCooldownUntil.delete(base);
+            activeResolvedOrigin = out.finalOrigin || base;
+            hasConfirmedLiveMirror = true;
             if (cleanPath !== "/") {
               let finalPathNorm = "/";
               try {
@@ -1202,6 +1224,12 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
               }
               if (finalPathNorm === "/") {
                 lastErr = new Error(`Route ${cleanPath} redirected back to homepage / on ${base}`);
+                lastErr.sawLiveMirrorHost = true;
+                lastErr.redirectedToRoot = true;
+                if (isKnownLiveBase) {
+                  redirectedToRootOnLiveMirror = true;
+                  break;
+                }
                 continue;
               }
               const reqNorm = cleanPath.toLowerCase().replace(/\/page\/\d+\/?$/i, "").replace(/\/+$/, "") || "/";
@@ -1245,10 +1273,10 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
             err?.name === "TimeoutError" ||
             err?.name === "AbortError" ||
             /timeout|aborted/i.test(String(err?.message || ""));
-          if (isKnownLiveBase && isTimeoutErr && !liveRetriedOnce && (!budgetMs || Date.now() - startedAt < budgetMs - 2500)) {
+          if (isKnownLiveBase && isTimeoutErr && !liveRetriedOnce && (!budgetMs || Date.now() - startedAt < budgetMs - 1800)) {
             liveRetriedOnce = true;
             try {
-              const retryOut = await fetchMirrorOnce(base, reqVariant, options.headers || {}, Math.min(6000, Math.max(3500, budgetMs - (Date.now() - startedAt))));
+              const retryOut = await fetchMirrorOnce(base, reqVariant, options.headers || {}, Math.min(3500, Math.max(1500, budgetMs - (Date.now() - startedAt))));
               if (retryOut?.res?.ok && retryOut.text && retryOut.text.length > 400 && !isPortalLandingHtml(retryOut.text)) {
                 sawLiveMirrorHostResponse = true;
                 activeResolvedOrigin = retryOut.finalOrigin || base;
@@ -1265,14 +1293,14 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
               }
             } catch {}
           }
-          if (!isKnownLiveBase && !isTimeoutErr) {
-            markMirrorDead(base, 120000);
+          if (!isKnownLiveBase) {
+            markMirrorDead(base, isTimeoutErr ? 180000 : 120000);
           }
           if (/\.movielinkbd\.de$/i.test(new URL(base).hostname)) sawDeTemporary = true;
           if (err?.redirectedOrigin) {
             failedFinalOrigins.add(err.redirectedOrigin);
             tried.add(err.redirectedOrigin);
-            if (!isKnownLiveBase) markMirrorDead(err.redirectedOrigin, 120000);
+            if (!isKnownLiveBase) markMirrorDead(err.redirectedOrigin, 180000);
             try {
               if (/\.movielinkbd\.de$/i.test(new URL(err.redirectedOrigin).hostname)) sawDeTemporary = true;
             } catch {}
@@ -1282,9 +1310,12 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
         }
       }
 
+      if (redirectedToRootOnLiveMirror) {
+        break;
+      }
       if (!portalChecked) {
         portalChecked = true;
-        const discovered = await discoverLiveMirrorOrigin(3500, true);
+        const discovered = await discoverLiveMirrorOrigin(3200, true);
         for (const d of discovered) {
           deadMirrorCooldownUntil.delete(d);
           if (!tried.has(d) && !failedFinalOrigins.has(d) && !candidateBases.includes(d)) {
@@ -4013,15 +4044,15 @@ async function fetchPlayerFrameData(frameSrc, page) {
     ...discoveredOrigins,
     ...MLBD_MIRRORS.filter(m => /\.movielinkbd\.(?:de|one|tv|shop)$/i.test(m.baseUrl)).map(m => m.baseUrl)
   ])].filter(Boolean);
-  const candidateOrigins = rawPool.filter(o => o === page.origin || discoveredOrigins.includes(o) || !isMirrorInCooldown(o)).slice(0, 5);
-  const deadline = Date.now() + 13000;
+  const candidateOrigins = rawPool.filter(o => o === page.origin || discoveredOrigins.includes(o) || !isMirrorInCooldown(o)).slice(0, 4);
+  const deadline = Date.now() + 6500;
   let checkedPortal = discoveredOrigins.length > 0;
   let retriedPageOrigin = false;
 
   for (let i = 0; i < candidateOrigins.length; i++) {
     const origin = candidateOrigins[i];
     const remaining = deadline - Date.now();
-    if (remaining < 1800) break;
+    if (remaining < 1000) break;
     try {
       const pHeaders = {
         Referer: origin === page.origin ? page.finalUrl : `${origin}/`,
@@ -4033,7 +4064,7 @@ async function fetchPlayerFrameData(frameSrc, page) {
         "Sec-Fetch-Mode": "navigate",
         "Sec-Fetch-Site": "same-origin"
       };
-      const pPage = await fetchMirrorOnce(origin, pUrl.pathname + pUrl.search, pHeaders, Math.min(6000, remaining));
+      const pPage = await fetchMirrorOnce(origin, pUrl.pathname + pUrl.search, pHeaders, Math.min(3200, remaining));
       if (pPage.res.ok && pPage.text) {
         const fetchedPd2 = extractBalancedJson(pPage.text, /window\.__PD2\s*=\s*/i);
         const fetchedInline = extractBalancedJson(pPage.text, /(?:var|let|const|window\.)\s*mlbdInlinePlayerData\s*=\s*/i);
@@ -4075,9 +4106,9 @@ async function resolveLiveMlbdPathBySearch(hintTitle = "", cleanPath = "", yearH
 
     const searchPage = await mlbdFetchPage(`/search/?q=${encodeURIComponent(baseQuery)}`, {
       ttlMs: 60000,
-      bypassCache: true,
-      timeoutMs: 9500,
-      budgetMs: 12000
+      bypassCache: false,
+      timeoutMs: 3200,
+      budgetMs: 4200
     }).catch(() => null);
     if (!searchPage?.html) return "";
     const cards = extractCardsFromHtml(searchPage.html, searchPage.origin);
@@ -4152,7 +4183,7 @@ async function getMlbdDetailsUncached(rawPath, cleanPath, cacheKey, hintTitle = 
   } catch (err) {
     pageFetchErr = err;
     const regItemPre = mlbdItemRegistry.get(String(rawPath || "").trim()) || mlbdItemRegistry.get(cleanPath) || mlbdArchiveByPath.get(cleanPath);
-    if (!extraOpts?._noLiveSearch && !mlbdDirectMirrorsBlocked && !pageFetchErr?.budgetExceeded) {
+    if (!extraOpts?._noLiveSearch && !mlbdDirectMirrorsBlocked && (!pageFetchErr?.budgetExceeded || pageFetchErr?.sawLiveMirrorHost || pageFetchErr?.redirectedToRoot)) {
       const yrGuess = String(regItemPre?.year || String(hintTitle || "").match(/\((19\d\d|20\d\d)\)/)?.[1] || "");
       const recoveredPath = await resolveLiveMlbdPathBySearch(hintTitle || regItemPre?.title || "", cleanPath, yrGuess);
       if (recoveredPath && recoveredPath !== cleanPath) {
@@ -4676,9 +4707,10 @@ function attachFastRelatedSeasons(detailObj, rawPath = "", hintTitle = "") {
   return out;
 }
 
-export async function findExactTitleMlbdBackup(rawTitle = "", wantMovie = true) {
+export async function findExactTitleMlbdBackup(rawTitle = "", wantMovie = true, excludePath = "") {
   try {
     await ensureMlbdArchiveLoaded();
+    const cleanExclude = excludePath ? normalizeUpstreamPath(excludePath) : "";
     const cleanStrictBase = s =>
       extractBaseSeriesTitle(String(s || "").replace(/\(\s*(?:19|20)\d{2}\s*\)[\s\S]*$/, ""))
         .replace(/\b(?:HQ|Dubbed|Subbed|Dub|Sub|Uncut|Extended|Malayalam|Tamil|Telugu|Kannada|English|Korean|Japanese|Chinese|Spanish|French|Punjabi|Marathi|WebRip|BluRay|HDRip|1080p|720p|480p|CAMRip|PREHD|HDCAM|ESub|MSub|HEVC|x264|x265|IMAX|Remastered|Director'?s?\s*Cut)\b/gi, " ")
@@ -4698,15 +4730,15 @@ export async function findExactTitleMlbdBackup(rawTitle = "", wantMovie = true) 
     };
 
     const matches = mlbdArchiveRecords
-      .filter(it => it?.path && norm(it.title) === wantNorm)
+      .filter(it => it?.path && (!cleanExclude || normalizeUpstreamPath(it.path) !== cleanExclude) && norm(it.title) === wantNorm)
       .sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
 
     let matchedPath = matches[0]?.path || "";
     if (!matchedPath && !mlbdDirectMirrorsBlocked) {
-      const searchPage = await mlbdFetchPage(`/search/?q=${encodeURIComponent(baseTitle)}`, { ttlMs: 60000, timeoutMs: 8500, budgetMs: 10000 }).catch(() => null);
+      const searchPage = await mlbdFetchPage(`/search/?q=${encodeURIComponent(baseTitle)}`, { ttlMs: 60000, timeoutMs: 3200, budgetMs: 4200 }).catch(() => null);
       if (searchPage?.html) {
         const cards = extractCardsFromHtml(searchPage.html, searchPage.origin)
-          .filter(it => norm(it.title) === wantNorm)
+          .filter(it => (!cleanExclude || normalizeUpstreamPath(it.path) !== cleanExclude) && norm(it.title) === wantNorm)
           .sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
         matchedPath = cards[0]?.path || "";
       }
@@ -4927,12 +4959,12 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
   let subtitles = Array.isArray(chosen?.subtitles) ? chosen.subtitles : [];
   let audioTracks = Array.isArray(chosen?.audioTracks) ? chosen.audioTracks : [];
 
-  // Retry once bypassing cache whenever initial details returned no sources (covers both stale cache & transient mirror hiccups)
-  if (!sources.length && !detail?.isUpcoming && (hadCachedDetail || !mlbdDirectMirrorsBlocked)) {
+  // Retry once bypassing cache ONLY when initial result came from stale cache
+  if (!sources.length && !detail?.isUpcoming && hadCachedDetail) {
     try {
       const fresh = await Promise.race([
         getMlbdDetails(path, title || detail?.title || "", { dubLock, bypassCache: true }),
-        new Promise(r => setTimeout(() => r(null), 8500))
+        new Promise(r => setTimeout(() => r(null), 5500))
       ]);
       if (fresh?.detail) {
         if (fresh.detail.source === "movielinkbd-bridge" && fresh.detail.subjectId) {
@@ -4963,7 +4995,7 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
 
   if (!sources.length && (title || detail?.title)) {
     try {
-      const backupDet = await findExactTitleMlbdBackup(title || detail?.title, !detail?.isSeries);
+      const backupDet = await findExactTitleMlbdBackup(title || detail?.title, !detail?.isSeries, cleanReqPath);
       if (backupDet) {
         const bChosen = pickChosen(backupDet);
         if (Array.isArray(bChosen?.sources) && bChosen.sources.length) {
@@ -5161,7 +5193,7 @@ export async function resolveMlbdUnhealthyStreamBackup({
 
   if (!skipMlbdAlt) {
     try {
-      const backupDet = await findExactTitleMlbdBackup(reqTitle, !seriesFlag);
+      const backupDet = await findExactTitleMlbdBackup(reqTitle, !seriesFlag, cleanReqPath);
       const bRange = backupDet ? parseEpisodeRangeFromTitle(backupDet.title || "") : null;
       const yearNum = Number.parseInt(String(reqYear || "").match(/\b(19|20)\d{2}\b/)?.[0] || "0", 10) || 0;
       const bYearNum = Number.parseInt(String(backupDet?.year || "").match(/\b(19|20)\d{2}\b/)?.[0] || "0", 10) || 0;
