@@ -465,11 +465,10 @@
     try {
       const u = new URL(s, location.origin);
       if (!/^https?:$/i.test(u.protocol)) return "";
-      if (u.hostname === "okay-891h.onrender.com" && u.pathname === "/api/mb-stream.mp4") {
+      if (u.pathname === "/api/mb-stream.mp4") {
         const t = u.searchParams.get("t") || "";
         return t ? `/api/cinepulse-media?t=${encodeURIComponent(t)}` : "";
       }
-      if (u.hostname === "okay-891h.onrender.com") return "";
       for (const k of ["api_key", "apikey", "x-api-key", "x_api_key"]) {
         u.searchParams.delete(k);
       }
@@ -1385,9 +1384,7 @@
         try {
           const u = new URL(s, location.origin);
           if (!/^https?:$/i.test(u.protocol)) return "";
-          const isCpStream =
-            (u.hostname === "okay-891h.onrender.com" && u.pathname === "/api/mb-stream.mp4") ||
-            u.pathname === "/api/mb-stream.mp4";
+          const isCpStream = u.pathname === "/api/mb-stream.mp4";
           for (const k of ["api_key", "apikey", "x-api-key", "x_api_key", "key", "auth", "authorization"]) {
             u.searchParams.delete(k);
           }
@@ -1401,7 +1398,7 @@
         }
       };
       const isUnsafeWatchDirectUrl = raw =>
-        /(?:okay-891h\.onrender\.com|hakunaymatata\.com|movielinkbd\.[a-z]+)|\/api\/mb-stream\.mp4|[?&](?:api_key|apikey|x-api-key)=/i.test(String(raw || ""));
+        /(?:hakunaymatata\.com|movielinkbd\.[a-z]+)|\/api\/mb-stream\.mp4|[?&](?:api_key|apikey|x-api-key)=/i.test(String(raw || ""));
       let sources = [...new Map(sourceObjects.map(s => {
         const url = sanitizeMediaSourceUrl(s.url || s.playUrl || s.play_url || s.src || s.file || s.videoUrl || s.video_url || s.streamUrl || s.stream_url || s.downloadUrl || s.download_url || s.m3u8 || s.mp4 || s.proxyUrl || s.proxy_url);
         const safeProxy = sanitizeMediaSourceUrl(s.proxyUrl || s.proxy_url || "");

@@ -11,7 +11,8 @@ import {
   parseClientRangeHeader
 } from "../../lib/media-delivery.js";
 
-const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
+import { getCinePulseUpstream } from "../../lib/cinepulse-normalize.js";
+
 const MAX_STREAM_CHUNK = 4 * 1024 * 1024;
 
 function buildBoundedRangeHeader(rawRange) {
@@ -227,15 +228,16 @@ export async function onRequest({ request, env }) {
   }
 
   const apiKey = env?.CINEPULSE_API_KEY;
+  const cpUpstream = getCinePulseUpstream(env);
   const token = incoming.searchParams.get("t") || "";
-  if (!apiKey || !/^cp1[A-Za-z0-9._~-]{8,2048}$/.test(token)) {
+  if (!apiKey || !cpUpstream || !/^cp1[A-Za-z0-9._~-]{8,2048}$/.test(token)) {
     return new Response("Invalid or missing media token", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
   }
 
   try {
     return await proxyMediaStream(
       request,
-      `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(token)}`,
+      `${cpUpstream}/api/mb-stream.mp4?t=${encodeURIComponent(token)}`,
       { "x-api-key": apiKey },
       forceDownload,
       customFilename

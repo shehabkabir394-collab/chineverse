@@ -94,8 +94,8 @@ import {
   verifyPlatformItemsBatch
 } from "./lib/platform-rules.js";
 import {
-  CINEPULSE_UPSTREAM,
   fetchCinePulseApi,
+  getCinePulseUpstream,
   isCinePulseConfigured,
   loadDotEnvIfPresent,
   normalizeCinePulsePayload,
@@ -180,7 +180,7 @@ const liveFeatures = createLiveFeaturesService({
   getActiveMlbdReferer,
   movieboxPlayerReferer: MOVIEBOX_PLAYER_REFERER,
   movieboxUa: MOVIEBOX_UA,
-  cinepulseUpstream: CINEPULSE_UPSTREAM,
+  cinepulseUpstream: () => getCinePulseUpstream(),
   getCinepulseApiKey: () => process.env.CINEPULSE_API_KEY,
   openUpstreamResponse: (...args) => openMediaUpstreamForHls(...args)
 });
@@ -1875,9 +1875,10 @@ app.all("/api/cinepulse-media", async (req, res) => {
   }
 
   const apiKey = process.env.CINEPULSE_API_KEY;
+  const cpUpstream = getCinePulseUpstream();
   const rawToken = Array.isArray(req.query.t) ? req.query.t[0] : req.query.t;
   const token = String(rawToken || "").trim();
-  if (!apiKey || !/^cp1[A-Za-z0-9._~-]{8,2048}$/.test(token)) {
+  if (!apiKey || !cpUpstream || !/^cp1[A-Za-z0-9._~-]{8,2048}$/.test(token)) {
     if (canFallbackToCf && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(token)) {
       if (await relayStreamToExpress(req, res, req.originalUrl, { timeoutMs: forceDownload ? 0 : 30000, onlySuccess: true })) return;
     }
@@ -1887,7 +1888,7 @@ app.all("/api/cinepulse-media", async (req, res) => {
     return await proxyMediaStream(
       req,
       res,
-      `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(token)}`,
+      `${cpUpstream}/api/mb-stream.mp4?t=${encodeURIComponent(token)}`,
       { "x-api-key": apiKey },
       forceDownload,
       customFilename,
@@ -2092,7 +2093,7 @@ app.get("/api/cinepulse-health", async (_req, res) => {
     return res.status(200).json({
       ok: Boolean(statusCheck?.ok && homeCheck?.ok && hasData),
       configured: true,
-      upstream: CINEPULSE_UPSTREAM,
+      upstream: getCinePulseUpstream() || null,
       status: {
         ok: Boolean(statusCheck?.ok),
         httpStatus: Number(statusCheck?.status || 0),
@@ -3090,9 +3091,10 @@ app.all("/api/movie-api/download-file", async (req, res) => {
       const parsed = new URL(candidate.proxyUrl || candidate.url, baseUrl);
       const cpToken = parsed.pathname === "/api/cinepulse-media" ? (parsed.searchParams.get("t") || "") : "";
       if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken)) {
-        if (!process.env.CINEPULSE_API_KEY) return null;
+        const cpUpstream = getCinePulseUpstream();
+        if (!process.env.CINEPULSE_API_KEY || !cpUpstream) return null;
         return {
-          targetUrl: `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`,
+          targetUrl: `${cpUpstream}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`,
           extraHeaders: { "x-api-key": process.env.CINEPULSE_API_KEY }
         };
       }
@@ -3343,8 +3345,9 @@ function resolveProbeTargetForSource(src) {
         };
       }
       const cpToken = parsed.searchParams.get("t") || "";
-      if (cpToken && process.env.CINEPULSE_API_KEY) {
-        const targetUrl = `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`;
+      const cpUpstream = getCinePulseUpstream();
+      if (cpToken && cpUpstream && process.env.CINEPULSE_API_KEY) {
+        const targetUrl = `${cpUpstream}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`;
         return {
           targetUrl,
           hostKey: new URL(targetUrl).hostname,

@@ -74,7 +74,7 @@
   }
 
   const UNSAFE_DIRECT_MEDIA_RE =
-    /(?:^|\.)(?:okay-891h\.onrender\.com|hakunaymatata\.com|movielinkbd\.[a-z]+)$|\/api\/mb-stream\.mp4(?:$|[?#])|\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|[?&](?:api_key|apikey|x-api-key|x_api_key)=/i;
+    /(?:^|\.)(?:hakunaymatata\.com|movielinkbd\.[a-z]+)$|\/api\/mb-stream\.mp4(?:$|[?#])|\.m3u8(?:$|[?#])|\.mpd(?:$|[?#])|[?&](?:api_key|apikey|x-api-key|x_api_key)=/i;
 
   function isUnsafeDirectMediaHost(raw) {
     const s = String(raw || "").trim();
@@ -98,9 +98,7 @@
     try {
       const u = new URL(s, location.origin);
       if (!/^https?:$/i.test(u.protocol)) return "";
-      const isCpStream =
-        (u.hostname === "okay-891h.onrender.com" && u.pathname === "/api/mb-stream.mp4") ||
-        u.pathname === "/api/mb-stream.mp4";
+      const isCpStream = u.pathname === "/api/mb-stream.mp4";
       for (const k of ["api_key", "apikey", "x-api-key", "x_api_key", "key", "auth", "authorization"]) {
         u.searchParams.delete(k);
       }
@@ -286,7 +284,7 @@
         ? `/api/movie-api/download-file?path=${encodeURIComponent(activePath || detail?.path || path)}&title=${encodeURIComponent(detail?.title || requestedTitle || "")}&se=${encodeURIComponent(String(coords.se))}&ep=${encodeURIComponent(String(coords.ep))}&quality=${encodeURIComponent(String(qInfo.num || ""))}&filename=${encodeURIComponent(fnameHint || "MovieStreamBD-Video.mp4")}${sizeParam}${tokenParams}`
         : "";
 
-      // Never allow unsafe/protected direct hosts (e.g. okay-891h.onrender.com, hakunaymatata, api_key links) directly in client URLs
+      // Never allow unsafe/protected direct hosts (e.g. hakunaymatata, movielinkbd, api_key links) directly in client URLs
       const directCandidate = rawDirect && !isUnsafeDirectMediaHost(rawDirect)
         ? rawDirect
         : (!isUnsafeDirectMediaHost(rawUrl) && /^https:\/\//i.test(rawUrl) ? rawUrl : "");

@@ -30,7 +30,7 @@ import {
   rankDownloadSources,
   selectDownloadCandidatesWithResumeLock
 } from "../../../lib/media-delivery.js";
-import { normalizeCinePulsePayload } from "../../../lib/cinepulse-normalize.js";
+import { getCinePulseUpstream, normalizeCinePulsePayload } from "../../../lib/cinepulse-normalize.js";
 import { sanitizeMovieStreamFilename } from "../../../lib/mlbd-gateway.js";
 import {
   CATALOG_PAGE_SIZE,
@@ -50,7 +50,6 @@ import {
   resolvePlatformSpec
 } from "../../../lib/platform-rules.js";
 
-const CINEPULSE_UPSTREAM = "https://okay-891h.onrender.com";
 const CINEPULSE_ROUTES = {
   home: "home",
   reels: "reels",
@@ -179,8 +178,8 @@ async function handleDownloadFile(request, incoming, env) {
       (Array.isArray(p?.sources) ? p.sources : Array.isArray(p?.stream?.sources) ? p.stream.sources : []).filter(isDirectMp4Source);
 
     const collected = [...extractSources(streamPayload)];
-    if (!collected.length && env?.CINEPULSE_API_KEY) {
-      const cpPayload = await tryCinePulseFallback("stream", query, env.CINEPULSE_API_KEY, "application/json").catch(() => null);
+    if (!collected.length && env?.CINEPULSE_API_KEY && getCinePulseUpstream(env)) {
+      const cpPayload = await tryCinePulseFallback("stream", query, env.CINEPULSE_API_KEY, "application/json", getCinePulseUpstream(env)).catch(() => null);
       if (cpPayload) {
         collected.push(...extractSources(cpPayload));
         if (!streamPayload) streamPayload = cpPayload;
@@ -235,8 +234,9 @@ async function handleDownloadFile(request, incoming, env) {
 
       let upstream = null;
       if (cpToken && /^cp1[A-Za-z0-9._~-]{8,2048}$/.test(cpToken)) {
-        if (!env?.CINEPULSE_API_KEY) continue;
-        targetUrl = `${CINEPULSE_UPSTREAM}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`;
+        const cpUpstream = getCinePulseUpstream(env);
+        if (!env?.CINEPULSE_API_KEY || !cpUpstream) continue;
+        targetUrl = `${cpUpstream}/api/mb-stream.mp4?t=${encodeURIComponent(cpToken)}`;
         reqHeaders.set("x-api-key", env.CINEPULSE_API_KEY);
         upstream = await fetchWithConnectTimeout(targetUrl, request.method, reqHeaders, 30000).catch(() => null);
         if (request.method === "GET" && resumeOffset > 0 && upstream?.status === 200 && ifRange) {
@@ -366,8 +366,10 @@ async function handleDownloadFile(request, incoming, env) {
 
 let cpCircuitOpenUntil = 0;
 
-async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader, upstreamBase = CINEPULSE_UPSTREAM) {
+async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader, upstreamBase = "") {
   if (!apiKey) return null;
+  const base = String(upstreamBase || "").trim();
+  if (!base) return null;
   if (Date.now() < cpCircuitOpenUntil) return null;
   let route = CINEPULSE_ROUTES[legacy];
   const cpQuery = new URLSearchParams(query);
@@ -392,7 +394,6 @@ async function tryCinePulseFallback(legacy, query, apiKey, acceptHeader, upstrea
   }
   if (!cpQuery.has("lang") && legacy === "home") cpQuery.set("lang", "en");
 
-  const base = String(upstreamBase || CINEPULSE_UPSTREAM).trim() || CINEPULSE_UPSTREAM;
   const target = new URL("/api/v1/" + route, base);
   target.search = cpQuery.toString();
   const timeoutMs = (legacy === "sports" || legacy === "sports/matches" || legacy === "sports-leagues" || legacy === "sports/leagues")
@@ -550,8 +551,8 @@ export async function onRequest(context) {
       const mbDetKey = `${incoming.origin}/_edge-cache/mb-details?path=${encodeURIComponent(reqPath)}&lang=${encodeURIComponent(query.get("lang") || "en")}`;
       return await withEdgeSwrCache(mbDetKey, { freshMs: 300000, staleMs: 1800000, waitUntil }, async () => {
         let payload = await withCap(handleMovieBoxRoute("details", query), 10000, null);
-        if ((!payload || payload.ok === false || !payload.detail || payload.detail?.hasResource === false) && env?.CINEPULSE_API_KEY) {
-          const cpDet = await tryCinePulseFallback("details", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+        if ((!payload || payload.ok === false || !payload.detail || payload.detail?.hasResource === false) && env?.CINEPULSE_API_KEY && getCinePulseUpstream(env)) {
+          const cpDet = await tryCinePulseFallback("details", query, env.CINEPULSE_API_KEY, request.headers.get("accept"), getCinePulseUpstream(env)).catch(() => null);
           if (cpDet?.detail) payload = cpDet;
         }
         if (!payload) return json({ ok: false, error: "Details timed out" }, 504, "no-store");
@@ -895,8 +896,8 @@ export async function onRequest(context) {
       const mbItems = Array.isArray(mbVal?.items) ? mbVal.items : [];
 
       let cpItems = [];
-      if (!mlItems.length && !mbItems.length && env?.CINEPULSE_API_KEY) {
-        const cpPlat = await tryCinePulseFallback("platform", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+      if (!mlItems.length && !mbItems.length && env?.CINEPULSE_API_KEY && getCinePulseUpstream(env)) {
+        const cpPlat = await tryCinePulseFallback("platform", query, env.CINEPULSE_API_KEY, request.headers.get("accept"), getCinePulseUpstream(env)).catch(() => null);
         if (Array.isArray(cpPlat?.items)) cpItems = cpPlat.items;
       }
 
@@ -1081,8 +1082,8 @@ export async function onRequest(context) {
             }
           } catch {}
         }
-        if (env?.CINEPULSE_API_KEY) {
-          const cpCat = await tryCinePulseFallback("catalog", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+        if (env?.CINEPULSE_API_KEY && getCinePulseUpstream(env)) {
+          const cpCat = await tryCinePulseFallback("catalog", query, env.CINEPULSE_API_KEY, request.headers.get("accept"), getCinePulseUpstream(env)).catch(() => null);
           if (cpCat?.items?.length) {
             return json(cpCat, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
           }
@@ -1116,8 +1117,8 @@ export async function onRequest(context) {
           (Math.max(Number(mbPayload?.maxPage || 1), Number(mlbdRes.status === "fulfilled" ? mlbdRes.value?.maxPage || 1 : 1))) * CATALOG_PAGE_SIZE
         )
       });
-      if (!paged.items.length && env?.CINEPULSE_API_KEY) {
-        const cpCat = await tryCinePulseFallback("catalog", query, env.CINEPULSE_API_KEY, request.headers.get("accept")).catch(() => null);
+      if (!paged.items.length && env?.CINEPULSE_API_KEY && getCinePulseUpstream(env)) {
+        const cpCat = await tryCinePulseFallback("catalog", query, env.CINEPULSE_API_KEY, request.headers.get("accept"), getCinePulseUpstream(env)).catch(() => null);
         if (cpCat?.items?.length) {
           return json(cpCat, 200, "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
         }
@@ -1347,7 +1348,7 @@ export async function onRequest(context) {
     return json(payload, statusCode, cacheControl);
   } catch (error) {
     try {
-      const cpPayload = await tryCinePulseFallback(legacy, query, env?.CINEPULSE_API_KEY, request.headers.get("accept"));
+      const cpPayload = await tryCinePulseFallback(legacy, query, env?.CINEPULSE_API_KEY, request.headers.get("accept"), getCinePulseUpstream(env));
       if (cpPayload) {
         return json(cpPayload, 200, "no-store");
       }
