@@ -413,8 +413,25 @@ export function buildMovieBoxHeaders(extra = {}, opts = {}) {
   return headers;
 }
 
+const LONG_MEDIA_URL_MAX = 15000;
+const longMediaUrlRegistry = new Map();
+
 export function signMediaToken(url) {
-  const payload = toBase64Url(textEncoder.encode(String(url)));
+  const raw = String(url);
+  if (!IS_EDGE_WORKER && raw.length > 512) {
+    const hash = toBase64Url(sha256Bytes(textEncoder.encode(raw))).slice(0, 22);
+    const shortId = `r_${hash}`;
+    if (longMediaUrlRegistry.has(shortId)) longMediaUrlRegistry.delete(shortId);
+    longMediaUrlRegistry.set(shortId, raw);
+    while (longMediaUrlRegistry.size > LONG_MEDIA_URL_MAX) {
+      const oldest = longMediaUrlRegistry.keys().next().value;
+      if (!oldest) break;
+      longMediaUrlRegistry.delete(oldest);
+    }
+    const sig = hmacSha256Base64Url(getTokenSecret(), shortId);
+    return `${shortId}.${sig}`;
+  }
+  const payload = toBase64Url(textEncoder.encode(raw));
   const sig = hmacSha256Base64Url(getTokenSecret(), payload);
   return `${payload}.${sig}`;
 }
@@ -428,7 +445,10 @@ export function verifyMediaToken(token) {
   const expected = hmacSha256Base64Url(getTokenSecret(), payload);
   if (!timingSafeEqualStr(sig, expected)) return "";
   try {
-    const decoded = textDecoder.decode(fromBase64Url(payload));
+    const decoded = payload.startsWith("r_")
+      ? longMediaUrlRegistry.get(payload) || ""
+      : textDecoder.decode(fromBase64Url(payload));
+    if (!decoded) return "";
     const parsed = new URL(decoded);
     return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
   } catch {

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import dns from "node:dns";
 import fs from "node:fs";
+import http from "node:http";
 import express from "express";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -56,8 +57,10 @@ import {
   isMlbdDirectPlaybackAvailable,
   isMlbdPath,
   matchesMlbdCategoryItem,
+  resolveMlbdUnhealthyStreamBackup,
   resolveSafeMlbdToken,
   rewriteMlbdHlsPlaylist,
+  validateAndRewriteMlbdHlsPlaylist,
   validateExternalHttpUrl
 } from "./movielinkbd-api.js";
 import { buildPosterSvg, handleMockMovieApi } from "./mock-catalog.js";
@@ -1478,7 +1481,12 @@ async function proxyMediaStream(req, res, targetUrl, extraHeaders = {}, forceDow
   }
 
   const ct = upstreamCt.toLowerCase();
-  if (!ct || ct.includes("octet-stream") || (ct.startsWith("image/") && (/movielink/i.test(targetUrl) || isHlsSegment))) {
+  if (
+    !ct ||
+    ct.includes("octet-stream") ||
+    (isSubtitlePath && ct.includes("text/plain")) ||
+    (ct.startsWith("image/") && (/movielink/i.test(targetUrl) || isHlsSegment))
+  ) {
     res.setHeader(
       "content-type",
       isSubtitlePath
@@ -2705,9 +2713,234 @@ app.get("/api/go", async (req, res) => {
 });
 
 const mlbdHlsPlaylistCache = new Map();
+const mlbdHlsNegativeCache = new Map();
+const mlbdHlsInFlight = new Map();
 const MLBD_HLS_CACHE_FRESH_MS = 60000;
 const MLBD_HLS_CACHE_STALE_MS = 180000;
-const MLBD_HLS_CACHE_MAX_ENTRIES = 120;
+const MLBD_HLS_NEGATIVE_TTL_MS = 25000;
+const MLBD_HLS_CACHE_MAX_ENTRIES = 260;
+
+function setMlbdHlsCache(cacheKey, body) {
+  if (!cacheKey || !body) return;
+  if (mlbdHlsPlaylistCache.has(cacheKey)) mlbdHlsPlaylistCache.delete(cacheKey);
+  mlbdHlsPlaylistCache.set(cacheKey, { body, builtAt: Date.now() });
+  while (mlbdHlsPlaylistCache.size > MLBD_HLS_CACHE_MAX_ENTRIES) {
+    const oldestKey = mlbdHlsPlaylistCache.keys().next().value;
+    if (!oldestKey) break;
+    mlbdHlsPlaylistCache.delete(oldestKey);
+  }
+}
+
+function setMlbdHlsNegative(cacheKey, status = 502, error = "HLS playlist unavailable") {
+  if (!cacheKey) return;
+  if (mlbdHlsNegativeCache.has(cacheKey)) mlbdHlsNegativeCache.delete(cacheKey);
+  mlbdHlsNegativeCache.set(cacheKey, { status, error, at: Date.now() });
+  while (mlbdHlsNegativeCache.size > 150) {
+    const oldestKey = mlbdHlsNegativeCache.keys().next().value;
+    if (!oldestKey) break;
+    mlbdHlsNegativeCache.delete(oldestKey);
+  }
+}
+
+async function fetchRawUpstreamMlbdHlsText(targetUrl, { retries = 1, timeoutMs = 15000 } = {}) {
+  const hlsHeaders = {
+    ...CHROME_SEC_HEADERS,
+    "User-Agent": MOVIEBOX_UA,
+    Referer: getActiveMlbdReferer(),
+    Accept: "*/*"
+  };
+  let rawText = "";
+  let finalUrl = targetUrl;
+  let lastStatus = 0;
+  let sawTimeout = false;
+  let sawExplicitErrorBody = false;
+
+  if (getConfiguredMlbdProxyUrl() && isMlbdUpstreamUrl(targetUrl)) {
+    const curlRes = await curlHttpRequest(targetUrl, {
+      headers: hlsHeaders,
+      timeoutMs,
+      useMlbdProxy: true
+    });
+    if (curlRes?.ok && curlRes.text) {
+      return {
+        ok: true,
+        rawText: curlRes.text,
+        finalUrl: curlRes.finalUrl || targetUrl,
+        status: curlRes.status || 200
+      };
+    }
+    if (curlRes?.status) lastStatus = curlRes.status;
+  }
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(new DOMException("HLS fetch timeout", "TimeoutError")), timeoutMs);
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: "GET",
+        headers: hlsHeaders,
+        redirect: "follow",
+        signal: ac.signal
+      });
+      clearTimeout(timer);
+      lastStatus = upstream.status || 502;
+      if (upstream.ok) {
+        rawText = await upstream.text();
+        finalUrl = upstream.url || targetUrl;
+        if (rawText) {
+          if (/#EXT-X-ERROR:/i.test(rawText)) {
+            sawExplicitErrorBody = true;
+            lastStatus = 502;
+            break;
+          }
+          return { ok: true, rawText, finalUrl, status: lastStatus };
+        }
+      } else {
+        if (lastStatus === 404 || lastStatus === 410 || lastStatus === 422 || lastStatus === 502) {
+          try {
+            const errSample = await upstream.text();
+            if (/#EXT-X-ERROR:/i.test(errSample) || lastStatus === 404 || lastStatus === 410 || lastStatus === 422) {
+              sawExplicitErrorBody = true;
+              break;
+            }
+          } catch {}
+        } else {
+          try { await upstream.body?.cancel(); } catch {}
+        }
+      }
+      if (attempt < retries && (lastStatus >= 500 || lastStatus === 429)) {
+        await new Promise(r => setTimeout(r, 280 * (attempt + 1)));
+        continue;
+      }
+      break;
+    } catch (err) {
+      clearTimeout(timer);
+      if (err?.name === "AbortError" || err?.name === "TimeoutError") {
+        sawTimeout = true;
+      }
+      if (attempt < retries) {
+        await new Promise(r => setTimeout(r, 250 * (attempt + 1)));
+        continue;
+      }
+    }
+  }
+
+  if (!rawText && !sawExplicitErrorBody && !sawTimeout) {
+    try {
+      const curlRes = await curlHttpRequest(targetUrl, {
+        headers: hlsHeaders,
+        timeoutMs,
+        useMlbdProxy: Boolean(getConfiguredMlbdProxyUrl())
+      });
+      if (curlRes?.ok && curlRes.text) {
+        if (!/#EXT-X-ERROR:/i.test(curlRes.text)) {
+          return {
+            ok: true,
+            rawText: curlRes.text,
+            finalUrl: curlRes.finalUrl || targetUrl,
+            status: curlRes.status || 200
+          };
+        }
+        sawExplicitErrorBody = true;
+        lastStatus = 502;
+      } else if (curlRes?.status) {
+        lastStatus = curlRes.status;
+      }
+    } catch {}
+  }
+
+  return {
+    ok: false,
+    rawText: "",
+    finalUrl,
+    status: lastStatus || 502,
+    isTimeout: sawTimeout && !sawExplicitErrorBody && (lastStatus === 0 || lastStatus >= 500),
+    isHardError: Boolean(sawExplicitErrorBody || (lastStatus >= 400 && lastStatus < 500))
+  };
+}
+
+async function fetchPreparedMlbdHlsPlaylist(targetUrl, { timeoutMs = 15000, subTimeoutMs = 3600, maxRetries = 1 } = {}) {
+  if (!targetUrl) return { ok: false, status: 400, isHardError: true, error: "Missing target URL" };
+  const now = Date.now();
+  const cached = mlbdHlsPlaylistCache.get(targetUrl);
+  if (cached && now - cached.builtAt < MLBD_HLS_CACHE_FRESH_MS) {
+    mlbdHlsPlaylistCache.delete(targetUrl);
+    mlbdHlsPlaylistCache.set(targetUrl, cached);
+    return { ok: true, status: 200, body: cached.body, fromCache: true };
+  }
+  const neg = mlbdHlsNegativeCache.get(targetUrl);
+  if (neg && now - neg.at < MLBD_HLS_NEGATIVE_TTL_MS) {
+    return { ok: false, status: neg.status, isHardError: true, error: neg.error };
+  }
+  if (mlbdHlsInFlight.has(targetUrl)) {
+    return mlbdHlsInFlight.get(targetUrl);
+  }
+
+  const run = (async () => {
+    const raw = await fetchRawUpstreamMlbdHlsText(targetUrl, { retries: maxRetries, timeoutMs });
+    if (!raw.ok || !raw.rawText) {
+      if (raw.isHardError) {
+        setMlbdHlsNegative(targetUrl, raw.status || 502, "HLS playlist unavailable");
+      }
+      return {
+        ok: false,
+        status: raw.status || 502,
+        isTimeout: Boolean(raw.isTimeout),
+        isHardError: Boolean(raw.isHardError),
+        error: "HLS playlist unavailable"
+      };
+    }
+
+    let subHardFailures = 0;
+    let subTimeouts = 0;
+    const validated = await validateAndRewriteMlbdHlsPlaylist(
+      raw.rawText,
+      raw.finalUrl || targetUrl,
+      async subUrl => {
+        const subCached = mlbdHlsPlaylistCache.get(subUrl);
+        if (subCached && Date.now() - subCached.builtAt < MLBD_HLS_CACHE_FRESH_MS) {
+          return { ok: true, rawText: subCached.body, finalUrl: subUrl, alreadyRewritten: true };
+        }
+        const subRes = await fetchRawUpstreamMlbdHlsText(subUrl, { retries: 1, timeoutMs: subTimeoutMs });
+        if (!subRes.ok) {
+          if (subRes.isHardError) subHardFailures += 1;
+          else if (subRes.isTimeout) subTimeouts += 1;
+        }
+        return subRes;
+      }
+    );
+
+    if (!validated.ok || !validated.body) {
+      const onlyTimedOut = subHardFailures === 0 && subTimeouts > 0;
+      if (!onlyTimedOut) {
+        setMlbdHlsNegative(targetUrl, 502, validated.error || "HLS playlist unavailable");
+      }
+      return {
+        ok: false,
+        status: 502,
+        isTimeout: onlyTimedOut,
+        isHardError: !onlyTimedOut,
+        error: validated.error || "HLS playlist unavailable"
+      };
+    }
+
+    if (Array.isArray(validated.cachedSubPlaylists)) {
+      for (const item of validated.cachedSubPlaylists) {
+        if (item?.cacheKey && item?.body) {
+          setMlbdHlsCache(item.cacheKey, item.body);
+        }
+      }
+    }
+    mlbdHlsNegativeCache.delete(targetUrl);
+    setMlbdHlsCache(targetUrl, validated.body);
+    return { ok: true, status: 200, body: validated.body, isMaster: validated.isMaster };
+  })().finally(() => {
+    mlbdHlsInFlight.delete(targetUrl);
+  });
+
+  mlbdHlsInFlight.set(targetUrl, run);
+  return run;
+}
 
 app.get("/api/mlbd-hls.m3u8", async (req, res) => {
   const token = String(req.query.t || "").trim();
@@ -2736,13 +2969,7 @@ app.get("/api/mlbd-hls.m3u8", async (req, res) => {
     if (!relayed?.ok || !relayed.response?.ok) return false;
     const text = await relayed.response.text();
     if (!text || !text.trimStart().startsWith("#EXTM3U")) return false;
-    if (mlbdHlsPlaylistCache.has(cacheKey)) mlbdHlsPlaylistCache.delete(cacheKey);
-    mlbdHlsPlaylistCache.set(cacheKey, { body: text, builtAt: Date.now() });
-    while (mlbdHlsPlaylistCache.size > MLBD_HLS_CACHE_MAX_ENTRIES) {
-      const oldestKey = mlbdHlsPlaylistCache.keys().next().value;
-      if (!oldestKey) break;
-      mlbdHlsPlaylistCache.delete(oldestKey);
-    }
+    setMlbdHlsCache(cacheKey, text);
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
     res.setHeader("Cache-Control", "public, max-age=180, s-maxage=600, stale-while-revalidate=300");
@@ -2760,84 +2987,27 @@ app.get("/api/mlbd-hls.m3u8", async (req, res) => {
   }
 
   try {
-    const hlsHeaders = {
-      ...CHROME_SEC_HEADERS,
-      "User-Agent": MOVIEBOX_UA,
-      Referer: getActiveMlbdReferer(),
-      Accept: "*/*"
-    };
-    let rawText = "";
-    let finalUrl = targetUrl;
-    let lastStatus = 502;
-    if (getConfiguredMlbdProxyUrl() && isMlbdUpstreamUrl(targetUrl)) {
-      const curlRes = await curlHttpRequest(targetUrl, {
-        headers: hlsHeaders,
-        timeoutMs: 20000,
-        useMlbdProxy: true
-      });
-      if (curlRes?.ok && curlRes.text) {
-        rawText = curlRes.text;
-        finalUrl = curlRes.finalUrl || targetUrl;
-      } else if (curlRes?.status) {
-        lastStatus = curlRes.status;
-      }
-    }
-    if (!rawText) {
-      try {
-        const upstream = await fetchMediaWithRetry(
-          targetUrl,
-          "GET",
-          hlsHeaders,
-          null,
-          2,
-          20000
-        );
-        lastStatus = upstream.status || 502;
-        if (upstream.ok) {
-          rawText = await upstream.text();
-          finalUrl = upstream.url || targetUrl;
-        } else {
-          try { await upstream.body?.cancel(); } catch {}
-        }
-      } catch {}
-    }
-    if (!rawText) {
-      const curlRes = await curlHttpRequest(targetUrl, {
-        headers: hlsHeaders,
-        timeoutMs: 20000,
-        useMlbdProxy: Boolean(getConfiguredMlbdProxyUrl())
-      });
-      if (curlRes?.ok && curlRes.text) {
-        rawText = curlRes.text;
-        finalUrl = curlRes.finalUrl || targetUrl;
-      } else if (curlRes?.status) {
-        lastStatus = curlRes.status;
-      }
-    }
-    if (!rawText) {
+    const prepared = await fetchPreparedMlbdHlsPlaylist(targetUrl, {
+      timeoutMs: 18000,
+      subTimeoutMs: 2800,
+      maxRetries: 1
+    });
+    if (!prepared.ok || !prepared.body) {
       if (await relayHlsFromCloudflare()) return;
-      if (cached && now - cached.builtAt < MLBD_HLS_CACHE_STALE_MS) {
+      if (cached && !prepared.isHardError && now - cached.builtAt < MLBD_HLS_CACHE_STALE_MS) {
         res.setHeader("Access-Control-Allow-Origin", "*");
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
         res.setHeader("Cache-Control", "public, max-age=60, s-maxage=180, stale-while-revalidate=120");
         res.setHeader("X-Content-Type-Options", "nosniff");
         return res.send(req.method === "HEAD" ? undefined : cached.body);
       }
-      return res.status(lastStatus || 502).type("text/plain").send("HLS playlist unavailable");
-    }
-    const rewritten = rewriteMlbdHlsPlaylist(rawText, finalUrl);
-    if (mlbdHlsPlaylistCache.has(cacheKey)) mlbdHlsPlaylistCache.delete(cacheKey);
-    mlbdHlsPlaylistCache.set(cacheKey, { body: rewritten, builtAt: Date.now() });
-    while (mlbdHlsPlaylistCache.size > MLBD_HLS_CACHE_MAX_ENTRIES) {
-      const oldestKey = mlbdHlsPlaylistCache.keys().next().value;
-      if (!oldestKey) break;
-      mlbdHlsPlaylistCache.delete(oldestKey);
+      return res.status(prepared.status || 502).type("text/plain").send(prepared.error || "HLS playlist unavailable");
     }
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
     res.setHeader("Cache-Control", "public, max-age=180, s-maxage=600, stale-while-revalidate=300");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    return res.send(req.method === "HEAD" ? undefined : rewritten);
+    return res.send(req.method === "HEAD" ? undefined : prepared.body);
   } catch (err) {
     if (!res.headersSent && (await relayHlsFromCloudflare())) return;
     return res.status(502).type("text/plain").send(err?.message || "MovieStreamBD HLS proxy failed");
@@ -3159,7 +3329,8 @@ function resolveProbeTargetForSource(src) {
         targetUrl,
         hostKey: new URL(targetUrl).hostname,
         headers: { "User-Agent": MOVIEBOX_UA, Referer: getActiveMlbdReferer(), Accept: "*/*" },
-        isPlaylist: parsed.pathname === "/api/mlbd-hls.m3u8"
+        isPlaylist: parsed.pathname === "/api/mlbd-hls.m3u8",
+        isMlbdHls: parsed.pathname === "/api/mlbd-hls.m3u8"
       };
     }
     if (parsed.pathname === "/api/cinepulse-media") {
@@ -3242,8 +3413,70 @@ async function probeSingleSourceSpeed(probe) {
     }
     urlProbeCache.delete(urlKey);
   }
+  if (probe.isPlaylist && (probe.isMlbdHls || isMlbdUpstreamUrl(probe.targetUrl))) {
+    const t0 = performance.now();
+    try {
+      const prepared = await fetchPreparedMlbdHlsPlaylist(probe.targetUrl, {
+        timeoutMs: 4200,
+        subTimeoutMs: 3600,
+        maxRetries: 1
+      });
+      const totalMs = Math.max(1, Math.round(performance.now() - t0));
+      if (prepared.ok && prepared.body) {
+        const bytes = Buffer.byteLength(prepared.body, "utf8");
+        const result = {
+          ok: true,
+          status: 200,
+          latencyMs: totalMs,
+          totalMs,
+          downloadMs: totalMs,
+          bytes,
+          bps: Math.max(2000000, Math.round((bytes * 1000) / Math.max(10, totalMs))),
+          directOk: false,
+          directCors: false,
+          directAttachment: false,
+          checkedAt: Date.now(),
+          contentLength: bytes
+        };
+        if (urlProbeCache.size >= 500) {
+          const firstUrlKey = urlProbeCache.keys().next().value;
+          if (firstUrlKey) urlProbeCache.delete(firstUrlKey);
+        }
+        urlProbeCache.set(urlKey, result);
+        if (cdnSpeedCache.size >= 200) {
+          const firstKey = cdnSpeedCache.keys().next().value;
+          if (firstKey) cdnSpeedCache.delete(firstKey);
+        }
+        cdnSpeedCache.set(hostCacheKey, result);
+        return result;
+      }
+      const result = {
+        ok: prepared.isTimeout ? true : false,
+        status: prepared.status || (prepared.isTimeout ? 0 : 502),
+        latencyMs: totalMs,
+        totalMs,
+        downloadMs: 1,
+        bytes: 0,
+        bps: 0,
+        directOk: false,
+        directCors: false,
+        directAttachment: false,
+        checkedAt: Date.now(),
+        contentLength: 0
+      };
+      if (!prepared.isTimeout) {
+        if (urlProbeCache.size >= 500) {
+          const firstUrlKey = urlProbeCache.keys().next().value;
+          if (firstUrlKey) urlProbeCache.delete(firstUrlKey);
+        }
+        urlProbeCache.set(urlKey, result);
+      }
+      return result;
+    } catch {}
+  }
+
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 1800);
+  const timer = setTimeout(() => ac.abort(), 2800);
   const t0 = performance.now();
   const canTryDirectNoReferer = !probe.isPlaylist && !isKnownProtectedMediaHost(probe.targetUrl);
   try {
@@ -3270,19 +3503,20 @@ async function probeSingleSourceSpeed(probe) {
       : Promise.resolve(null);
 
     const [up, directUp] = await Promise.all([mainFetch, directFetch]);
-    const ttfbMs = Math.max(1, Math.round(performance.now() - t0));
+    const downloadT0 = performance.now();
+    const ttfbMs = Math.max(1, Math.round(downloadT0 - t0));
     const upCt = (up.headers.get("content-type") || "").toLowerCase();
     const upRange = parseContentRangeInfo(up.headers.get("content-range"));
     const mainLength = upRange?.total || Number(up.headers.get("content-length") || 0) || 0;
     const mainAttachment = /\battachment\b/i.test(String(up.headers.get("content-disposition") || ""));
     let bytes = 0;
     let firstBytes = null;
-    let sampleTotalMs = ttfbMs;
+    let sampleTotalMs = 1;
     let bps = 0;
     if (up.ok || up.status === 206) {
-      const sample = await readProbeBandwidthSample(up.body?.getReader?.(), t0, {
+      const sample = await readProbeBandwidthSample(up.body?.getReader?.(), downloadT0, {
         minTargetBytes: probe.isPlaylist ? 1024 : 8192,
-        deadlineMs: 300
+        deadlineMs: 450
       });
       bytes = sample.bytes;
       firstBytes = sample.firstBytes;
@@ -3299,7 +3533,12 @@ async function probeSingleSourceSpeed(probe) {
       totalBytes: mainLength,
       isPlaylist: probe.isPlaylist
     });
-    const bodyInvalid = !probe.isPlaylist && firstBytes && looksLikeErrorBodyBytes(firstBytes);
+    const bodyInvalid = Boolean(
+      firstBytes &&
+      (probe.isPlaylist
+        ? !Buffer.from(firstBytes).toString("utf8").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U")
+        : looksLikeErrorBodyBytes(firstBytes))
+    );
     const probeOk = Boolean((up.ok || up.status === 206) && !headerInvalid && !bodyInvalid);
 
     let directCheck = { directOk: false, directCors: false, directAttachment: false, contentLength: mainLength };
@@ -3334,6 +3573,7 @@ async function probeSingleSourceSpeed(probe) {
       status: up.status,
       latencyMs: ttfbMs,
       totalMs,
+      downloadMs: sampleTotalMs,
       bytes,
       bps,
       directOk: directCheck.directOk,
@@ -3450,20 +3690,19 @@ async function probeAndRankStreamPayload(payload) {
     const latencyMs = stats ? stats.latencyMs : 500;
     const bps = stats ? stats.bps : 0;
     const isHls = /\.m3u8(?:$|[?#])/i.test(String(deliveredSrc?.url || "")) || /hls/i.test(String(deliveredSrc?.format || ""));
+    const probeBytes = Number(stats?.bytes || 0);
+    const probeTransferMs = Number(stats?.downloadMs ?? stats?.totalMs ?? latencyMs);
     const severelyThrottledMp4 = isProbeBandwidthSeverelyThrottled({
       isPlaylist: isHls,
       serverOk,
-      bytes: Number(stats?.bytes || 0),
-      totalMs: Number(stats?.totalMs || latencyMs),
+      bytes: probeBytes,
+      totalMs: probeTransferMs,
       bps
     });
-    // An 8KB probe completes within TTFB (~50-200ms) so totalMs-based bps (~40-160KB/s) reflects latency, not throughput.
-    // Only mark 1080p slow if a full >=32KB sample or long >=650ms transfer actually measured low throughput.
-    const probeBytes = Number(stats?.bytes || 0);
-    const probeTotalMs = Number(stats?.totalMs || latencyMs);
+    // Only mark 1080p slow if transfer phase measured sustained low throughput over >=32KB or >=650ms
     const slowFor1080 = !isHls && serverOk && bps > 0 && (
       (probeBytes >= 32768 && bps < 180000) ||
-      (probeTotalMs >= 650 && bps < 60000)
+      (probeTransferMs >= 650 && bps < 60000)
     );
     const fastBonus = serverOk ? Math.max(0, 2000 - latencyMs) + Math.min(800, Math.round(bps / 15000)) : -100000;
     const directBonus = deliveredSrc?.directPlayback && serverOk && !severelyThrottledMp4 ? 250 : 0;
@@ -3602,6 +3841,61 @@ app.all("/api/movie-api/*", async (req, res) => {
             dubLock: query.get("dubLock") === "1"
           })
         );
+        const mlSources = Array.isArray(payload?.sources) ? payload.sources : [];
+        const hasHealthyMlbd = mlSources.some(s => !s?.isTrailer && s?.serverOk !== false);
+        if (!hasHealthyMlbd && !payload?.isUpcoming) {
+          const reqSeNum = Number(query.get("se") || 0) || 0;
+          const reqEpNum = Number(query.get("ep") || 1) || 1;
+          const backupArgs = {
+            path: reqPath,
+            se: reqSeNum,
+            ep: reqEpNum,
+            title: String(query.get("title") || payload?.title || ""),
+            year: String(query.get("year") || payload?.year || ""),
+            language: String(query.get("language") || payload?.language || ""),
+            isSeries: Boolean(reqSeNum > 0 || payload?.isSeries || /^\/(?:series|drama|anime)\//i.test(reqPath)),
+            dubLock: query.get("dubLock") === "1"
+          };
+          const mergeAndRankBackup = async (currentPayload, backup) => {
+            if (!backup || !Array.isArray(backup.sources) || !backup.sources.length) return currentPayload;
+            const prevSources = Array.isArray(currentPayload?.sources) ? currentPayload.sources : [];
+            const existingNonTrailer = prevSources.filter(s => s && !s.isTrailer);
+            const merged = [...existingNonTrailer, ...backup.sources];
+            return probeAndRankStreamPayload({
+              ...(currentPayload && typeof currentPayload === "object" ? currentPayload : { ok: true }),
+              ok: true,
+              isTrailer: false,
+              stream: {
+                ...(currentPayload?.stream || {}),
+                isTrailer: false,
+                hasResource: true,
+                sources: merged,
+                subtitles: Array.isArray(currentPayload?.subtitles) && currentPayload.subtitles.length ? currentPayload.subtitles : (backup.subtitles || []),
+                audioTracks: Array.isArray(currentPayload?.audioTracks) && currentPayload.audioTracks.length ? currentPayload.audioTracks : (backup.audioTracks || [])
+              },
+              sources: merged,
+              subtitles: Array.isArray(currentPayload?.subtitles) && currentPayload.subtitles.length ? currentPayload.subtitles : (backup.subtitles || []),
+              audioTracks: Array.isArray(currentPayload?.audioTracks) && currentPayload.audioTracks.length ? currentPayload.audioTracks : (backup.audioTracks || []),
+              backupFrom: backup.backupFrom
+            });
+          };
+          const backup = await resolveMlbdUnhealthyStreamBackup(backupArgs).catch(() => null);
+          if (backup) {
+            payload = await mergeAndRankBackup(payload, backup);
+          }
+          const hasHealthyAfterFirstBackup = (Array.isArray(payload?.sources) ? payload.sources : []).some(
+            s => !s?.isTrailer && s?.serverOk !== false
+          );
+          if (!hasHealthyAfterFirstBackup && (!backup || backup.backupFrom === "moviestreambd-alt")) {
+            const externalBackup = await resolveMlbdUnhealthyStreamBackup({
+              ...backupArgs,
+              skipMlbdAlt: true
+            }).catch(() => null);
+            if (externalBackup) {
+              payload = await mergeAndRankBackup(payload, externalBackup);
+            }
+          }
+        }
         setCachedStreamResolution(mlCacheKey, payload);
       }
       recordStreamEvent({
@@ -6846,16 +7140,18 @@ if (!mergedHomeCache) {
 }
 
 if (IS_PORT_NUMBER) {
+  const httpServer = http.createServer({ maxHeaderSize: 65536 }, app);
   configureServer(
-    app.listen(PORT, HOST, () => {
+    httpServer.listen(PORT, HOST, () => {
       console.log(`MovieStream BD server listening on http://${HOST}:${PORT}`);
       console.log("Primary upstream: MovieBox Direct API (https://h5-api.aoneroom.com)");
       warmStartupCaches();
     })
   );
 } else {
+  const httpServer = http.createServer({ maxHeaderSize: 65536 }, app);
   configureServer(
-    app.listen(PORT, () => {
+    httpServer.listen(PORT, () => {
       console.log(`MovieStream BD server listening on socket/pipe ${PORT}`);
       console.log("Primary upstream: MovieBox Direct API (https://h5-api.aoneroom.com)");
       warmStartupCaches();

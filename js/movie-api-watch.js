@@ -1262,7 +1262,8 @@
         !manualDubSelected &&
         !opts.dubLock &&
         Array.isArray(ep?.sources) &&
-        ep.sources.length > 0;
+        ep.sources.length > 0 &&
+        ep.sources.every(s => s && s.serverOk !== undefined);
       if (cachedStream && Date.now() - cachedStream.at < 120000) {
         r = { ok: true };
         payload = cachedStream.payload;

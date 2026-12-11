@@ -148,6 +148,24 @@ let mirrorsBlockedUntil = 0;
 let mlbdDirectMirrorsBlocked = false;
 let mlbdCinePulseHasContent = false;
 let homeFeedInFlight = null;
+const deadMirrorCooldownUntil = new Map();
+
+function markMirrorDead(origin, ttlMs = 120000) {
+  try {
+    const clean = new URL(String(origin || "")).origin;
+    if (clean) deadMirrorCooldownUntil.set(clean, Date.now() + ttlMs);
+  } catch {}
+}
+
+function isMirrorInCooldown(origin) {
+  try {
+    const clean = new URL(String(origin || "")).origin;
+    const until = deadMirrorCooldownUntil.get(clean) || 0;
+    if (until > Date.now()) return true;
+    if (until) deadMirrorCooldownUntil.delete(clean);
+  } catch {}
+  return false;
+}
 
 export function isMlbdDirectPlaybackAvailable() {
   return Boolean(!mlbdDirectMirrorsBlocked || mlbdCinePulseHasContent);
@@ -1058,13 +1076,15 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
         portalChecked = true;
       }
     }
-    const candidateBases = [...new Set([
+    const rawCandidates = [...new Set([
       ...cachedOrigins,
-      activeResolvedOrigin,
+      ...(hasConfirmedLiveMirror ? [activeResolvedOrigin] : []),
       ...MLBD_MIRRORS.map(m => m.baseUrl)
     ])].filter(b => {
       try { return !isTrapMirrorHost(new URL(b).hostname); } catch { return false; }
     });
+    const freshCandidates = rawCandidates.filter(b => !isMirrorInCooldown(b) || /^https?:\/\/(?:www\.)?movielinkbd\.com$/i.test(b));
+    const candidateBases = freshCandidates.length ? freshCandidates : rawCandidates;
     const tried = new Set();
     const failedFinalOrigins = new Set();
 
@@ -1081,11 +1101,11 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let deForbiddenCount = 0;
     const baseTimeout = Number(options.timeoutMs) > 0
       ? Number(options.timeoutMs)
-      : (cleanPath === "/" ? 3500 : 4200);
-    const perMirrorTimeoutMs = hasConfirmedLiveMirror ? baseTimeout : Math.min(baseTimeout, 3000);
+      : (cleanPath === "/" ? 5000 : 6500);
+    const perMirrorTimeoutMs = hasConfirmedLiveMirror ? baseTimeout : Math.min(baseTimeout, 3500);
     const budgetMs = Number(options.budgetMs) > 0
       ? Number(options.budgetMs)
-      : (cleanPath === "/" ? 6000 : 7200);
+      : (cleanPath === "/" ? 9000 : 12000);
     const startedAt = Date.now();
 
     for (let i = 0; i < candidateBases.length; i++) {
@@ -1114,20 +1134,24 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
         continue;
       }
 
+      const isKnownLiveBase = cachedOrigins.includes(base) || (hasConfirmedLiveMirror && base === activeResolvedOrigin);
+      let liveRetriedOnce = false;
       for (const reqVariant of pathVariants) {
         try {
           const extra = options.headers || {};
           const attemptTimeoutMs = budgetMs > 0
-            ? Math.max(3200, Math.min(perMirrorTimeoutMs, budgetMs - (Date.now() - startedAt) + 1500))
+            ? Math.max(3500, Math.min(perMirrorTimeoutMs, budgetMs - (Date.now() - startedAt) + 1500))
             : perMirrorTimeoutMs;
           const out = await fetchMirrorOnce(base, reqVariant, extra, attemptTimeoutMs);
           if (out.blockedRedirect) {
+            markMirrorDead(base, 180000);
             lastErr = new Error(`Blocked redirect (${out.blockedRedirect}) from ${base}`);
             break;
           }
           const isCfChallenge = isCloudflareBlockedResponse(out.res.status, out.res.headers, out.text);
           if (isCfChallenge || out.res.status === 403 || out.res.status === 401) {
             if (/\.movielinkbd\.de$/i.test(new URL(base).hostname)) deForbiddenCount++;
+            markMirrorDead(base, isKnownLiveBase ? 15000 : 120000);
             if (out.finalOrigin && out.finalOrigin !== base) {
               failedFinalOrigins.add(out.finalOrigin);
               tried.add(out.finalOrigin);
@@ -1168,6 +1192,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
               }
             }
             sawLiveMirrorHostResponse = true;
+            deadMirrorCooldownUntil.delete(base);
             if (cleanPath !== "/") {
               let finalPathNorm = "/";
               try {
@@ -1216,11 +1241,38 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
           if (out.res.status === 429 || out.res.status >= 500) break;
         } catch (err) {
           err.isTemporary = true;
+          const isTimeoutErr =
+            err?.name === "TimeoutError" ||
+            err?.name === "AbortError" ||
+            /timeout|aborted/i.test(String(err?.message || ""));
+          if (isKnownLiveBase && isTimeoutErr && !liveRetriedOnce && (!budgetMs || Date.now() - startedAt < budgetMs - 2500)) {
+            liveRetriedOnce = true;
+            try {
+              const retryOut = await fetchMirrorOnce(base, reqVariant, options.headers || {}, Math.min(6000, Math.max(3500, budgetMs - (Date.now() - startedAt))));
+              if (retryOut?.res?.ok && retryOut.text && retryOut.text.length > 400 && !isPortalLandingHtml(retryOut.text)) {
+                sawLiveMirrorHostResponse = true;
+                activeResolvedOrigin = retryOut.finalOrigin || base;
+                hasConfirmedLiveMirror = true;
+                mirrorsBlockedUntil = 0;
+                mlbdDirectMirrorsBlocked = false;
+                return setCached(cacheKey, {
+                  html: retryOut.text,
+                  finalUrl: retryOut.finalUrl,
+                  origin: retryOut.finalOrigin,
+                  cookies: retryOut.cookies,
+                  mirrorUsed: base
+                }, ttlMs);
+              }
+            } catch {}
+          }
+          if (!isKnownLiveBase && !isTimeoutErr) {
+            markMirrorDead(base, 120000);
+          }
           if (/\.movielinkbd\.de$/i.test(new URL(base).hostname)) sawDeTemporary = true;
           if (err?.redirectedOrigin) {
             failedFinalOrigins.add(err.redirectedOrigin);
             tried.add(err.redirectedOrigin);
-            activeResolvedOrigin = err.redirectedOrigin;
+            if (!isKnownLiveBase) markMirrorDead(err.redirectedOrigin, 120000);
             try {
               if (/\.movielinkbd\.de$/i.test(new URL(err.redirectedOrigin).hostname)) sawDeTemporary = true;
             } catch {}
@@ -1232,13 +1284,14 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
 
       if (!portalChecked) {
         portalChecked = true;
-        const discovered = await discoverLiveMirrorOrigin(3000, true);
+        const discovered = await discoverLiveMirrorOrigin(3500, true);
         for (const d of discovered) {
+          deadMirrorCooldownUntil.delete(d);
           if (!tried.has(d) && !failedFinalOrigins.has(d) && !candidateBases.includes(d)) {
             candidateBases.splice(i + 1, 0, d);
           }
         }
-      } else if (deForbiddenCount >= 5) {
+      } else if (deForbiddenCount >= 4) {
         break;
       }
     }
@@ -1249,8 +1302,8 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       throw lastErr || new Error(`Route ${cleanPath} was not found on live MovieStreamBD mirrors`);
     }
 
-    if (!sawDeTemporary && isAuthOrForbiddenError(lastErr)) {
-      mirrorsBlockedUntil = Date.now() + (deForbiddenCount >= 3 ? 30000 : 4000);
+    if (!sawDeTemporary && !hasConfirmedLiveMirror && isAuthOrForbiddenError(lastErr) && deForbiddenCount >= 3) {
+      mirrorsBlockedUntil = Date.now() + 4000;
       mlbdDirectMirrorsBlocked = true;
       deleteStaleCached(cacheKey);
       throw lastErr;
@@ -1261,8 +1314,9 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
       if (stale) return stale;
     }
 
-    mirrorsBlockedUntil = Date.now() + (lastErr?.budgetExceeded || sawDeTemporary ? 10000 : 5000);
-    mlbdDirectMirrorsBlocked = true;
+    // Do NOT globally lock out live mirrors on single-request timeouts or budget exceeded
+    mlbdDirectMirrorsBlocked = false;
+    mirrorsBlockedUntil = 0;
     throw lastErr || new Error("All MovieStreamBD mirrors are currently unreachable");
   })();
 
@@ -3953,14 +4007,16 @@ async function fetchPlayerFrameData(frameSrc, page) {
   if (!frameSrc) return { pd2: null, inlineData: null };
   const pUrl = new URL(frameSrc, page.origin);
   const discoveredOrigins = getCached("portal:mirrors") || [];
-  let candidateOrigins = [...new Set([
+  const rawPool = [...new Set([
     page.origin,
     activeResolvedOrigin,
     ...discoveredOrigins,
     ...MLBD_MIRRORS.filter(m => /\.movielinkbd\.(?:de|one|tv|shop)$/i.test(m.baseUrl)).map(m => m.baseUrl)
-  ])].filter(Boolean).slice(0, 5);
-  const deadline = Date.now() + 10000;
+  ])].filter(Boolean);
+  const candidateOrigins = rawPool.filter(o => o === page.origin || discoveredOrigins.includes(o) || !isMirrorInCooldown(o)).slice(0, 5);
+  const deadline = Date.now() + 13000;
   let checkedPortal = discoveredOrigins.length > 0;
+  let retriedPageOrigin = false;
 
   for (let i = 0; i < candidateOrigins.length; i++) {
     const origin = candidateOrigins[i];
@@ -3977,7 +4033,7 @@ async function fetchPlayerFrameData(frameSrc, page) {
         "Sec-Fetch-Mode": "navigate",
         "Sec-Fetch-Site": "same-origin"
       };
-      const pPage = await fetchMirrorOnce(origin, pUrl.pathname + pUrl.search, pHeaders, Math.min(5500, remaining));
+      const pPage = await fetchMirrorOnce(origin, pUrl.pathname + pUrl.search, pHeaders, Math.min(6000, remaining));
       if (pPage.res.ok && pPage.text) {
         const fetchedPd2 = extractBalancedJson(pPage.text, /window\.__PD2\s*=\s*/i);
         const fetchedInline = extractBalancedJson(pPage.text, /(?:var|let|const|window\.)\s*mlbdInlinePlayerData\s*=\s*/i);
@@ -3987,6 +4043,11 @@ async function fetchPlayerFrameData(frameSrc, page) {
       }
     } catch (err) {
       console.warn("[MovieLinkBD player frame fetch]", origin, err?.message || err);
+      if (origin === page.origin && !retriedPageOrigin && deadline - Date.now() > 3000) {
+        retriedPageOrigin = true;
+        candidateOrigins.splice(i + 1, 0, origin);
+        continue;
+      }
     }
     if (!checkedPortal && deadline - Date.now() > 2800) {
       checkedPortal = true;
@@ -5034,6 +5095,10 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
     ok: true,
     retryable: !sources.length && !detail?.isUpcoming,
     source: "movielinkbd",
+    title: detail?.title || String(title || "").trim(),
+    year: detail?.year || "",
+    language: detail?.language || "",
+    isSeries: Boolean(detail?.isSeries),
     isTrailer: isTrailerOnly,
     stream: {
       sources,
@@ -5056,6 +5121,344 @@ export async function getMlbdStream({ path = "", se = 0, ep = 1, title = "", dub
   };
 }
 
+export async function resolveMlbdUnhealthyStreamBackup({
+  path = "",
+  se = 0,
+  ep = 1,
+  title = "",
+  year = "",
+  language = "",
+  isSeries = false,
+  dubLock = false,
+  skipMlbdAlt = false
+} = {}) {
+  const cleanReqPath = normalizeUpstreamPath(path);
+  let reqTitle = String(title || "").trim();
+  let reqYear = String(year || "").trim();
+  let reqLanguage = String(language || "").trim();
+  let reqIsSeries = Boolean(isSeries);
+  if ((!reqTitle || !reqYear) && cleanReqPath) {
+    try {
+      const detRes = await getMlbdDetails(cleanReqPath, reqTitle, { dubLock });
+      const d = detRes?.detail;
+      if (d) {
+        if (!reqTitle && d.title) reqTitle = String(d.title).trim();
+        if (!reqYear && d.year) reqYear = String(d.year).trim();
+        if (!reqLanguage && d.language) reqLanguage = String(d.language).trim();
+        if (d.isSeries) reqIsSeries = true;
+      }
+    } catch {}
+  }
+  const sNum = Number(se) || 0;
+  const eNum = Number(ep) || 1;
+  if (!reqTitle) return null;
+
+  const parsedRange = parseEpisodeRangeFromTitle(reqTitle);
+  const externalSeason = sNum > 1
+    ? sNum
+    : (parsedRange?.season > 1 ? parsedRange.season : Math.max(1, sNum));
+  const seriesFlag = reqIsSeries || sNum > 0 || Boolean(parsedRange?.season);
+
+  if (!skipMlbdAlt) {
+    try {
+      const backupDet = await findExactTitleMlbdBackup(reqTitle, !seriesFlag);
+      const bRange = backupDet ? parseEpisodeRangeFromTitle(backupDet.title || "") : null;
+      const yearNum = Number.parseInt(String(reqYear || "").match(/\b(19|20)\d{2}\b/)?.[0] || "0", 10) || 0;
+      const bYearNum = Number.parseInt(String(backupDet?.year || "").match(/\b(19|20)\d{2}\b/)?.[0] || "0", 10) || 0;
+      const seasonConflict = parsedRange?.season && bRange?.season && parsedRange.season !== bRange.season;
+      const yearConflict = yearNum > 1900 && bYearNum > 1900 && Math.abs(yearNum - bYearNum) > 1;
+      if (backupDet && !seasonConflict && !yearConflict && normalizeUpstreamPath(backupDet.path || "") !== cleanReqPath) {
+        const eps = Array.isArray(backupDet.episodes) ? backupDet.episodes : [];
+        const chosen =
+          eps.find(e => Number(e.seasonNumber) === sNum && Number(e.episodeNumber) === eNum) ||
+          eps.find(e => Number(e.episodeNumber) === eNum) ||
+          eps[0];
+        if (Array.isArray(chosen?.sources) && chosen.sources.length) {
+          return {
+            sources: chosen.sources,
+            subtitles: chosen.subtitles || [],
+            audioTracks: chosen.audioTracks || [],
+            backupFrom: "moviestreambd-alt"
+          };
+        }
+      }
+    } catch {}
+  }
+
+  try {
+    const { params: mbParams } = await resolveMlbdTitleViaMovieBox(
+      cleanReqPath,
+      reqTitle,
+      dubLock ? { dubLock: "1" } : {}
+    );
+    if (mbParams) {
+      mbParams.set("se", String(seriesFlag ? externalSeason : 0));
+      mbParams.set("ep", String(seriesFlag ? Math.max(1, eNum) : (eNum || 0)));
+      const mbStream = await handleMovieBoxRoute("stream", mbParams).catch(() => null);
+      const mbAll = Array.isArray(mbStream?.sources) ? mbStream.sources : [];
+      const mbDirect = mbStream?.isTrailer ? [] : mbAll.filter(s => s && !s.isTrailer);
+      if (mbDirect.length) {
+        return {
+          sources: mbDirect,
+          subtitles: Array.isArray(mbStream?.subtitles) ? mbStream.subtitles : [],
+          audioTracks: Array.isArray(mbStream?.audioTracks) ? mbStream.audioTracks : [],
+          backupFrom: "moviebox"
+        };
+      }
+    }
+  } catch {}
+
+  try {
+    const embedBackups = await buildImdbEmbedBackupSources({
+      title: reqTitle,
+      year: reqYear,
+      isSeries: Boolean(seriesFlag),
+      se: Math.max(1, externalSeason),
+      ep: Math.max(1, eNum),
+      language: String(reqLanguage || "Original")
+    });
+    if (embedBackups.length) {
+      return {
+        sources: embedBackups,
+        subtitles: [],
+        audioTracks: [],
+        backupFrom: "imdb-cloud"
+      };
+    }
+  } catch {}
+
+  return null;
+}
+
+export function isValidMlbdHlsBody(rawText, { requireMedia = false } = {}) {
+  const clean = String(rawText || "").replace(/^\uFEFF/, "").trim();
+  if (!clean.startsWith("#EXTM3U")) return false;
+  if (/^#EXT-X-ERROR:/im.test(clean)) return false;
+  if (requireMedia && !/#(?:EXTINF|EXT-X-MAP|EXT-X-TARGETDURATION|EXT-X-STREAM-INF|EXT-X-ENDLIST)/i.test(clean)) {
+    return false;
+  }
+  return true;
+}
+
+export async function validateAndRewriteMlbdHlsPlaylist(rawText, playlistUrl, fetchSubPlaylist) {
+  if (!isValidMlbdHlsBody(rawText, { requireMedia: true })) {
+    return { ok: false, isMaster: false, error: "Invalid upstream HLS playlist" };
+  }
+  const lines = String(rawText || "").split(/\r?\n/);
+  const isMaster = lines.some(l => /^#EXT-X-(?:STREAM-INF|I-FRAME-STREAM-INF)/i.test(l.trim()));
+  if (!isMaster || typeof fetchSubPlaylist !== "function") {
+    return {
+      ok: true,
+      isMaster,
+      body: rewriteMlbdHlsPlaylist(rawText, playlistUrl),
+      cachedSubPlaylists: []
+    };
+  }
+
+  const subUrlsToCheck = new Set();
+  const parsedEntries = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (/^#EXT-X-MEDIA:/i.test(trimmed)) {
+      const typeMatch = trimmed.match(/\bTYPE=(AUDIO|VIDEO|SUBTITLES|CLOSED-CAPTIONS)\b/i);
+      const mediaType = typeMatch ? typeMatch[1].toUpperCase() : "";
+      const groupMatch = trimmed.match(/\bGROUP-ID="([^"]+)"/i);
+      const uriMatch = trimmed.match(/\bURI="([^"]+)"/i);
+      let absUrl = "";
+      if (uriMatch) {
+        try {
+          absUrl = new URL(uriMatch[1], playlistUrl).href;
+        } catch {}
+      }
+      if ((mediaType === "AUDIO" || mediaType === "VIDEO") && absUrl && validateExternalHttpUrl(absUrl)) {
+        subUrlsToCheck.add(absUrl);
+      }
+      parsedEntries.push({
+        kind: "media",
+        line,
+        mediaType,
+        groupId: groupMatch ? groupMatch[1] : "",
+        isDefault: /\bDEFAULT=YES\b/i.test(trimmed),
+        absUrl
+      });
+      continue;
+    }
+    if (/^#EXT-X-STREAM-INF:/i.test(trimmed)) {
+      let uriIdx = i + 1;
+      while (uriIdx < lines.length && (!lines[uriIdx].trim() || lines[uriIdx].trim().startsWith("#"))) {
+        if (/^#EXT-X-/i.test(lines[uriIdx].trim())) break;
+        uriIdx += 1;
+      }
+      const uriLine = uriIdx < lines.length && lines[uriIdx].trim() && !lines[uriIdx].trim().startsWith("#")
+        ? lines[uriIdx]
+        : "";
+      let absUrl = "";
+      if (uriLine) {
+        try {
+          absUrl = new URL(uriLine.trim(), playlistUrl).href;
+        } catch {}
+      }
+      const audioGroup = trimmed.match(/\bAUDIO="([^"]+)"/i)?.[1] || "";
+      const videoGroup = trimmed.match(/\bVIDEO="([^"]+)"/i)?.[1] || "";
+      if (absUrl && validateExternalHttpUrl(absUrl)) {
+        subUrlsToCheck.add(absUrl);
+      }
+      parsedEntries.push({
+        kind: "variant",
+        line,
+        uriLine,
+        audioGroup,
+        videoGroup,
+        absUrl
+      });
+      if (uriLine) i = uriIdx;
+      continue;
+    }
+    if (/^#EXT-X-I-FRAME-STREAM-INF:/i.test(trimmed)) {
+      const uriMatch = trimmed.match(/\bURI="([^"]+)"/i);
+      let absUrl = "";
+      if (uriMatch) {
+        try {
+          absUrl = new URL(uriMatch[1], playlistUrl).href;
+        } catch {}
+      }
+      if (absUrl && validateExternalHttpUrl(absUrl)) {
+        subUrlsToCheck.add(absUrl);
+      }
+      parsedEntries.push({ kind: "iframe", line, absUrl });
+      continue;
+    }
+    parsedEntries.push({ kind: "other", line });
+  }
+
+  const subResults = new Map();
+  const cachedSubPlaylists = [];
+  if (subUrlsToCheck.size > 0) {
+    await Promise.all(
+      [...subUrlsToCheck].map(async absUrl => {
+        try {
+          const subRes = await fetchSubPlaylist(absUrl);
+          if (subRes?.ok && isValidMlbdHlsBody(subRes.rawText, { requireMedia: true })) {
+            const finalSubUrl = subRes.finalUrl || absUrl;
+            subResults.set(absUrl, true);
+            if (!subRes.alreadyRewritten) {
+              cachedSubPlaylists.push({
+                cacheKey: absUrl,
+                body: rewriteMlbdHlsPlaylist(subRes.rawText, finalSubUrl)
+              });
+            }
+          } else {
+            subResults.set(absUrl, false);
+          }
+        } catch {
+          subResults.set(absUrl, false);
+        }
+      })
+    );
+  }
+
+  const validAudioGroups = new Set();
+  const validVideoGroups = new Set();
+  for (const entry of parsedEntries) {
+    if (entry.kind !== "media") continue;
+    const ok = entry.absUrl ? Boolean(subResults.get(entry.absUrl)) : true;
+    if (!ok) continue;
+    if (entry.mediaType === "AUDIO" && entry.groupId) validAudioGroups.add(entry.groupId);
+    if (entry.mediaType === "VIDEO" && entry.groupId) validVideoGroups.add(entry.groupId);
+  }
+
+  const keptAudioGroups = new Set();
+  const keptVideoGroups = new Set();
+  let keptVariants = 0;
+  let droppedVariants = 0;
+
+  for (const entry of parsedEntries) {
+    if (entry.kind !== "variant") continue;
+    const variantOk = Boolean(entry.absUrl && subResults.get(entry.absUrl));
+    const audioOk = !entry.audioGroup || validAudioGroups.has(entry.audioGroup);
+    const videoOk = !entry.videoGroup || validVideoGroups.has(entry.videoGroup);
+    if (variantOk && audioOk && videoOk) {
+      entry.keep = true;
+      keptVariants += 1;
+      if (entry.audioGroup) keptAudioGroups.add(entry.audioGroup);
+      if (entry.videoGroup) keptVideoGroups.add(entry.videoGroup);
+    } else {
+      entry.keep = false;
+      droppedVariants += 1;
+    }
+  }
+
+  if (keptVariants === 0) {
+    return {
+      ok: false,
+      isMaster: true,
+      keptVariants: 0,
+      droppedVariants,
+      error: "No playable HLS variants upstream"
+    };
+  }
+
+  const groupHasDefaultAudio = new Set();
+  for (const entry of parsedEntries) {
+    if (entry.kind !== "media") continue;
+    if (entry.mediaType === "SUBTITLES" || entry.mediaType === "CLOSED-CAPTIONS") {
+      entry.keep = true;
+      continue;
+    }
+    const ok = entry.absUrl ? Boolean(subResults.get(entry.absUrl)) : true;
+    const referenced = entry.mediaType === "AUDIO"
+      ? (!entry.groupId || keptAudioGroups.has(entry.groupId))
+      : entry.mediaType === "VIDEO"
+        ? (!entry.groupId || keptVideoGroups.has(entry.groupId))
+        : true;
+    entry.keep = ok && referenced;
+    if (entry.keep && entry.mediaType === "AUDIO" && entry.groupId && entry.isDefault) {
+      groupHasDefaultAudio.add(entry.groupId);
+    }
+  }
+
+  // Ensure each surviving AUDIO group has a DEFAULT=YES track if its default track was pruned
+  const promotedDefaultGroups = new Set();
+  for (const entry of parsedEntries) {
+    if (entry.kind === "media" && entry.keep && entry.mediaType === "AUDIO" && entry.groupId) {
+      if (!groupHasDefaultAudio.has(entry.groupId) && !promotedDefaultGroups.has(entry.groupId)) {
+        promotedDefaultGroups.add(entry.groupId);
+        if (/\bDEFAULT=NO\b/i.test(entry.line)) {
+          entry.line = entry.line.replace(/\bDEFAULT=NO\b/i, "DEFAULT=YES");
+        } else if (!/\bDEFAULT=/i.test(entry.line)) {
+          entry.line = `${entry.line},DEFAULT=YES`;
+        }
+      }
+    }
+  }
+
+  const prunedLines = [];
+  for (const entry of parsedEntries) {
+    if (entry.kind === "other") {
+      prunedLines.push(entry.line);
+    } else if (entry.kind === "media") {
+      if (entry.keep) prunedLines.push(entry.line);
+    } else if (entry.kind === "variant") {
+      if (entry.keep) {
+        prunedLines.push(entry.line);
+        if (entry.uriLine) prunedLines.push(entry.uriLine);
+      }
+    } else if (entry.kind === "iframe") {
+      if (entry.absUrl && subResults.get(entry.absUrl)) prunedLines.push(entry.line);
+    }
+  }
+
+  return {
+    ok: true,
+    isMaster: true,
+    keptVariants,
+    droppedVariants,
+    body: rewriteMlbdHlsPlaylist(prunedLines.join("\n"), playlistUrl),
+    cachedSubPlaylists
+  };
+}
+
 export function rewriteMlbdHlsPlaylist(rawText, playlistUrl) {
   let nextIsVariant = false;
   return String(rawText || "")
@@ -5074,7 +5477,7 @@ export function rewriteMlbdHlsPlaylist(rawText, playlistUrl) {
             const isSubM3u8 =
               /\.m3u8(?:$|[?#])/i.test(abs) ||
               /\/(?:hls|m|vsub)\//i.test(abs) ||
-              /^#EXT-X-MEDIA:.*TYPE=(?:AUDIO|VIDEO)/i.test(trimmed);
+              (/^#EXT-X-MEDIA:.*TYPE=(?:AUDIO|VIDEO|SUBTITLES)/i.test(trimmed) && !/\.(?:vtt|srt|webvtt)(?:$|[?#])/i.test(abs));
             const isInitMap = /^#EXT-X-MAP/i.test(trimmed) || /^#EXT-X-KEY/i.test(trimmed);
             const proxied = isSubM3u8 && !isInitMap
               ? mlbdProxyHlsUrl(abs)
@@ -5088,7 +5491,7 @@ export function rewriteMlbdHlsPlaylist(rawText, playlistUrl) {
       try {
         const abs = new URL(trimmed, playlistUrl).href;
         if (!validateExternalHttpUrl(abs)) return line;
-        const isSubPlaylist = nextIsVariant || /\.m3u8(?:$|[?#])/i.test(abs) || /\/(?:hls|m)\//i.test(abs);
+        const isSubPlaylist = nextIsVariant || /\.m3u8(?:$|[?#])/i.test(abs) || /\/(?:hls|m|hly)\//i.test(abs);
         nextIsVariant = false;
         return isSubPlaylist ? mlbdProxyHlsUrl(abs) : mlbdProxyStreamUrl(abs);
       } catch {

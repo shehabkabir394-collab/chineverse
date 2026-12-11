@@ -903,11 +903,16 @@
       failedSources.add(failed.url);
       writeClientServerScore(sourceServerKey(failed.url), 9999, false);
       const exclude = new Set([...failedSources, ...slowSources]);
-      let remaining = rankAllCandidates(allSources, exclude);
-      if (!remaining.length) remaining = rankAllCandidates(allSources, failedSources);
+      const unfailedAndFast = allSources.filter(x => x?.url && !exclude.has(x.url));
+      const unfailedOnly = allSources.filter(x => x?.url && !failedSources.has(x.url));
+      const remaining = unfailedAndFast.length
+        ? rankAllCandidates(unfailedAndFast)
+        : unfailedOnly.length
+          ? rankAllCandidates(unfailedOnly)
+          : [];
       const sameQ = remaining.find(x => x.quality === failed.quality);
       const next = sameQ || remaining[0];
-      if (next && (!failedSources.has(next.url) || next.url !== failed.url)) {
+      if (next && !failedSources.has(next.url)) {
         console.warn("Video source failed; switching to backup server", { quality: failed.quality, code, probeInfo, resumeAt });
         setSource(next, true, true, resumeAt);
         return;
@@ -1520,7 +1525,15 @@
                     return;
                   }
                   const httpCode = Number(data?.response?.code || 0);
-                  const isHardHttpFailure = httpCode === 403 || httpCode === 404 || httpCode === 410 || httpCode === 503;
+                  const isHardHttpFailure =
+                    httpCode === 400 ||
+                    httpCode === 403 ||
+                    httpCode === 404 ||
+                    httpCode === 410 ||
+                    httpCode === 422 ||
+                    httpCode === 431 ||
+                    httpCode === 502 ||
+                    httpCode === 503;
                   if (!manifestParsed && !hlsWorkerDisabled && !isFragileHlsWorker && !isHardHttpFailure) {
                     hlsWorkerDisabled = true;
                     console.warn("HLS worker/manifest failed; retrying without Web Worker");
