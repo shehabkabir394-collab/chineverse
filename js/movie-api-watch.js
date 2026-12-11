@@ -55,6 +55,7 @@
   if (!path && initialSubjectId) {
     path = `/mb/title-${initialSubjectId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   }
+  const initialWatchPath = path;
   const offlineId = params.get("offline") || "";
   let requestedTitle = params.get("title") || "";
   const root = $("#movieWatchRoot");
@@ -1285,7 +1286,7 @@
             !bypassCache &&
             !manualDubSelected &&
             !opts.dubLock &&
-            preStream.path === String(path || watchDetail?.path || "") &&
+            (preStream.path === String(path || watchDetail?.path || "") || preStream.path === initialWatchPath) &&
             ((preStream.se === 0 && se === 0 && (epNum === 0 || epNum === 1)) ||
               (preStream.se === se && preStream.ep === epNum)) &&
             preStream.promise

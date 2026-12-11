@@ -3414,9 +3414,9 @@ async function probeSingleSourceSpeed(probe) {
     const t0 = performance.now();
     try {
       const prepared = await fetchPreparedMlbdHlsPlaylist(probe.targetUrl, {
-        timeoutMs: 4200,
-        subTimeoutMs: 3600,
-        maxRetries: 1
+        timeoutMs: 1800,
+        subTimeoutMs: 1600,
+        maxRetries: 0
       });
       const totalMs = Math.max(1, Math.round(performance.now() - t0));
       if (prepared.ok && prepared.body) {
@@ -3473,7 +3473,7 @@ async function probeSingleSourceSpeed(probe) {
   }
 
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 2800);
+  const timer = setTimeout(() => ac.abort(), 1500);
   const t0 = performance.now();
   const canTryDirectNoReferer = !probe.isPlaylist && !isKnownProtectedMediaHost(probe.targetUrl);
   try {
@@ -3513,7 +3513,7 @@ async function probeSingleSourceSpeed(probe) {
     if (up.ok || up.status === 206) {
       const sample = await readProbeBandwidthSample(up.body?.getReader?.(), downloadT0, {
         minTargetBytes: probe.isPlaylist ? 1024 : 8192,
-        deadlineMs: 450
+        deadlineMs: 260
       });
       bytes = sample.bytes;
       firstBytes = sample.firstBytes;
@@ -3639,18 +3639,43 @@ async function probeAndRankStreamPayload(payload) {
   for (const item of probedTargets) {
     if (!item.probe) continue;
     const pk = `${item.probe.isPlaylist ? "hls" : "mp4"}:${item.probe.targetUrl}`;
-    if (!uniqueProbeKeys.has(pk) && uniqueProbeKeys.size < 6) {
+    if (!uniqueProbeKeys.has(pk) && uniqueProbeKeys.size < 4) {
       uniqueProbeKeys.set(pk, item.probe);
     }
   }
   const probeResults = new Map();
   if (uniqueProbeKeys.size > 0) {
-    await Promise.allSettled(
-      [...uniqueProbeKeys.entries()].map(async ([pk, p]) => {
-        const res = await probeSingleSourceSpeed(p);
-        if (res) probeResults.set(pk, res);
-      })
-    );
+    await new Promise(resolve => {
+      let settled = 0;
+      let hasHealthyHit = false;
+      let done = false;
+      let earlyTimer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(hardTimer);
+        if (earlyTimer) clearTimeout(earlyTimer);
+        resolve();
+      };
+      const hardTimer = setTimeout(finish, 1650);
+      for (const [pk, p] of uniqueProbeKeys.entries()) {
+        probeSingleSourceSpeed(p)
+          .then(res => {
+            if (res) {
+              probeResults.set(pk, res);
+              if (res.ok && !hasHealthyHit) {
+                hasHealthyHit = true;
+                earlyTimer = setTimeout(finish, 750);
+              }
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            settled++;
+            if (settled >= uniqueProbeKeys.size) finish();
+          });
+      }
+    });
   }
 
   const qualityRank = q => Number(String(q || "").match(/\d+/)?.[0] || 0);
@@ -4830,7 +4855,7 @@ app.all("/api/movie-api/*", async (req, res) => {
           const wantMovie = (Number(query.get("se") || 0) || 0) === 0;
           const mlbdBackup = await Promise.race([
             findExactTitleMlbdBackup(reqTitle, wantMovie),
-            new Promise(r => setTimeout(() => r(null), (sourceCount > 0 && !isTrailerOnlyInitial) ? 1500 : 4500))
+            new Promise(r => setTimeout(() => r(null), (sourceCount > 0 && !isTrailerOnlyInitial) ? 1200 : 2800))
           ]);
           if (mlbdBackup?.path) {
             const bStream = await Promise.race([
@@ -4840,7 +4865,7 @@ app.all("/api/movie-api/*", async (req, res) => {
                 ep: query.get("ep") || 1,
                 title: reqTitle
               }),
-              new Promise(r => setTimeout(() => r(null), (sourceCount > 0 && !isTrailerOnlyInitial) ? 1800 : 8000))
+              new Promise(r => setTimeout(() => r(null), (sourceCount > 0 && !isTrailerOnlyInitial) ? 1500 : 4500))
             ]);
             const bSources = Array.isArray(bStream?.sources) ? bStream.sources : [];
             if (bSources.length) {

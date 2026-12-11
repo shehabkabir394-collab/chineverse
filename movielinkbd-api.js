@@ -1070,7 +1070,7 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let cachedOrigins = getCached("portal:mirrors") || [];
     let portalChecked = cachedOrigins.length > 0;
     if (!hasConfirmedLiveMirror && !cachedOrigins.length) {
-      const discoveredUpfront = await discoverLiveMirrorOrigin(2500, true).catch(() => []);
+      const discoveredUpfront = await discoverLiveMirrorOrigin(1200, true).catch(() => []);
       if (discoveredUpfront.length) {
         cachedOrigins = discoveredUpfront;
         portalChecked = true;
@@ -1101,11 +1101,11 @@ export async function mlbdFetchPage(upstreamPath = "/", options = {}) {
     let deForbiddenCount = 0;
     const baseTimeout = Number(options.timeoutMs) > 0
       ? Number(options.timeoutMs)
-      : (cleanPath === "/" ? 5000 : 6500);
-    const perMirrorTimeoutMs = hasConfirmedLiveMirror ? baseTimeout : Math.min(baseTimeout, 3500);
+      : (cleanPath === "/" ? 4500 : 5200);
+    const perMirrorTimeoutMs = hasConfirmedLiveMirror ? baseTimeout : Math.min(baseTimeout, 2400);
     const budgetMs = Number(options.budgetMs) > 0
       ? Number(options.budgetMs)
-      : (cleanPath === "/" ? 9000 : 12000);
+      : (cleanPath === "/" ? 7000 : 9000);
     const startedAt = Date.now();
 
     for (let i = 0; i < candidateBases.length; i++) {
