@@ -35,7 +35,7 @@
           var url="/api/movie-api/details?path="+encodeURIComponent(path)+"&title="+encodeURIComponent(title);
           var detAc=typeof AbortController!=="undefined"?new AbortController():null;
           var detTimer=detAc?setTimeout(function(){detAc.abort();},15000):0;
-          window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"default",priority:"high",signal:detAc?detAc.signal:undefined}).then(function(r){clearTimeout(detTimer);return r.json();}).catch(function(){clearTimeout(detTimer);return null;})};
+          window.__cvWatchDetailPreload={url:url,promise:fetch(url,{cache:"default",credentials:"same-origin",priority:"high",signal:detAc?detAc.signal:undefined}).then(function(r){clearTimeout(detTimer);return r.ok?r.json():null;}).catch(function(){clearTimeout(detTimer);return null;})};
           if(!p.get("episode")){
             var isMbPath=/^\/mb\//i.test(path);
             var isSeriesPath=/^\/(?:series|drama|anime)\//i.test(path)||(isMbPath&&/\b(?:S\d{1,2}|Season\s*\d+|Ep(?:isode)?s?\s*\d+)\b/i.test(title));
@@ -46,7 +46,7 @@
               var sUrl="/api/movie-api/stream?path="+encodeURIComponent(path)+(mSid&&mSid[1]?"&subjectId="+encodeURIComponent(mSid[1]):"")+"&title="+encodeURIComponent(title)+"&se="+preSe+"&ep="+preEp;
               var stAc=typeof AbortController!=="undefined"?new AbortController():null;
               var stTimer=stAc?setTimeout(function(){stAc.abort();},18000):0;
-              window.__cvWatchStreamPreload={path:path,se:preSe,ep:preEp,promise:fetch(sUrl,{cache:"default",priority:"high",signal:stAc?stAc.signal:undefined}).then(function(r){clearTimeout(stTimer);return r.json().then(function(d){return{ok:r.ok,data:d};});}).catch(function(){clearTimeout(stTimer);return null;})};
+              window.__cvWatchStreamPreload={path:path,se:preSe,ep:preEp,promise:fetch(sUrl,{cache:"default",credentials:"same-origin",priority:"high",signal:stAc?stAc.signal:undefined}).then(function(r){clearTimeout(stTimer);return r.ok?r.json().then(function(d){return{ok:r.ok,data:d};}):null;}).catch(function(){clearTimeout(stTimer);return null;})};
             }
           }
         }
@@ -67,7 +67,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" media="print" onload="this.media='all'">
   <script defer src="js/player.js?v=20261210-2"></script>
   <script defer src="js/offline-downloads.js?v=20261206-offline-1"></script>
-  <script defer src="js/movie-api-watch.js?v=20261210-1"></script>
+  <script defer src="js/movie-api-watch.js?v=20261211-1"></script>
   <script defer src="js/movie-api-discovery.js?v=20261207-1"></script>
   <script defer src="js/movie-api-account.js?v=20261210-apk1"></script>
   <script>

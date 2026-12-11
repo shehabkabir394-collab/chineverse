@@ -223,7 +223,7 @@ app.use((req, res, next) => {
   }
   const origJson = res.json.bind(res);
   res.json = data => {
-    const body = JSON.stringify(data);
+    const body = JSON.stringify(data) ?? "null";
     if (body.length < 1024 || res.headersSent) {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       return res.send(body);
@@ -250,7 +250,7 @@ app.use((req, res, next) => {
 
 function getBaseUrl(req) {
   const proto = req.get("x-forwarded-proto") || req.protocol || "http";
-  const host = req.get("host") || (IS_PORT_NUMBER ? `localhost:${PORT}` : "localhost");
+  const host = (req.get("x-forwarded-host") || req.get("host") || (IS_PORT_NUMBER ? `localhost:${PORT}` : "localhost")).split(",")[0].trim();
   return `${proto.split(",")[0].trim()}://${host}`;
 }
 
