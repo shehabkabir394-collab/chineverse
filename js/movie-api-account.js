@@ -663,12 +663,13 @@
           const d = statusRes.status === "fulfilled" ? statusRes.value : {};
           const rawDl = String(cfg?.apkUrl || "").trim();
           const safeDl = /^(?:https?:\/\/|\/(?!\/))/i.test(rawDl) ? rawDl : "";
+          const dlFileName = String(cfg?.apkFileName || "MovieStreamBD.apk").trim() || "MovieStreamBD.apk";
           const sizeMb = cfg?.apkSizeBytes > 0 ? `${(cfg.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : "";
           const buildMeta = [sizeMb, cfg?.apkBuildNumber].filter(Boolean).join(" · ");
           const cpActive = d?.cinepulseConfigured ? "CinePulse Active" : "Live Network";
           box.innerHTML = `<b>MovieStream BD · ${standalone ? "App Installed ✓" : "Up to date ✓"}</b>
             <p>${esc(cpActive)} · Auto-syncs live with website &amp; supports offline video playback.</p>
-            ${safeDl ? `<p style="margin-top:8px"><a class="cv-util-pill" href="${esc(safeDl)}" download="MovieStreamBD.apk" rel="noopener">⬇ Download Android APK${buildMeta ? ` (${esc(buildMeta)})` : ""} ›</a></p>` : ""}`;
+            ${safeDl ? `<p style="margin-top:8px"><a class="cv-util-pill" href="${esc(safeDl)}" download="${esc(dlFileName)}" rel="noopener">⬇ Download Android APK${buildMeta ? ` (${esc(buildMeta)})` : ""} ›</a></p>` : ""}`;
         })
         .catch(() => {});
       return;
@@ -1148,19 +1149,26 @@
     if (actionsEl) {
       if (standalone) {
         actionsEl.innerHTML = `<div class="cv-app-installed-pill">✓ MovieStream BD App ইতিমধ্যে ইনস্টল করা আছে (Live Sync Active)</div>`;
+      } else if (isIOS) {
+        actionsEl.innerHTML = `
+          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta" ${deferredPrompt ? "" : "hidden"}>
+            <span>⬇ Add Web App to Home Screen</span>
+          </button>
+          <div id="cvAppApkSlot"></div>
+        `;
       } else if (isInIframe) {
         actionsEl.innerHTML = `
-          <a class="cv-app-install-cta" href="${esc(location.href)}" target="_blank" rel="noopener noreferrer">
-            <span>↗ Open in Browser to Install App</span>
-          </a>
           <div id="cvAppApkSlot"></div>
+          <a class="cv-app-copy-btn" href="${esc(location.href)}" target="_blank" rel="noopener noreferrer" style="text-align:center;text-decoration:none">
+            <span>↗ Open Website in Browser</span>
+          </a>
         `;
       } else {
         actionsEl.innerHTML = `
-          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta">
-            <span>⬇ Download &amp; Install App</span>
-          </button>
           <div id="cvAppApkSlot"></div>
+          <button type="button" id="cvAppModalInstallBtn" class="cv-app-install-cta" ${deferredPrompt ? "" : "hidden"}>
+            <span>📲 Install Web Shortcut (PWA)</span>
+          </button>
         `;
       }
     }
@@ -1168,36 +1176,31 @@
     if (guideEl) {
       if (standalone) {
         guideEl.innerHTML = `<p>আপনি সরাসরি অফিশিয়াল অ্যাপ থেকে ব্যবহার করছেন। ওয়েবসাইটে নতুন কিছু এলে অ্যাপে সাথে সাথে আপডেট পাবেন এবং Offline tab-এ সেভ করা ভিডিও ইন্টারনেট ছাড়াই চালাতে পারবেন।</p>`;
-      } else if (isInIframe) {
-        guideEl.innerHTML = `
-          <b>Preview Window থেকে ইনস্টল করতে:</b>
-          <p>১. উপরের <b>Open in Browser to Install App</b> বাটনে চাপ দিয়ে সরাসরি Chrome/ব্রাউজারে ওপেন করুন।<br>২. তারপর <b>Download &amp; Install App</b> চাপলেই ফোনে অ্যাপ ইনস্টল হয়ে যাবে।</p>
-        `;
-      } else if (isInAppWebView) {
-        guideEl.innerHTML = `
-          <b>Facebook / In-App Browser ব্যবহার করছেন:</b>
-          <p>১. ডান কোণার <b>⋮</b> বা <b>⋯</b> মেনু থেকে <b>Open in Chrome / Browser</b> চাপুন।<br>২. তারপর <b>Download &amp; Install App</b> চাপলেই ফোনে অ্যাপ ইনস্টল হয়ে যাবে।</p>
-          <button type="button" id="cvAppCopyUrlBtn" class="cv-app-copy-btn">📋 Copy Website Link</button>
-        `;
       } else if (isIOS) {
         guideEl.innerHTML = `
           <b>iPhone / iPad Safari-তে ইনস্টল করতে:</b>
           <p>১. নিচের <b>Share</b> আইকনে চাপুন।<br>২. <b>Add to Home Screen</b> সিলেক্ট করে <b>Add</b> চাপুন।</p>
         `;
+      } else if (isInAppWebView) {
+        guideEl.innerHTML = `
+          <b>Android APK ইনস্টল করার নিয়ম:</b>
+          <p>১. উপরের <b>Download Android APK</b> বাটনে চাপ দিন (ডাউনলোড না হলে ডান কোণার <b>⋮</b> মেনু থেকে <b>Open in Chrome</b> চাপুন)।<br>২. ডাউনলোড শেষে ফাইলটিতে ট্যাপ করে <b>Install</b> করুন।</p>
+          <button type="button" id="cvAppCopyUrlBtn" class="cv-app-copy-btn">📋 Copy Website Link</button>
+        `;
       } else {
         guideEl.innerHTML = `
-          <b>Android Chrome-এ ইনস্টল করার নিয়ম:</b>
-          <p>${deferredPrompt ? "উপরের <b>Download &amp; Install App</b> বাটনে চাপলেই ফোনে অ্যাপ ইনস্টল হয়ে যাবে।" : "ব্রাউজারের উপরের <b>⋮</b> মেনুতে চাপুন → <b>Install app</b> অথবা <b>Add to Home screen</b> সিলেক্ট করুন।"}</p>
+          <b>Android APK ডাউনলোড ও ইনস্টল করার নিয়ম:</b>
+          <p>১. উপরের <b>Download Android APK</b> বাটনে চাপ দিয়ে <code>MovieStreamBD.apk</code> ফাইলটি ডাউনলোড করুন।<br>২. ডাউনলোড শেষে ফাইলটিতে ট্যাপ করে <b>Install</b> করুন (প্রয়োজনে <i>Install unknown apps</i> allow করুন)।</p>
         `;
       }
     }
 
     modal.hidden = false;
 
-    if (!standalone) {
+    if (!standalone && !isIOS) {
       const slotInit = $("#cvAppApkSlot");
       if (slotInit) {
-        slotInit.innerHTML = `<a class="cv-app-apk-link" href="/api/download-apk/MovieStreamBD.apk" download="MovieStreamBD.apk" rel="noopener">📦 Download Android APK (MovieStreamBD.apk)</a>`;
+        slotInit.innerHTML = `<a class="cv-app-apk-link" href="/api/download-apk/MovieStreamBD.apk" download="MovieStreamBD.apk" rel="noopener">⬇ Download Android APK (MovieStreamBD.apk)</a>`;
       }
       fetch("/api/app-download-config", { cache: "no-store" })
         .then(r => r.json())
@@ -1207,13 +1210,13 @@
           const apkUrl = /^(?:https?:\/\/|\/(?!\/))/i.test(rawUrl) ? rawUrl : "";
           if (!slot) return;
           if (!apkUrl) {
-            slot.innerHTML = "";
+            slot.innerHTML = `<div class="cv-app-installed-pill" style="background:rgba(244,63,94,.12);border-color:rgba(253,164,175,.3);color:#fda4af">Android APK এখনো আপলোড করা হয়নি — সাইটে .apk বা ANDROID_APK_URL যুক্ত করুন।</div>`;
             return;
           }
           const fileName = String(cfg?.apkFileName || "MovieStreamBD.apk").trim() || "MovieStreamBD.apk";
           const sizeMb = cfg?.apkSizeBytes > 0 ? `${(cfg.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB` : "";
-          const metaLabel = [sizeMb, cfg?.apkBuildNumber ? `Build ${cfg.apkBuildNumber}` : ""].filter(Boolean).join(" · ");
-          slot.innerHTML = `<a class="cv-app-apk-link" href="${esc(apkUrl)}" download="${esc(fileName)}" rel="noopener">📦 Download Android APK${metaLabel ? ` (${esc(metaLabel)})` : ""}</a>`;
+          const metaLabel = [fileName, sizeMb, cfg?.apkBuildNumber ? `Build ${cfg.apkBuildNumber}` : ""].filter(Boolean).join(" · ");
+          slot.innerHTML = `<a class="cv-app-apk-link" href="${esc(apkUrl)}" download="${esc(fileName)}" rel="noopener">⬇ Download Android APK (${esc(metaLabel)})</a>`;
         })
         .catch(() => {});
     }

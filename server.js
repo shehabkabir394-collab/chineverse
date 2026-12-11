@@ -120,7 +120,8 @@ import {
   DEFAULT_APK_FILENAME,
   getCachedApkSummary,
   getLatestGithubApkMeta,
-  getResolvedGithubApkBinary
+  getResolvedGithubApkBinary,
+  normalizeCustomApkUrl
 } from "./lib/github-apk.js";
 
 const hasConfiguredCfRelay = () => Boolean(getCloudflareRelayConfig().configured || isCloudflareStrictOnly());
@@ -1956,27 +1957,22 @@ app.get("/api/health", (_req, res) => {
 
 app.get("/api/app-download-config", async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  const rawApk = String(process.env.ANDROID_APK_URL || "").trim();
-  if (/^https?:\/\//i.test(rawApk)) {
-    return res.json({
-      ok: true,
-      appName: "MovieStream BD",
-      version: BUILD_VERSION,
-      apkUrl: rawApk,
-      apkFileName: DEFAULT_APK_FILENAME,
-      apkSource: "custom",
-      liveSync: true,
-      offlineSupported: true
-    });
-  }
+  const normalizedCustomUrl = normalizeCustomApkUrl(process.env.ANDROID_APK_URL || "");
 
   let meta = null;
   try {
     meta = await getLatestGithubApkMeta();
   } catch {}
   const cachedSummary = getCachedApkSummary();
-  const hasApk = Boolean(meta?.available || cachedSummary?.sizeBytes);
-  const apkFileName = meta?.fileName || cachedSummary?.fileName || DEFAULT_APK_FILENAME;
+  const hasApk = Boolean(normalizedCustomUrl || meta?.available || cachedSummary?.sizeBytes);
+  const apkSource = normalizedCustomUrl ? "custom" : (meta?.source || cachedSummary?.source || "github-actions");
+  const matchingCache =
+    cachedSummary &&
+    cachedSummary.source === apkSource &&
+    (!meta?.runId || cachedSummary.runId === meta.runId)
+      ? cachedSummary
+      : null;
+  const apkFileName = meta?.fileName || matchingCache?.fileName || DEFAULT_APK_FILENAME;
   const apkUrl = hasApk ? `/api/download-apk/${encodeURIComponent(apkFileName)}` : "";
 
   return res.json({
@@ -1984,11 +1980,12 @@ app.get("/api/app-download-config", async (_req, res) => {
     appName: "MovieStream BD",
     version: BUILD_VERSION,
     apkUrl,
+    apkDirectUrl: normalizedCustomUrl || undefined,
     apkFileName,
-    apkSizeBytes: cachedSummary?.sizeBytes || meta?.sizeBytes || 0,
-    apkBuildNumber: cachedSummary?.buildNumber || meta?.buildNumber || "",
-    apkUpdatedAt: cachedSummary?.updatedAt || meta?.updatedAt || "",
-    apkSource: meta?.source || "github-actions",
+    apkSizeBytes: matchingCache?.sizeBytes || meta?.sizeBytes || 0,
+    apkBuildNumber: meta?.buildNumber || matchingCache?.buildNumber || "",
+    apkUpdatedAt: meta?.updatedAt || matchingCache?.updatedAt || "",
+    apkSource,
     apkRunUrl: meta?.htmlUrl || "",
     liveSync: true,
     offlineSupported: true
@@ -1997,12 +1994,12 @@ app.get("/api/app-download-config", async (_req, res) => {
 
 app.get(["/api/download-apk", "/api/download-apk/:file"], async (req, res) => {
   try {
-    const rawApk = String(process.env.ANDROID_APK_URL || "").trim();
-    if (/^https?:\/\//i.test(rawApk) && !/github\.com|nightly\.link/i.test(rawApk)) {
-      return res.redirect(302, rawApk);
-    }
+    const normalizedCustomUrl = normalizeCustomApkUrl(process.env.ANDROID_APK_URL || "");
     const apk = await getResolvedGithubApkBinary();
     if (!apk?.buffer?.length) {
+      if (normalizedCustomUrl) {
+        return res.redirect(302, normalizedCustomUrl);
+      }
       return res.status(503).json({ ok: false, error: "Android APK is temporarily unavailable. Please try again shortly." });
     }
 
